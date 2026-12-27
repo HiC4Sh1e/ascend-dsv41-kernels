@@ -1,10 +1,12 @@
 """Optional CPU-only checks using PyTorch and the Triton interpreter.
 
 Run this file explicitly in a fresh process with TRITON_INTERPRET=1.
-The interpreter exercises the kernel bodies, bypassing NPU dispatch checks.
+A3 kernels use the host C++17 AOT fixture. Other kernels use the interpreter.
 """
 
+import runpy
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +30,25 @@ def cpu_only():
         yield
 
 
+def test_a3_pad_against_original(a3_cpu, tmp_path):
+    baseline = runpy.run_path(str(Path(__file__).parent / "npu/verify_a3_engram_moe.py"))["baseline"]
+    original = baseline(tmp_path, "moe/local_fp4").pad_local_ids
+    for draft, routes, topk, limit in [(True, 15, 3, 128), (False, 36, 6, 384)]:
+        for live in range(topk, routes, topk):
+            for case in range(20):
+                ref = torch.randint(limit, (routes,), dtype=torch.int64)
+                if case == 0:
+                    ref[:live] = torch.arange(1, live + 1) * 8
+                elif case == 1:
+                    ref[:live] = torch.arange(live) * 8
+                elif not draft and case == 2:
+                    ref[:6] = torch.tensor([0, 8, 16, 256, 264, 383])
+                actual = ref.clone()
+                original[(1,)](ref, live, draft, routes)
+                local_fp4.pad_local_ids[(1,)](actual, live, draft, routes)
+                assert torch.equal(ref, actual), (draft, live, case)
+
+
 def test_fusion_configs():
     front = FrontEndKind.R21_MLA
     back = BackEndKind.W4A_N1_FULL
@@ -45,7 +66,7 @@ def test_fusion_configs():
     [(False, n, False) for n in (1, 5, 6, 7, 35, 2048, 2049)] + [(True, 1, False), (True, 5, False), (True, 7, True)],
 )
 @pytest.mark.parametrize("n", [28, 32, 36])
-def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturing, n):
+def test_tp8_fp4_local_padding_and_dispatch(a3_cpu, monkeypatch, draft, tokens, capturing, n):
     rows, experts, topk = (5, 128, 3) if draft else (6, 384, 6)
     cols = 5120
     groups = (tokens + rows - 1) // rows
@@ -83,10 +104,25 @@ def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturin
 
         return launch
 
+    from dsv41_kernels.moe import prefill
+
+    # Large prompts or smaller stream quotas select eager prefill. Mock the
+    # expert computation after the real tail padding on both runner paths.
+    eager = not draft and tokens > rows and not capturing and (tokens > 256 or n < 32)
+
+    def prefill_chunk(hidden, routes, probabilities, planes, factor, output, cores):
+        assert eager and cores == n and planes is weights and factor == 1.5
+        assert hidden.shape == (groups * rows, cols)
+        launch_sizes.append(groups)
+        seen_ids.extend(routes.view(groups, -1).tolist())
+        seen_prob.extend(probabilities.view(groups, -1).tolist())
+        output.copy_(hidden * 2)
+
+    monkeypatch.setattr(prefill, "_prefill_chunk", prefill_chunk)
     quota = {"cube_core_num": 28, "vector_core_num": 55}
     npu = SimpleNamespace(
         is_current_stream_capturing=lambda: capturing,
-        current_stream=lambda: None,
+        current_stream=torch.npu.current_stream,
         get_stream_limit=lambda stream: quota,
     )
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=npu))
@@ -103,7 +139,7 @@ def test_tp8_fp4_local_padding_and_dispatch(monkeypatch, draft, tokens, capturin
             runner.run_local(x, ids, prob, weights)
     out = runner.run_local(x, ids, prob, weights, routed_scaling_factor=1.5, capture=object() if capturing else None)
     torch.testing.assert_close(out, x * 2)
-    assert launch_sizes == ([groups] if batched else [1] * groups)
+    assert launch_sizes == ([groups] if batched or eager else [1] * groups)
     assert torch.tensor(seen_ids).view(-1, topk)[:tokens].tolist() == ids.tolist()
     assert torch.tensor(seen_prob).view(-1, topk)[:tokens].tolist() == prob.tolist()
     if tokens % rows:
@@ -134,39 +170,34 @@ def test_vocab_pack():
     assert torch.count_nonzero(restored[16160:]) == 0
 
 
-def test_state():
+def test_state(a3_cpu):
     i32 = torch.int32
     hist = torch.empty(4, 3, dtype=i32)
     graph = torch.empty(5, dtype=i32)
     valid = torch.empty(1, dtype=i32)
-    es._gather_lookback_kernel[(4,)](
+    es.gather_lookback(
         hist,
         torch.tensor([1, 0]),
         torch.tensor([0, 4]),
         torch.arange(16).view(2, 8),
-        8,
-        2,
-        3,
-        4,
-        torch.tensor([0, 2, 5]),
-        graph,
-        valid,
-        5,
+        num_reqs=2,
+        query=torch.tensor([0, 2, 5]),
+        graph_query=graph,
+        valid_count=valid,
+        num_tokens=5,
     )
     assert hist.tolist() == [[11, 10, 9], [-1] * 3, [-1] * 3, [-1] * 3]
     assert graph.tolist() == [0, 2, 5, 5, 5] and valid.item() == 5
     slots = torch.arange(18).reshape(3, 6)
-    es._pad_v2_replayed_slots_kernel[(2,)](
+    es.run_engram_state_update(
         slots,
-        6,
         torch.tensor([0, 2]),
         torch.tensor([0, 4, 6]),
         torch.tensor([9, 10, 11, 12, 3, 4]),
         torch.tensor([10, 0]),
-        2,
-        -1,
-        2,
-        1024,
+        num_reqs=2,
+        replay_window=2,
+        pad_slot_id=-1,
     )
     assert slots.tolist() == [[0, -1, -1, 3, 4, 5], [6, 7, 8, 9, 10, 11], [12, -1, -1, 15, 16, 17]]
 
@@ -196,6 +227,17 @@ def test_target():
         assert not pad.any() and logits.tolist() == list(range(6))
 
 
+def test_post_collapse():
+    x = torch.ones(5, 5120, dtype=torch.bfloat16)
+    hidden = torch.arange(4).view(1, 4, 1).expand(5, 4, 5120).contiguous().bfloat16()
+    post = torch.arange(4).float().expand(5, 4).contiguous()
+    comb = torch.arange(16).float().reshape(1, 4, 4).expand(5, 4, 4).contiguous()
+    out = torch.empty_like(x)
+    dg._post_collapse_hc[(50,)](x, hidden, post, comb, post, out)
+    values = torch.einsum("tsd,tsb->tbd", hidden.float(), comb) + post[:, :, None]
+    assert torch.equal(out, (values.bfloat16().float() * post[:, :, None]).sum(1).bfloat16())
+
+
 def test_glue():
     padding = torch.empty(12, dtype=torch.bool)
     dg._padding[(1,)](padding, 5, 12)
@@ -217,9 +259,8 @@ def test_glue():
     assert torch.equal(mean, x)
 
 
-def test_hash_lookup():
-    from dsv41_kernels.engram.embedding_triton import _opt67_hash_pair6, _pair_lookup6
-    from dsv41_kernels.engram.hash_triton import _engram_hash6
+def test_hash_lookup(a3_cpu):
+    from dsv41_kernels.engram import lookup_pair, run_engram_hash, run_engram_hash_and_lookup
 
     i32 = torch.int32
     inp = (
@@ -233,18 +274,17 @@ def test_hash_lookup():
         torch.full((2, 24), 13, dtype=torch.int64),
         torch.arange(48).view(2, 24) % 3,
     )
-    hashes = torch.empty((6, 2, 24), dtype=i32)
+    options = dict(pad_id=0, image_id=20, image_pad_id=21)
     active = torch.zeros(6, dtype=torch.bool)
-    _engram_hash6[(36,)](*inp, hashes, active, 0, 20, 21, 4, 3, False)
+    hashes = run_engram_hash(*inp, active, **options)
     assert active.tolist() == [True, True, False, True, True, False]
     w = torch.arange(14 * 256).remainder(117).to(torch.int8).reshape(14, 256)
     s = torch.ones((14, 8), dtype=torch.float32)
-    split = torch.empty(12, 3, 256, dtype=torch.bfloat16)
-    fused = torch.empty_like(split)
     for head in (0, 6, 15, 21):
         mask = torch.empty_like(active)
-        _pair_lookup6[(36,)](w, s, -w, s, hashes, split, 0, 14, 1, 15, head, False)
-        _opt67_hash_pair6[(18,)](*inp, fused, mask, w, s, -w, s, 0, 14, 1, 15, 0, 20, 21, 4, 3, head, False)
+        shard = dict(start0=0, start1=1, head=head)
+        split = lookup_pair(hashes, w, s, -w, s, **shard)
+        fused = torch.cat(run_engram_hash_and_lookup(*inp, mask, w, s, -w, s, **shard, **options))
         assert torch.equal(mask, active) and torch.equal(split, fused)
         for layer, lower in enumerate((0, 1)):
             h = hashes[:, layer, head : head + 3] - lower

@@ -19,160 +19,9 @@
 from dataclasses import dataclass
 
 import torch
-import triton
-import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
-
-
-@triton.jit
-def _opt41_stage_draft(
-    mapping,
-    sampled,
-    num_sampled,
-    num_rejected,
-    computed,
-    last,
-    bins,
-    history,
-    total,
-    prefill,
-    temperature,
-    seeds,
-    positions,
-    block_table,
-    aux0,
-    aux1,
-    aux2,
-    query_ids,
-    query_pos,
-    query_start,
-    query_lens,
-    query_slots,
-    query_padding,
-    context_pos,
-    context_slots,
-    sample_idx,
-    sample_pos,
-    sample_req,
-    out_temp,
-    out_seeds,
-    staging,
-    MAX_REQ: tl.constexpr,
-    MAX_TOKEN: tl.constexpr,
-    MAX_LEN: tl.constexpr,
-    MASK_ID: tl.constexpr,
-    PAGE: tl.constexpr,
-    STRIDE: tl.constexpr,
-    PAGES: tl.constexpr,
-    HIST: tl.constexpr,
-    BINS: tl.constexpr,
-    PAD_SLOT_ID: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid < 54:
-        # Stage the three [6, 5120] planes as [6, 15360] without arithmetic.
-        row = pid // 9
-        layer = (pid // 3) % 3
-        col = (pid % 3) * 2048 + tl.arange(0, 2048)
-        off = row * 5120 + col
-        if layer == 0:
-            value = tl.load(aux0 + off, mask=col < 5120, other=0)
-        elif layer == 1:
-            value = tl.load(aux1 + off, mask=col < 5120, other=0)
-        else:
-            value = tl.load(aux2 + off, mask=col < 5120, other=0)
-        tl.store(staging + row * 15360 + layer * 5120 + col, value, mask=col < 5120)
-        return
-
-    req = tl.load(mapping).to(tl.int32)
-    ns = tl.load(num_sampled)
-    nr = tl.load(num_rejected)
-    valid = 6 - nr
-    if pid == 54:
-        prior = tl.load(total + req)
-        lane = tl.arange(0, 8)
-        ids = tl.load(sampled + lane, mask=lane < ns, other=0)
-        tl.store(history + req * HIST + prior + lane, ids, mask=lane < ns)
-        if ns > 0:
-            tl.store(last + req, tl.load(sampled + ns - 1))
-            tl.store(total + req, prior + ns)
-        if valid != 0:
-            tl.store(computed + req, tl.load(computed + req) + valid)
-    elif pid == 55:
-        lane = tl.arange(0, 8)
-        pos = tl.load(positions + lane, mask=lane < valid, other=0)
-        page = tl.load(block_table + tl.minimum(pos // PAGE, PAGES - 1), mask=lane < valid, other=0)
-        slot = tl.where((lane < valid) & (page != 0), page.to(tl.int64) * STRIDE + pos % PAGE, PAD_SLOT_ID)
-        tl.store(context_pos + lane, pos, mask=lane < 6)
-        tl.store(context_slots + lane, slot, mask=lane < 6)
-    elif pid == 56:
-        # Read the accepted token directly. Its persistent copy is a sibling program's output.
-        if ns > 0:
-            bonus = tl.load(sampled + ns - 1).to(tl.int32)
-        else:
-            bonus = tl.load(prefill + req).to(tl.int32)
-        lane = tl.arange(0, 8)
-        base = tl.load(positions + tl.maximum(valid - 1, 0)) + (valid > 0).to(tl.int64)
-        pos = base + lane
-        page = tl.load(block_table + tl.minimum(pos // PAGE, PAGES - 1), mask=(lane < 5) & (pos < MAX_LEN), other=0)
-        slot = tl.where((pos < MAX_LEN) & (page != 0), page.to(tl.int64) * STRIDE + pos % PAGE, PAD_SLOT_ID)
-        tl.store(query_ids + lane, tl.where(lane == 0, bonus, MASK_ID), mask=lane < 5)
-        tl.store(query_pos + lane, tl.minimum(pos, MAX_LEN - 1), mask=lane < 5)
-        tl.store(query_slots + lane, slot, mask=lane < 5)
-        tl.store(out_temp + req, tl.load(temperature + req))
-        tl.store(out_seeds + req, tl.load(seeds + req))
-        sample = tl.arange(0, 64)
-        tl.store(sample_idx + sample, tl.where(sample < 5, sample, 0), mask=sample < MAX_REQ * 5)
-        tl.store(sample_pos + sample, tl.where(sample < 5, base + 1 + sample, 0), mask=sample < MAX_REQ * 5)
-        tl.store(sample_req + sample, tl.where(sample < 5, req, -1), mask=sample < MAX_REQ * 5)
-        tl.store(query_start + lane, tl.where(lane == 0, 0, 5), mask=lane <= MAX_REQ)
-        tl.store(query_lens + lane, tl.where(lane == 0, tl.minimum(base + 5, MAX_LEN), 0), mask=lane < MAX_REQ)
-    elif pid == 57:
-        pad = tl.arange(0, 2048)
-        tl.store(query_slots + 5 + pad, PAD_SLOT_ID, mask=pad + 5 < MAX_TOKEN)
-        tl.store(query_padding + pad, pad >= 5, mask=pad < MAX_TOKEN)
-    else:
-        # Only the first occurrence of each token updates its bin. This retains
-        # the multiplicity of repeated IDs without inter-program atomics.
-        i = pid - 58
-        if i < ns:
-            token = tl.load(sampled + i)
-            lane = tl.arange(0, 8)
-            values = tl.load(sampled + lane, mask=lane < ns, other=-1)
-            match = (lane < ns) & (values == token)
-            if tl.sum((match & (lane < i)).to(tl.int32), 0) == 0:
-                ptr = bins + req * BINS + token
-                tl.store(ptr, tl.load(ptr) + tl.sum(match.to(tl.int32), 0))
-
-
-@triton.jit
-def _opt41_target_inputs(
-    mapping,
-    computed,
-    last,
-    drafts,
-    prefill,
-    pos,
-    seq_lens,
-    ids,
-    padding,
-    logits,
-    ROWS: tl.constexpr,
-):
-    lane = tl.arange(0, 8)
-    req = tl.load(mapping)
-    start = tl.load(computed + req)
-    prompt = tl.load(prefill + req)
-    token = tl.load(last + req)
-    draft = tl.load(drafts + req * 5 + lane, mask=lane < 5, other=-1)
-    tl.store(pos + lane, start + lane, mask=lane < 6)
-    tl.store(seq_lens + lane, tl.where(lane == 0, start + 6, 0), mask=lane < ROWS)
-    tl.store(logits + lane, lane, mask=lane < 6)
-    tl.store(padding + lane, False, mask=lane < 6)
-    # Preserve partially prefetched prompts even when they are scheduled as decode.
-    tl.store(ids, token, mask=start >= prompt)
-    tl.store(ids + lane + 1, draft, mask=(lane < 5) & (start + 6 > prompt))
+from .._internal.sampling import index, launch
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,8 +190,13 @@ def run_opt41_target_staging(
         if not tensor.is_contiguous() or tensor.device != positions.device:
             return None
     logits = torch.empty(6, device=positions.device, dtype=torch.int64)
-    _opt41_target_inputs[(1,)](
-        mapping, computed, last, drafts, prefill, positions, seq_lens, ids, padding, logits, seq_lens.numel()
+    launch(
+        "stage_target",
+        1,
+        *(index(t) for t in (mapping, computed, last, drafts, prefill, positions, seq_lens, ids)),
+        padding,
+        logits,
+        seq_lens.numel(),
     )
     return logits
 
@@ -373,8 +227,10 @@ def run_opt41_draft_staging(
     if positions.numel() < 6 or seeds.numel() < stage.max_reqs:
         raise ValueError("Insufficient positions or request seeds")
     args = stage._operands(sampled)
-    _opt41_stage_draft[(64,)](
-        mapping,
+    launch(
+        "stage_draft",
+        54 + 5,  # Three tiles per row per plane, then five metadata tasks.
+        index(mapping),
         sampled,
         num_sampled,
         num_rejected,

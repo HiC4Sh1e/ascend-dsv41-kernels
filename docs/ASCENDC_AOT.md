@@ -1,5 +1,9 @@
 # Standalone AscendC kernels and stream quotas
 
+The [unified acceptance report](PURE_ASCENDC_UNIFIED_REPORT.md) covers the current
+195 launch/ABI pairs, reproducibility, and TP8 smoke tests. Grid24 measurements
+below describe an earlier distribution.
+
 The library targets dav-3510. The source baseline for the comparisons is
 `ebcaa04` and the TP8 serving overlay uses `bfbb085`. Build on an Ascend host
 with the matching CANN environment loaded. The tested toolchain on PoD .68
@@ -27,12 +31,11 @@ or replacing the library. Load it before graph capture. The library lookup and
 program handles are cached. Keep the same stream quota through warmup, capture
 and replay. All eight ranks must agree on collective layout and launch order.
 
-The build consumes the checked-in `.asc` units and Makefile. It uses
-`bisheng -fPIC --npu-arch=dav-3510 -O3 -x asc` and a shared link. It needs no
-Python, CannBotDSL headers or CannBotDSL runtime. The NPU runtime is still
-required. The device units contain local inline helpers from lowering. Their
-names do not imply a runtime dependency. `make check` checks dynamic symbols,
-ELF dependencies and the counts of launch and ABI functions.
+The build consumes the checked-in `aot/*.asc` and `vector/*/*.asc` units. It uses
+`bisheng -fPIC --npu-arch=dav-3510 -O3 -x asc` and a shared link. Python 3 emits the spec decode stream wrappers and audits device ELFs.
+Compilation needs no CannBotDSL headers or runtime. The NPU runtime is still
+required. `make check` checks dynamic symbols, ELF dependencies, device constant
+sections and JSON fingerprints for the original 156 entries in `abi.sha256`.
 
 | Operation | Compiled AIC counts | Specialization |
 | --- | --- | --- |
@@ -41,7 +44,7 @@ ELF dependencies and the counts of launch and ABI functions.
 | Target Track F | 28, 32, 36 | Head and boundary tail, four prefetch chunks |
 | Draft Track F | 28, 32, 36 | T=5, SWA, stride 32, boundary tail, including three layers |
 
-The 24 entries in [the C header](../ascendc/dsv41_ascendc_aot.h) each have
+The 156 entries in [the C header](../ascendc/dsv41_ascendc_aot.h) each have
 a `_v1` launch function and a `_v1_abi` function returning JSON with dtype,
 shape, stride and scalar types. A tensor passes its data pointer, followed by
 the dynamic sizes and dynamic element strides in axis order. The last
@@ -56,11 +59,10 @@ Only exact matches in `track_f_variants()` use the 34-column group ABI.
 Other specializations and single-layer kernels can still require the DSL.
 Package dependencies and the full TP8 compatibility probe cover those paths.
 
-Regenerate the sources only when lowering or the tensor contract changes.
-This development step uses CannBotDSL in a fresh compiler cache.
+Edit native templates directly. The optional offline DSL exporter writes
+historical fixtures under `build/legacy` when run from `ascendc`.
 
 ```sh
-(cd ascendc && PYTHONPATH="../src:${PYTHONPATH:-}" python3 export.py)
 mkdir -p build
 python3 ascendc/audit.py > build/grid-audit.tsv
 python3 -m pytest -q
@@ -68,9 +70,9 @@ python3 -m pytest -q
 
 ## Grid audit
 
-The [inventory script](../ascendc/audit.py) reports candidate DSL and Triton
-launches, scheduling sites, synchronization operations and the physical launch
-inside each generated unit. It checks that the C symbol and launch agree.
+The [inventory script](../ascendc/audit.py) reports indexed Python calls,
+scheduling sites, synchronization operations, Track F grids and native launch
+expressions. Multiple wrappers can share a launch expression.
 Review barrier placement and logical work coverage separately. Independent
 Triton programs, tensor extents, byte alignment, TP degree and hardware lanes
 have different meanings even when they share a constant.

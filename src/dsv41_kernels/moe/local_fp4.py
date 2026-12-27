@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ungated local expert program, using the TP8 FP4 body and a local BF16 epilogue."""
 
-import triton
-import triton.language as tl
-
 from .._internal.core_grid import TRACK_F_GRID, CoreGrid
 from .._internal.programs import device_program
 from .._internal.sync_contract import W4B_STANDALONE_C2V, W4B_STANDALONE_P8_SYNC
+from .._internal.vector import launch
 from .config import FP4MoEConfig
 from .fp4_moe import (
     DEDUP_META_I32,
@@ -25,7 +23,6 @@ from .fp4_moe import (
 )
 
 
-@device_program
 def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID):
     """Submit padded six-row groups as one DSL host call. The stream orders full kernel launches."""
     if config == FP4MoEConfig(pramp_mode=0):
@@ -44,7 +41,10 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid:
     return _compile_local_fp4_dsl(config, draft=draft, batched=batched, grid=grid)
 
 
-def _compile_local_fp4_dsl(config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID, single_launch: bool = False):
+@device_program
+def _compile_local_fp4_dsl(
+    config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID, single_launch: bool = False
+):
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -247,6 +247,7 @@ def _compile_local_fp4_dsl(config: FP4MoEConfig, *, draft: bool, batched: bool, 
             )
 
     if single_launch:
+
         @host
         def run_one(
             ids: d.Tensor,
@@ -276,23 +277,25 @@ def _compile_local_fp4_dsl(config: FP4MoEConfig, *, draft: bool, batched: bool, 
     return d.compile(run_groups, *base_specs, dt.float32)
 
 
-@triton.jit
-def pad_local_ids(tail, live_routes, DRAFT: tl.constexpr, ROUTES: tl.constexpr):
-    # Live routes can touch at most 30 blocks for target and 12 for draft.
-    # Choose an unused block, so padding cannot exhaust a live expert's scratch.
-    lane = tl.arange(0, 32)
-    ids = tl.load(tail + lane, mask=lane < live_routes, other=-1).to(tl.int32)
-    block = lane + 1
-    occupied = tl.sum(((ids[:, None] >> 3) == block[None, :]).to(tl.int32), axis=0)
-    block_limit = 16 if DRAFT else 48
-    start = tl.min(tl.where((occupied == 0) & (block < block_limit), block, block_limit), axis=0) * 8
-    if DRAFT:
-        padding = start + (lane & 7)
-    else:
-        # Keep the target's live expert order modulo four. For a one-row
-        # tail, expert zero can own all six dummy routes if unused.
-        has_zero = tl.max((ids == 0).to(tl.int32), axis=0)
-        offset = (lane & 3) + ((lane // 6) & 1) * 4
-        use_zero = (has_zero == 0) & ((live_routes == 30) | (lane == 0))
-        padding = tl.where(use_zero, 0, start + offset)
-    tl.store(tail + live_routes + lane, padding.to(tl.int64), mask=lane < ROUTES - live_routes)
+class _PadLocalIds:
+    def __getitem__(self, grid):
+        if grid != (1,):
+            raise ValueError("Expected one tail group")
+        return self.__call__
+
+    def __call__(self, tail, live_routes, DRAFT, ROUTES):
+        import torch
+
+        if (
+            tail.dtype != torch.int64
+            or not tail.is_contiguous()
+            or tail.numel() < ROUTES
+            or (DSPARK_ROUTES if DRAFT else TARGET_ROUTES) != ROUTES
+            or not 0 < live_routes < ROUTES
+            or live_routes % (3 if DRAFT else 6)
+        ):
+            raise ValueError("Expected a partially populated local int64 route group")
+        launch("moe_pad", tail, live_routes, ROUTES, DRAFT)
+
+
+pad_local_ids = _PadLocalIds()

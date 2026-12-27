@@ -29,21 +29,33 @@ def inventory():
                 name = ast.unparse(node.func.value)
                 if name == "programs":  # dictionary lookup for the precompiled OPT-62 program
                     continue
-                kind = "Triton" if isinstance(node.func.slice, ast.Tuple) else "DSL"
+                kind = "indexed" if isinstance(node.func.slice, ast.Tuple) else "DSL"
                 yield kind, rel, node.lineno, ast.unparse(node.func)
         for line, body in enumerate(source.splitlines(), 1):
             if SITES.search(body) and not body.lstrip().startswith("#"):
                 yield "site", rel, line, body.strip()
-    for path in sorted((ROOT / "ascendc" / "generated").glob("*.asc")):
-        code = path.read_text(encoding="utf-8")
-        (launch,) = re.finditer(r"(dsv41_\w+_v1_kernel)<<<(\d+),", code)
-        if code.count("<<<") != 1:
-            raise ValueError(f"Unexpected launch in {path}")
-        line = code.count("\n", 0, launch.start()) + 1
-        yield "AOT", path.relative_to(ROOT).as_posix(), line, f"{launch[1]}[{launch[2]}]"
-        for line, body in enumerate(code.splitlines(), 1):
-            if DEVICE_SITES.search(body) and not body.lstrip().startswith("//"):
-                yield "device", path.relative_to(ROOT).as_posix(), line, body.strip()
+    native = ROOT / "ascendc" / "aot"
+    exports = native / "track_f" / "exports.hpp"
+    for line, body in enumerate(exports.read_text(encoding="utf-8").splitlines(), 1):
+        grid = re.fullmatch(r"TRACK_F_GRID\((\d+)\)", body)
+        if grid:
+            for mode in ("head", "tail", "draft"):
+                symbol = f"dsv41_track_f_{mode}_aic{grid[1]}_v1"
+                yield "AOT", exports.relative_to(ROOT).as_posix(), line, f"{symbol}[{grid[1]}]"
+        if body.startswith("TRACK_F_EXPORT(dsv41_track_f_m1_20l_"):
+            yield "AOT", exports.relative_to(ROOT).as_posix(), line, "dsv41_track_f_m1_20l_aic32_v1[32]"
+    for tree in (native, native.parent / "vector"):
+        for path in sorted(tree.rglob("*")):
+            if path.suffix not in {".asc", ".hpp"}:
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            for line, body in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if body.lstrip().startswith("//"):
+                    continue
+                if "<<<" in body:
+                    yield "AOT", rel, line, body.strip()
+                if DEVICE_SITES.search(body):
+                    yield "device", rel, line, body.strip()
 
 
 if __name__ == "__main__":

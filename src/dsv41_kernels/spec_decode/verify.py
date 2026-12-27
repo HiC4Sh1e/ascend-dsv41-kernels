@@ -4,12 +4,10 @@
 from dataclasses import dataclass
 
 import torch
-import triton
-import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
 from .._internal.core_grid import stream_grid
-from .._internal.sampling import _TL_RAND_MIN, _murmur3_mix
+from .._internal.sampling import index, launch
 from ..comm import UbMemWindowContext
 from ..comm.config import DATA_OFFSET, SLOT_BYTES
 from .rejection_sampler import greedy_sample, local_winners
@@ -29,112 +27,6 @@ class VerifyOutput:
     staged: bool = False
 
 
-@triton.jit
-def _publish_stats(
-    x,
-    cache,
-    stride0,
-    stride1,
-    idx,
-    ids,
-    order,
-    pos,
-    loc,
-    prefill,
-    seq,
-    seeds,
-    rank,
-    header,
-    win,
-    bits,
-    local_state,
-    table,
-    cu,
-    counts,
-    M: tl.constexpr,
-    SLOT: tl.constexpr,
-    DATA: tl.constexpr,
-    COUNTS: tl.constexpr,
-):
-    # Publish directly into this rank's current slot. The kernel boundary
-    # releases *all* writes before the second kernel sends ARRIVE.
-    b = tl.program_id(0)
-    epoch = tl.load(header + 8)
-    base = DATA + (epoch & 7) * SLOT
-    slot = tl.load(idx).to(tl.int64)
-    if b < M * 8:
-        r = b // 8
-        tile = b % 8
-        off = tile * 2048 + tl.arange(0, 2048)
-        col = rank * 16160 + off
-        valid = off < 16160
-        src = tl.load(order + r + 1, mask=r < M - 1, other=0)
-        draft = tl.load(ids + src, mask=r < M - 1, other=-1)
-        p = tl.load(x + r * 16160 + off, mask=valid, other=-float("inf")).to(tl.float32)
-        q = tl.load(cache + slot * stride0 + r * stride1 + col, mask=(r < M - 1) & valid, other=-float("inf")).to(
-            tl.float32
-        )
-        pm = tl.max(p, 0)
-        qm = tl.where(r < M - 1, tl.max(q, 0), 0.0)
-        ps = tl.sum(tl.exp(p - tl.where(pm > -float("inf"), pm, 0.0)), 0)
-        qs = tl.sum(tl.exp(q - tl.where(qm > -float("inf"), qm, 0.0)), 0)
-        own = valid & (draft == col)
-        dst = win + base + r * 64 + tile
-        tl.store(dst, pm)
-        tl.store(dst + 8, ps)
-        tl.store(dst + 16, tl.sum(tl.where(own, p, 0.0), 0))
-        tl.store(dst + 24, qm)
-        tl.store(dst + 32, tl.where(r < M - 1, qs, 1.0))
-        tl.store(dst + 40, tl.sum(tl.where(own, q, 0.0), 0))
-    elif b == M * 8:
-        # Only rank zero's random stream is used. Pre-mix the three shared
-        # Murmur words while the other AIVs are reducing the vocabulary.
-        rows = tl.arange(0, 8)
-        src = tl.load(order + rows, mask=rows < M, other=0)
-        here = tl.load(pos + src, mask=rows < M, other=0).to(tl.int32)
-        nxt = tl.load(order + rows + 1, mask=rows < M - 1, other=0)
-        draft = tl.load(ids + nxt, mask=rows < M - 1, other=-1)
-        dpos = tl.load(pos + nxt, mask=rows < M - 1, other=0)
-        local = tl.load(loc + rows + 1, mask=rows < M - 1, other=0)
-        prompt = tl.load(prefill + slot)
-        valid = (draft >= 0) & ~((local > 0) & (dpos - local < prompt))
-        seed = tl.load(seeds + slot)
-        u = tl.rand(tl.randint(seed, here), tl.full((8,), 0, tl.int32)).to(tl.float32)
-        h = _murmur3_mix((seed ^ seed).to(tl.uint32), (seed & 0xFFFFFFFF).to(tl.uint32))
-        h = _murmur3_mix(h, ((seed >> 32) & 0xFFFFFFFF).to(tl.uint32))
-        h = _murmur3_mix(h, (here + tl.where(valid, 1 << 29, 0)).to(tl.uint32))
-        dst = base + rows * 64 + 48
-        tl.store(win + dst, tl.log(tl.maximum(u, _TL_RAND_MIN)), mask=rows < M)
-        tl.store(bits + dst + 1, h.to(tl.int32), mask=rows < M)
-        tl.store(bits + dst + 2, valid.to(tl.int32), mask=rows < M)
-        tl.store(bits + dst + 3, draft.to(tl.int32), mask=rows < M)
-        tl.store(local_state, slot.to(tl.int32))
-        tl.store(local_state + 1, (tl.load(seq) < prompt).to(tl.int32))
-    elif b == M * 8 + 1:
-        if COUNTS:
-            lane = tl.arange(0, 8)
-            t = tl.load(table + slot * (M - 1) + lane, mask=lane < M - 1, other=-1)
-            n = tl.sum((t != -1).to(tl.int32), 0).to(tl.int64)
-            avail = (tl.load(cu + 1) - tl.load(cu) - 1).to(tl.int64)
-            tl.store(counts, n)
-            tl.store(counts + 1, tl.minimum(n, avail))
-
-
-@triton.jit
-def _restore_rows(cache, slots, records, index, rank, NROWS: tl.constexpr, UNPACK: tl.constexpr):
-    # Read the current request slot on the device even during ACLGraph replay.
-    row = tl.load(slots + index).to(tl.int64)
-    valid = (row >= 0) & (row < NROWS)
-    off = tl.program_id(0) * 2048 + tl.arange(0, 2048)
-    if UNPACK:
-        keep = valid & (off < 646400)
-        tl.store(cache + row * 646400 + off, tl.load(records + off, mask=keep, other=0), mask=keep)
-    else:
-        src = row * 646400 + off // 16160 * 129280 + rank * 16160 + off % 16160
-        v = tl.load(cache + src, mask=valid & (off < 80800), other=0.0)
-        tl.store(records + off, v, mask=off < 80800)
-
-
 def restore_draft_cache(cache: torch.Tensor, slots: torch.Tensor, ubmem_ctx: UbMemWindowContext) -> None:
     """Gather sharded BF16 [requests,5,129280] cache rows for a dense consumer in place."""
     check_device(cache, slots)
@@ -144,9 +36,9 @@ def restore_draft_cache(cache: torch.Tensor, slots: torch.Tensor, ubmem_ctx: UbM
         raise TypeError("Request slots must be integers")
     local = cache.new_empty((5, 16160))
     for i in range(slots.numel()):
-        _restore_rows[(40,)](cache, slots, local, i, ubmem_ctx.rank, cache.size(0), False)
+        launch("restore_rows", 40, cache, index(slots), local, i, ubmem_ctx.rank, cache.size(0), False)
         dense = ubmem_ctx.all_gather_last_dim_2d(local)
-        _restore_rows[(316,)](cache, slots, dense, i, ubmem_ctx.rank, cache.size(0), True)
+        launch("restore_rows", 40, cache, index(slots), dense, i, ubmem_ctx.rank, cache.size(0), True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,12 +227,14 @@ def run_tp8_verify_and_sample(
             *extra,
         )
     else:
-        _publish_stats[(m * 8 + 2,)](
+        launch(
+            "publish_stats",
+            m * 8 + 2,
             x,
             cache,
             cache.stride(0),
             cache.stride(1),
-            idx_mapping,
+            index(idx_mapping),
             input_ids,
             logits_indices,
             positions,
@@ -349,18 +243,14 @@ def run_tp8_verify_and_sample(
             seq_lens,
             seeds,
             ctx.rank,
-            w.view(torch.int64),
-            w.view(torch.float32),
-            w.view(torch.int32),
+            w,
             scratch[64:],
-            table if table is not None else idx_mapping,
-            cu if cu is not None else idx_mapping,
+            index(table),
+            index(cu),
             counts,
             m,
             SLOT_BYTES // 4,
             DATA_OFFSET // 4,
-            table is not None,
-            has_auto_blockify_blacklist_op=True,
         )
         resolve(*args)
     return VerifyOutput(

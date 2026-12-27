@@ -58,12 +58,12 @@ def test_capability_gate(monkeypatch, name, cube, vector, version, quota, eligib
     packages = {
         "torch": NS(npu=npu),
         "torch_npu": NS(utils=NS(get_cann_version=lambda: version)),
-        "triton.language": NS(),
         "cannbotdsl": NS(get_platform_info=lambda: NS(cube_core_num=cube, vector_core_num=quota)),
     }
-    monkeypatch.setattr(capabilities, "_available", lambda _: True)
+    monkeypatch.setattr(capabilities, "_available", lambda name: name != "triton")
     monkeypatch.setattr(capabilities, "import_module", packages.__getitem__)
     report = kernels.check_compatibility(0)
+    assert not report.triton_available
     assert report.eligible_950dt_tp8 is eligible
     assert (report.cube_cores, report.vector_cores) == (cube, vector)
     assert report.reason
@@ -209,7 +209,6 @@ def test_source_cache_compile_tail(monkeypatch, layout):
 @pytest.mark.parametrize(("stride", "position_type"), [(6, "int64"), (32, "int32")])
 def test_qkv_ring4_consumer_launch(monkeypatch, stride, position_type):
     torch = pytest.importorskip("torch")
-    pytest.importorskip("triton")
     from dsv41_kernels.attention import run_qkv_source_consumer, source_consumer
 
     builds = []

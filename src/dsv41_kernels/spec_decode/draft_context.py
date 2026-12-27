@@ -12,13 +12,17 @@ from ..comm import UbMemWindowContext
 from ..comm.config import TAGGED_GATHER_BASE, WINDOW_BYTES, WORLD_SIZE
 
 
-@device_program
 def _compile_fc_context(grid: CoreGrid):
     from .._internal import ascendc
 
     aot = ascendc.program("draft_fc_context", grid)
     if aot is not None:
         return aot
+    return _compile_fc_context_dsl(grid)
+
+
+@device_program
+def _compile_fc_context_dsl(grid: CoreGrid):
     from ..comm.ubmem_dsl import _tagged_gather_stripe
 
     step, col, base = 640, 32, TAGGED_GATHER_BASE
@@ -322,7 +326,6 @@ def _compile_fc_context(grid: CoreGrid):
     )
 
 
-@device_program
 def _compile_m10_context(grid: CoreGrid):
     """Normalize the six context rows and project their KV in one mixed kernel."""
     from .._internal import ascendc
@@ -330,6 +333,11 @@ def _compile_m10_context(grid: CoreGrid):
     aot = ascendc.program("draft_m10_context", grid)
     if aot is not None:
         return aot
+    return _compile_m10_context_dsl(grid)
+
+
+@device_program
+def _compile_m10_context_dsl(grid: CoreGrid):
     step = 640
     import cannbotdsl as d
     from cannbotdsl import (

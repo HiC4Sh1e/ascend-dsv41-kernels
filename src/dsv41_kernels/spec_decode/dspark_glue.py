@@ -2,29 +2,10 @@
 """Opt-in R17A short-decode kernels. All dispatch decisions use static metadata."""
 
 import torch
-import triton
-import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
 from .._internal.programs import device_program
-from ..engram.gate_triton import _hc_post_tile
-
-
-@triton.jit
-def _init_hc(x, ids, out, mix, mask, BASE: tl.constexpr, COUNT: tl.constexpr):
-    pid = tl.program_id(0)
-    row = pid // 5
-    tile = pid % 5
-    col = tile * 1024 + tl.arange(0, 1024)
-    value = tl.load(x + row * 5120 + col)
-    for i in tl.static_range(4):
-        tl.store(out + (row * 4 + i) * 5120 + col, value)
-    if tile == 0:
-        lane = tl.arange(0, 4)
-        tl.store(mix + row * 4 + lane, (lane == 0).to(tl.float32))
-        if mask is not None:
-            token = tl.load(ids + row)
-            tl.store(mask + row, (token >= BASE) & (token < BASE + COUNT))
+from .._internal.sampling import index, launch
 
 
 def _supported(x, shape, dtype, device):
@@ -47,19 +28,8 @@ def init_hc(
     mask = None if base is None else torch.empty((t,), dtype=torch.bool, device=x.device)
     out = torch.empty((t, 4, 5120), dtype=x.dtype, device=x.device)
     mix = torch.empty((t, 4), dtype=torch.float32, device=x.device)
-    _init_hc[(t * 5,)](x, ids if mask is not None else None, out, mix, mask, base or 0, count)
+    launch("expand_hc", t * 5, x, index(ids if mask is not None else None), out, mix, mask, base or 0, count, False)
     return out, mix, mask
-
-
-@triton.jit
-def _collapse_hc(x, mix, out):
-    pid = tl.program_id(0)
-    row = pid // 10
-    col = (pid % 10) * 512 + tl.arange(0, 512)
-    hc = row * 4 + tl.arange(0, 4)
-    values = tl.load(x + hc[:, None] * 5120 + col[None, :]).to(tl.float32)
-    weights = tl.load(mix + hc)
-    tl.store(out + row * 5120 + col, tl.sum(values * weights[:, None], axis=0).to(tl.bfloat16))
 
 
 def collapse_hc(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor | None:
@@ -72,24 +42,10 @@ def collapse_hc(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor | None:
     if not _supported(mix, (t, 4), torch.float32, x.device):
         return None
     out = torch.empty((t, 5120), dtype=x.dtype, device=x.device)
-    _collapse_hc[(t * 10,)](x, mix, out)
+    launch("collapse_hc", t * 10, None, x, None, None, mix, out)
     return out
 
 
-@triton.jit
-def _post_collapse_hc(x, residual, post, comb, mix, output):
-    pid = tl.program_id(0)
-    row = pid // 10
-    col = (pid % 10) * 512 + tl.arange(0, 512)
-    branch = tl.arange(0, 4)
-    values = _hc_post_tile(
-        residual, x, post, comb, row, branch[:, None], col[None, :], col[None, :] < 5120, 4 * 5120, 5120, 5120, 4
-    )
-    weights = tl.load(mix + row * 4 + branch)
-    tl.store(output + row * 5120 + col, tl.sum(values * weights[:, None], 0).to(tl.bfloat16))
-
-
-@device_program
 def _compile_tail_post(rows):
     """Fused native HcPost and HC collapse on 50 or 60 AIVs."""
     from .._internal import ascendc
@@ -97,6 +53,11 @@ def _compile_tail_post(rows):
     aot = ascendc.program(f"dspark_tail_post_t{rows}")
     if aot is not None:
         return aot
+    return _compile_tail_post_dsl(rows)
+
+
+@device_program
+def _compile_tail_post_dsl(rows):
     import cannbotdsl as d
     from cannbotdsl import PIPE, Buffer, MemLoc, Tensor, get_block_idx, host, kernel, mem_copy
     from cannbotdsl import dtypes as dt
@@ -221,18 +182,8 @@ def post_collapse_hc(
     if vector_cores == 64:
         _compile_tail_post(t)(x, residual, post, comb, mix, out)
     else:
-        _post_collapse_hc[(t * 10,)](x, residual, post, comb, mix, out, enable_fp_fusion=False)
+        launch("collapse_hc", t * 10, x, residual, post, comb, mix, out)
     return out
-
-
-@triton.jit
-def _mean4(x, out):
-    p = tl.program_id(0)
-    row = p // 10
-    col = (p % 10) * 512 + tl.arange(0, 512)
-    hc = row * 4 + tl.arange(0, 4)
-    v = tl.load(x + hc[:, None] * 5120 + col[None, :]).to(tl.float32)
-    tl.store(out + row * 5120 + col, (tl.sum(v, axis=0) * 0.25).to(tl.bfloat16))
 
 
 def aux_mean(x: torch.Tensor) -> torch.Tensor:
@@ -240,34 +191,8 @@ def aux_mean(x: torch.Tensor) -> torch.Tensor:
     if x.device.type != "npu" or not _supported(x, (6, 4, 5120), torch.bfloat16, x.device):
         return x.mean(dim=1)
     out = x.new_empty((6, 5120))
-    _mean4[(60,)](x, out)
+    launch("collapse_hc", 60, None, x, None, None, None, out)
     return out
-
-
-@triton.jit
-def _rotate_tail(ptr, row, cos, sin):
-    off = row * 512 + 448 + tl.arange(0, 32) * 2
-    even = tl.load(ptr + off).to(tl.float32)
-    odd = tl.load(ptr + off + 1).to(tl.float32)
-    # All pairs are private to this program. The first store depends on both loads.
-    tl.store(ptr + off, (even * cos[0] - odd * sin[0]).to(tl.bfloat16))
-    tl.store(ptr + off + 1, (odd * cos[1] + even * sin[1]).to(tl.bfloat16))
-
-
-@triton.jit
-def _context_rope(pos, c, s, k0, k1, k2, N: tl.constexpr):
-    row = tl.program_id(0)
-    p = tl.load(pos + row)
-    p = tl.where(p < 0, p + N, p)
-    # Match torch negative indices, never address past the table for padded rows.
-    p = tl.where((p >= 0) & (p < N), p, 0)
-    off = p * 64 + tl.arange(0, 32) * 2
-    # The native interleaved RoPE consumes BF16 cos/sin even with an FP32 cache.
-    cos = (tl.load(c + off).to(tl.bfloat16).to(tl.float32), tl.load(c + off + 1).to(tl.bfloat16).to(tl.float32))
-    sin = (tl.load(s + off).to(tl.bfloat16).to(tl.float32), tl.load(s + off + 1).to(tl.bfloat16).to(tl.float32))
-    _rotate_tail(k0, row, cos, sin)
-    _rotate_tail(k1, row, cos, sin)
-    _rotate_tail(k2, row, cos, sin)
 
 
 def run_dspark_glue(
@@ -294,13 +219,7 @@ def run_dspark_glue(
     check_tensor(sine, tuple(cosine.shape), torch.float32)
     for key in (k0, k1, k2):
         check_tensor(key, (6, 512), torch.bfloat16)
-    _context_rope[(6,)](positions, cosine, sine, k0, k1, k2, n)
-
-
-@triton.jit
-def _padding(mask, valid, size):
-    idx = tl.arange(0, 128)
-    tl.store(mask + idx, idx >= valid, mask=idx < size)
+    launch("context_rope", 18, index(positions), cosine, sine, k0, k1, k2, n)
 
 
 def write_padding(mask: torch.Tensor, valid: int) -> bool:
@@ -314,20 +233,8 @@ def write_padding(mask: torch.Tensor, valid: int) -> bool:
         or torch.compiler.is_compiling()
     ):
         return False
-    _padding[(1,)](mask, valid, mask.numel())
+    launch("padding", 1, mask, valid, mask.numel())
     return True
-
-
-@triton.jit
-def _draft_counts(table, mapping, cu, drafted, verified, ROWS: tl.constexpr):
-    row = tl.load(mapping).to(tl.int64)
-    row = tl.where(row < 0, row + ROWS, row)
-    col = tl.arange(0, 8)
-    token = tl.load(table + row * 5 + col, mask=(col < 5) & (row >= 0) & (row < ROWS), other=-1)
-    count = tl.sum((token != -1).to(tl.int32), axis=0).to(tl.int64)
-    available = (tl.load(cu + 1) - tl.load(cu) - 1).to(tl.int64)
-    tl.store(drafted, count)
-    tl.store(verified, tl.minimum(count, available))
 
 
 def draft_counts(
@@ -348,11 +255,10 @@ def draft_counts(
         return None
     drafted = torch.empty((1,), dtype=torch.int64, device=table.device)
     verified = torch.empty_like(drafted)
-    _draft_counts[(1,)](table, mapping, cu, drafted, verified, table.shape[0])
+    launch("draft_counts", 1, index(table), index(mapping), index(cu), drafted, verified, table.shape[0])
     return drafted, verified
 
 
-@device_program
 def _compile_m9_tail(rows):
     """Six rows, ten 512-wide tiles per row. Keep all four outputs on the caller stream."""
     from .._internal import ascendc
@@ -360,6 +266,11 @@ def _compile_m9_tail(rows):
     aot = ascendc.program(f"dspark_m9_tail_t{rows}")
     if aot is not None:
         return aot
+    return _compile_m9_tail_dsl(rows)
+
+
+@device_program
+def _compile_m9_tail_dsl(rows):
     import cannbotdsl as d
     from cannbotdsl import PIPE, Buffer, MemLoc, Tensor, get_block_idx, host, kernel, mem_copy
     from cannbotdsl import dtypes as dt

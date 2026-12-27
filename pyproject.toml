@@ -8,13 +8,14 @@ dynamic = ["version"]
 description = "Ascend TP8 decode kernels for DeepSeek-V4.1"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["torch", "torch-npu", "triton", "cannbotdsl"]
+dependencies = ["torch", "torch-npu", "cannbotdsl"]
 
 [tool.hatch.version]
 path = "src/dsv41_kernels/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dsv41_kernels"]
+artifacts = ["src/dsv41_kernels/libdsv41_ascendc_aot.so"]
 
 [tool.ruff]
 target-version = "py310"
@@ -46,7 +47,7 @@ files = [
 follow_imports = "silent"
 
 [[tool.mypy.overrides]]
-module = ["torch_npu.*", "cannbotdsl.*", "triton.*"]
+module = ["torch_npu.*", "cannbotdsl.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

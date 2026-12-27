@@ -2,13 +2,11 @@
 """TP8 DSpark on Ascend950. One 16,160-row shard per rank, one MIX launch."""
 
 import torch
-import triton
-import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
 from .._internal.core_grid import CoreGrid, stream_grid
 from .._internal.programs import device_program
-from .._internal.sampling import _log1p_neg_stable, murmur3_uniform32, spec_step_seed
+from .._internal.sampling import index, launch, score
 from .._internal.sync_contract import MARKOV_EMB_READY, MARKOV_NEXT_SYNC, MARKOV_REDUCE_SYNC
 from ..comm import UbMemWindowContext
 
@@ -18,140 +16,38 @@ R = 256
 S = 5
 
 
-@triton.jit
-def _prepare(
-    idx,
-    positions,
-    prev,
-    temperatures,
-    seeds,
-    rows,
-    meta,
-    noise,
-    rank,
-    NREQ: tl.constexpr,
-    NROW: tl.constexpr,
-    MAPPED: tl.constexpr,
-    HAS_TEMP: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    block = tl.program_id(0)
-    req = tl.load(idx).to(tl.int32)
-    valid = (req >= 0) & (req < NREQ)
-    temp = tl.load(temperatures + req, mask=valid, other=0.0).to(tl.float32) if HAS_TEMP else 0.0
-    if block == 0:
-        tok = tl.load(prev, mask=valid, other=0).to(tl.int32)
-        row = tl.load(rows + req, mask=valid, other=-1).to(tl.int32) if MAPPED else req
-        row = tl.where(valid & (row >= 0) & (row < NROW), row, -1)
-        tl.store(meta, tl.where((tok >= 0) & (tok < 129280), tok, 0))
-        tl.store(meta + 1, row)
-        tl.store(
-            meta + 2, tl.full((), 0.0, tl.float32).to(tl.int32) if not HAS_TEMP else temp.to(tl.int32, bitcast=True)
+def _prepare_markov(mapping, positions, previous, temps, seeds, rows, meta, noise, rank, requests, capacity):
+    launch(
+        "prepare_markov", 40 if temps is not None else 1,
+        index(mapping), index(positions), index(previous), score(temps), index(seeds), index(rows),
+        meta, noise, rank, requests, capacity,
+    )
+
+
+class _PrepareGrid:
+    """vLLM DSpark calls the fixed-grid entry when SWA did not prepare the noise."""
+
+    def __getitem__(self, grid):
+        if grid != (40,):
+            raise ValueError("Markov noise needs eight tiles for each of five rows")
+        return self.run
+
+    @staticmethod
+    def run(
+        mapping, positions, previous, temps, seeds, rows, meta, noise, rank, requests, capacity,
+        mapped, stochastic, block, *, has_auto_blockify_blacklist_op=True,
+    ):
+        if not stochastic or block != 2048 or temps is None or seeds is None:
+            raise ValueError("Expected stochastic Markov preparation with 2048-column tiles")
+        _prepare_markov(
+            mapping, positions, previous, temps, seeds, rows if mapped else None,
+            meta, noise, rank, requests, capacity,
         )
-    if HAS_TEMP:
-        if temp > 0.0:
-            step = block // (16384 // BLOCK)
-            col = (block % (16384 // BLOCK)) * BLOCK + tl.arange(0, BLOCK)
-            seed = spec_step_seed(tl.load(seeds + req), step)
-            pos = tl.load(positions + step).to(tl.int64) - 1 + (1 << 30)
-            # vLLM drafting stream. Never renumber keys within a shard.
-            u = murmur3_uniform32(seed, pos, rank * 16160 + col)
-            tl.store(noise + step * 16160 + col, -tl.log(-_log1p_neg_stable(u)), mask=col < 16160)
 
 
-@triton.jit
-def _opt65_swa_plan5(
-    slots,
-    cu,
-    pos,
-    seq,
-    coords,
-    flat,
-    idx,
-    lengths,
-    c0,
-    s0,
-    c1,
-    s1,
-    oc0,
-    os0,
-    oc1,
-    os1,
-    plan,
-    table,
-    PAGE: tl.constexpr,
-    N: tl.constexpr,
-    idx_map,
-    sample_pos,
-    prev,
-    temperatures,
-    seeds,
-    meta,
-    noise,
-    rank,
-    NREQ: tl.constexpr,
-    NROW: tl.constexpr,
-    PREP: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if PREP:
-        if pid < 40:
-            _prepare(
-                idx_map,
-                sample_pos,
-                prev,
-                temperatures,
-                seeds,
-                idx_map,
-                meta,
-                noise,
-                rank,
-                NREQ,
-                NROW,
-                False,
-                True,
-                2048,
-            )
-            return
-        pid -= 40
-    if pid == 11:
-        row = tl.minimum(5, tl.maximum(0, tl.load(cu + 1)))
-        off = tl.arange(0, 1024)
-        tl.store(plan + off, tl.load(table + row * 1024 + off))
-    elif pid == 0:
-        tok = tl.arange(0, 8)
-        slot = tl.load(slots + tok, tok < 5, other=-1).to(tl.int64)
-        end = tl.load(cu + 1)
-        valid = (tok < end) & (slot >= 0)
-        physical = tl.maximum(slot, 0)
-        tl.store(flat + tok, tl.where(valid, slot, -1), tok < 5)
-        tl.store(coords + tok * 2, tl.where(valid, physical // PAGE, -1), tok < 5)
-        tl.store(coords + tok * 2 + 1, tl.where(valid, physical % PAGE, -1), tok < 5)
-    elif pid <= 5:
-        row = pid - 1
-        p = tl.load(pos + row)
-        off = tl.arange(0, 64)
-        src = tl.where((p >= 0) & (p < N), p, 0).to(tl.int32) * 64 + off
-        dst = row * 64 + off
-        tl.store(oc0 + dst, tl.load(c0 + src))
-        tl.store(os0 + dst, tl.load(s0 + src))
-        tl.store(oc1 + dst, tl.load(c1 + src))
-        tl.store(os1 + dst, tl.load(s1 + src))
-    else:
-        # One request, five query rows. Preserve the invalid suffix even if
-        # the previous graph replay wrote a longer window into this buffer.
-        row = pid - 6
-        end = tl.load(cu + 1)
-        query_len = end - tl.load(cu)
-        seq_len = tl.load(seq)
-        start = tl.maximum(seq_len - query_len - 128, 0)
-        count = tl.where(row < end, seq_len - start, 0)
-        col = tl.arange(0, 256)
-        tl.store(idx + row * 256 + col, tl.where(col < count, start + col, -1))
-        tl.store(lengths + row, count)
+_prepare = _PrepareGrid()
 
 
-@device_program
 def _compile(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid):
     if pause == 8 and local != sharded:
         from .._internal import ascendc
@@ -160,6 +56,11 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid)
         aot = ascendc.program(tag, grid)
         if aot is not None:
             return aot
+    return _compile_dsl(local, sharded, wide, pause, grid)
+
+
+@device_program
+def _compile_dsl(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid):
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,
@@ -738,26 +639,33 @@ def run_swa_plan5(
     check_tensor(flat, (5,), torch.int64)
     check_tensor(indices, (5, 1, 256))
     check_tensor(lengths, (5, 1))
+    for source, output in zip(rope_tables, rope_rows, strict=True):
+        if source.dtype != output.dtype:
+            raise TypeError("RoPE input and output must share a storage type")
     args = (
-        slots,
-        cu,
-        positions,
-        seq,
+        index(slots),
+        index(cu),
+        index(positions),
+        index(seq),
         coords,
         flat,
-        indices,
-        lengths,
+        index(indices),
+        index(lengths),
         *rope_tables,
         *rope_rows,
+        *(t.element_size() for t in rope_tables),
         plan,
         table,
+        plan.element_size(),
         page_size,
         n,
     )
     if not prep:
         if any(t is not None for t in operands):
             raise ValueError("Incomplete Markov preparation inputs")
-        _opt65_swa_plan5[(12,)](*args, None, None, None, None, None, None, None, 0, 0, 0, False)
+        launch(
+            "swa_plan", 12, *args, index(None), index(None), index(None), score(None), index(None), None, None, 0, 0, 0
+        )
         return None
     if (
         temperature is None
@@ -775,8 +683,20 @@ def run_swa_plan5(
     nreq = min(cache_rows, temperature.numel(), seeds.numel())
     meta = slots.new_empty(8, dtype=torch.int32) if meta_out is None else meta_out
     noise = slots.new_empty((S, C), dtype=torch.float32) if noise_out is None else noise_out
-    _opt65_swa_plan5[(52,)](
-        *args, *operands, meta, noise, rank, nreq, cache_rows, True, has_auto_blockify_blacklist_op=True
+    launch(
+        "swa_plan",
+        52,
+        *args,
+        index(idx_mapping),
+        index(sample_positions),
+        index(previous),
+        score(temperature),
+        index(seeds),
+        meta,
+        noise,
+        rank,
+        nreq,
+        cache_rows,
     )
     return meta, noise
 
@@ -849,22 +769,9 @@ def run_tp8_dspark_markov_chain(
     else:
         meta = logits.new_empty(8, dtype=torch.int32)
         noise = logits.new_empty((S, C), dtype=torch.float32)
-        _prepare[(40 if random else 1,)](
-            idx_mapping,
-            positions,
-            previous,
-            temperature if random else noise,
-            seeds if random else previous,
-            rows,
-            meta,
-            noise,
-            ubmem_ctx.rank,
-            nreq,
-            nrow,
-            mapped,
-            random,
-            2048,
-            has_auto_blockify_blacklist_op=True,
+        _prepare_markov(
+            idx_mapping, positions, previous, temperature, seeds, rows if mapped else None,
+            meta, noise, ubmem_ctx.rank, nreq, nrow,
         )
     wide = sharded and draft_tokens.dtype == torch.int64
     dest = draft_tokens if wide or draft_tokens.dtype == torch.int32 else logits.new_empty(S, dtype=torch.int32)

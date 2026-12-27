@@ -9,7 +9,6 @@ from .._internal.programs import device_program
 from ..comm.config import VERIFY_INBOX_OFFSET
 
 
-@device_program
 def compile_fused_verify(
     idx_int64: bool, stage_config: bool | tuple[int, ...] | None, tagged: bool, pause: int, grid: CoreGrid
 ) -> Callable[..., Any]:
@@ -18,10 +17,20 @@ def compile_fused_verify(
     if pause == 8:
         from .._internal import ascendc
 
-        tag = f"verify_fused_{'i64' if idx_int64 else 'i32'}_{'staged' if stage else 'plain'}_{'tagged' if tagged else 'ring'}"
+        dtype = "i64" if idx_int64 else "i32"
+        layout = "staged" if stage else "plain"
+        tag = f"verify_fused_{dtype}_{layout}_{'tagged' if tagged else 'ring'}"
         aot = ascendc.program(tag, grid)
         if aot is not None:
             return aot
+    return _compile_fused_verify_dsl(idx_int64, stage_config, tagged, pause, grid)
+
+
+@device_program
+def _compile_fused_verify_dsl(
+    idx_int64: bool, stage_config: bool | tuple[int, ...] | None, tagged: bool, pause: int, grid: CoreGrid
+) -> Callable[..., Any]:
+    stage = bool(stage_config)
     inbox_offset = VERIFY_INBOX_OFFSET
     active_readers = 54 if stage else 16
     # The first 48 stats and six RNG owners define the reduction order.
@@ -873,7 +882,9 @@ def compile_fused_verify(
                 scalar.vec_store_bypass(sizes.ptr(0), dt.int32(first + 1) if partial == 0 else dt.int32(0))
                 scalar.vec_store_bypass(sizes.ptr(1), dt.int32(m - 1 - first) if partial == 0 else dt.int32(0))
                 if d.const_expr(stage):
-                    _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width)
+                    _stage_bonus(
+                        partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width
+                    )
                 _publish(peers, rank, DONE_OFFSET + slot * FLAG_ROW_BYTES, epoch)
                 scalar.vec_store_bypass(_counter(window).ptr(0), epoch + dt.uint64(2))
                 scalar.data_barrier(scope="gm")
@@ -1253,7 +1264,9 @@ def compile_fused_verify(
                 scalar.vec_store_bypass(sizes.ptr(0), dt.int32(first + 1) if partial == 0 else dt.int32(0))
                 scalar.vec_store_bypass(sizes.ptr(1), dt.int32(m - 1 - first) if partial == 0 else dt.int32(0))
                 if d.const_expr(stage):
-                    _stage_bonus(partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width)
+                    _stage_bonus(
+                        partial, first, req, token, qids, last, total, history, bins, next_prefill, hist, bin_width
+                    )
                 scalar.vec_store_bypass(counter, epoch + dt.uint64(1))
                 scalar.data_barrier(scope="gm")
 
@@ -1650,7 +1663,6 @@ def compile_fused_verify(
         )
 
 
-@device_program
 def compile_resolve(m: int, pause: int) -> Callable[..., Any]:
     """Compile the uncounted or variable-length TP8 verifier for six or seven rows."""
     if m == 6 and pause == 8:
@@ -1659,6 +1671,11 @@ def compile_resolve(m: int, pause: int) -> Callable[..., Any]:
         aot = ascendc.program("verify_resolve_t6")
         if aot is not None:
             return aot
+    return _compile_resolve_dsl(m, pause)
+
+
+@device_program
+def _compile_resolve_dsl(m: int, pause: int) -> Callable[..., Any]:
     import cannbotdsl as d
     from cannbotdsl import (
         PIPE,

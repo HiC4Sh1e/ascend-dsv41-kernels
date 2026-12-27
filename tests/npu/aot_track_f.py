@@ -18,7 +18,7 @@ from dsv41_kernels._internal import ascendc
 from dsv41_kernels.attention import allocate_fused_mla_workspace, build_qsmla_n8_metadata
 from dsv41_kernels.attention.decode_plan import build_decode_plan
 from dsv41_kernels.comm import UbMemWindowContext
-from dsv41_kernels.fused_layer import build_fused_group_descriptor, group_compose, launch_fused_decode_group
+from dsv41_kernels.fused_layer import adapters, build_fused_group_descriptor, group_compose, launch_fused_decode_group
 from dsv41_kernels.moe.fp4_moe import DN_BIG, DN_TILE_BYTES, KP, N_UP
 
 BF, F, I32, U, FP8 = torch.bfloat16, torch.float32, torch.int32, torch.uint8, torch.float8_e4m3fn
@@ -175,19 +175,62 @@ def limited_stream(n):
         npu.reset_stream_limit(stream)
 
 
+def replay_us(graph, stream, options):
+    """Return average per replay, keeping the TP8 reduction outside the window."""
+    if options.device_events:
+        start = npu.Event(enable_timing=True)
+        end = npu.Event(enable_timing=True)
+        # All ranks enter the same TP8 graph before the first timed event.
+        # This excludes arrival skew from the Gloo control barrier.
+        for _ in range(10):
+            graph.replay()
+        start.record(stream)
+        for _ in range(options.replays):
+            graph.replay()
+        end.record(stream)
+        stream.synchronize()
+        return start.elapsed_time(end) * 1000 / options.replays
+    start = time.perf_counter()
+    for _ in range(options.replays):
+        graph.replay()
+    stream.synchronize()
+    return (time.perf_counter() - start) * 1e6 / options.replays
+
+
 def run_case(spec, name, ctx, control, options, reference):
     device = npu.current_stream().device
-    entries = fixture(spec, device, layers=options.layers)
-    desc = build_fused_group_descriptor(entries, device)
+    m1 = name == "track_f_m1_20l"
+    entries = fixture(spec, device, layers=20 if m1 else options.layers)
     w4a, mla, mhc, _, moe, front = entries[0]
     x = torch.empty((spec.layer_spec.num_tokens, H), dtype=BF, device=device)
     kv = [entry[1].ori_kv for entry in entries]
     mutable = [mhc.pre, mhc.post, mhc.comb, front.activation, front.activation_scale, *kv]
+    consumer = None
+    if m1:
+        positions = torch.arange(122, 128, dtype=torch.int64, device=device)
+        used = torch.tensor([128], dtype=torch.int32, device=device)
+        mutable.extend([mla.cmp_indices, mla.cmp_lengths])
+        kinds = [2] + [int(index in (4, 8, 12, 16)) for index in range(1, 20)]
+        desc = adapters.build_fused_group_descriptor(entries, device, stage1_kinds=kinds)
+        cache = torch.zeros((1, 69632), dtype=U, device=device)
+        consumer = adapters.C1ConsumerGroupContext(
+            cache[:, :8192],
+            cache[:, 65536:66048],
+            torch.zeros((1, 1), dtype=torch.int32, device=device),
+            positions,
+            used,
+            torch.zeros((6, 2048), dtype=torch.int32, device=device),
+            torch.zeros((6, 1), dtype=torch.int32, device=device),
+        )
+    else:
+        desc = build_fused_group_descriptor(entries, device)
     initial = [v.clone() for v in mutable]
     npu.synchronize()
 
     def launch():
-        return launch_fused_decode_group(spec, desc, len(entries), ctx, w4a, mla, mhc, (1e-6, 1e-6), moe, front, x)
+        return launch_fused_decode_group(
+            spec, desc, len(entries), ctx, w4a, mla, mhc, (1e-6, 1e-6), moe, front, x, consumer_context=consumer
+        )
 
     intermediates = []
 
@@ -199,13 +242,15 @@ def run_case(spec, name, ctx, control, options, reference):
         if len(entries) > 1:
             outputs.extend(tail)
         if len(entries) > 1 or not spec.head_mla_only:
-            outputs.extend([front.query, front.combined])
+            outputs.extend([front.query, front.combined, front.quantized_q, front.scale_staging[:, :40]])
         if len(entries) > 1 + int(spec.tail_boundary_moe):
             outputs.append(ping)
         if not spec.tail_boundary_moe:
             outputs.extend([state.hidden, state.fp8, state.fp8_scale])
             if len(entries) > 2:
                 outputs.append(result[3])
+        if m1:
+            outputs.extend([result[3], mla.cmp_indices, mla.cmp_lengths, consumer.counts])
         return [t.view(U).cpu() for t in (*outputs, *intermediates)]
 
     def restore():
@@ -215,9 +260,11 @@ def run_case(spec, name, ctx, control, options, reference):
 
     if options.interleave:
         if reference is None or options.samples % 2:
-            raise ValueError("Supply a baseline 24-unit library and an even number of paired rounds")
+            raise ValueError("Supply a matching baseline library and an even number of paired rounds")
         gold = {}
         for n in options.grids:
+            if m1 and n != 32:
+                continue
             with limited_stream(n) as stream:
                 mla.metadata, mla.workspace, mla.address_workspace = buffers(
                     spec.layer_spec.num_tokens, device, mla.ori_lengths, mla.cu
@@ -276,11 +323,7 @@ def run_case(spec, name, ctx, control, options, reference):
                         intermediates[:] = held
                         restore()
                         dist.barrier(group=control)
-                        t0 = time.perf_counter()
-                        for _ in range(options.replays):
-                            graph.replay()
-                        stream.synchronize()
-                        elapsed = torch.tensor((time.perf_counter() - t0) * 1e6 / options.replays, dtype=torch.float64)
+                        elapsed = torch.tensor(replay_us(graph, stream, options), dtype=torch.float64)
                         dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=control)
                         timings[idx].append(elapsed.item())
                         verify("repeated", captured, idx)
@@ -288,7 +331,7 @@ def run_case(spec, name, ctx, control, options, reference):
                     graph.reset()
                 if ctx.rank == 0:
                     a, b = map(statistics.median, timings)
-                    delta = [x - y for x, y in zip(*timings, strict=True)]
+                    delta = [y - x for x, y in zip(*timings, strict=True)]
                     print(
                         name,
                         n,
@@ -302,12 +345,12 @@ def run_case(spec, name, ctx, control, options, reference):
                         "paired_median_us",
                         round(statistics.median(delta), 3),
                         "wins",
-                        sum(d > 0 for d in delta),
+                        sum(d < 0 for d in delta),
                         "of",
                         len(delta),
                         flush=True,
                     )
-                    print("rank_max_us", name, n, [[round(x, 3) for x in series] for series in timings], flush=True)
+                    print("rank_max_us", name, n, timings, flush=True)
         return
 
     if reference is None:
@@ -396,13 +439,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--interleave", action="store_true", help="ABBA comparison with --gold-library on every requested grid"
     )
-    parser.add_argument("--gold-library", help="Frozen Round 1 AOT library for independent 32/64 comparisons")
+    parser.add_argument("--gold-library", help="Frozen AOT library with matching grid variants")
     parser.add_argument("--grids", type=int, nargs="+", choices=[28, 32, 36], default=[32, 28])
     parser.add_argument("--layers", type=int, choices=[1, 2, 3], default=3)
-    parser.add_argument("--case", choices=["head", "tail", "draft"])
+    parser.add_argument("--case", choices=["head", "tail", "draft", "m1_20l"])
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--replays", type=int, default=40)
+    parser.add_argument("--device-events", action="store_true")
     options = parser.parse_args()
+    if options.case == "m1_20l" and (not options.interleave or 32 not in options.grids):
+        parser.error("m1_20l requires --interleave and grid 32")
     if min(options.samples, options.replays) <= 0:
         parser.error("samples and replays must be positive")
     npu.set_device(dist.get_node_local_rank())
@@ -414,6 +460,8 @@ if __name__ == "__main__":
         try:
             reference = ctypes.CDLL(options.gold_library) if options.gold_library else None
             for spec, name in group_compose.track_f_variants().items():
+                if name == "track_f_m1_20l" and not options.interleave:
+                    continue
                 if not options.case or name == "track_f_" + options.case:
                     run_case(spec, name, win, group, options, reference)
         finally:

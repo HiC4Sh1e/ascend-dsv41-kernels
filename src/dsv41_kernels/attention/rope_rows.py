@@ -2,23 +2,25 @@
 """Gather two registered RoPE pairs into their existing graph buffers."""
 
 import torch
-import triton
-import triton.language as tl
+
+from .._internal import ascendc
 
 
-@triton.jit
-def _gather_rope_rows(pos, c0, s0, c1, s1, oc0, os0, oc1, os1, N: tl.constexpr):
-    row = tl.program_id(0)
-    p = tl.load(pos + row)
-    # Only valid absolute token positions enter the cached gather path.
-    valid = (p >= 0) & (p < N)
-    offset = tl.arange(0, 64)
-    src = tl.where(valid, p, 0).to(tl.int32) * 64 + offset
-    dst = row * 64 + offset
-    tl.store(oc0 + dst, tl.load(c0 + src))
-    tl.store(os0 + dst, tl.load(s0 + src))
-    tl.store(oc1 + dst, tl.load(c1 + src))
-    tl.store(os1 + dst, tl.load(s1 + src))
+def _launch(name, *args):
+    # Scalar pointer fields let optional buffers remain null across graph capture.
+    program = ascendc.program(name)
+    if program is None:
+        raise RuntimeError(f"Missing {name} in libdsv41_ascendc_aot.so. Run make -C ascendc install")
+    device = torch.npu.current_stream().device
+    flat = []
+    for arg in args:
+        if isinstance(arg, torch.Tensor):
+            if arg.device != device:
+                raise ValueError(f"{name} requires tensors on {device}")
+            flat.append(arg.data_ptr())
+        else:
+            flat.append(0 if arg is None else arg)
+    program(*flat)
 
 
 def gather_rope_rows(positions: torch.Tensor, pairs: tuple) -> bool:
@@ -40,5 +42,8 @@ def gather_rope_rows(positions: torch.Tensor, pairs: tuple) -> bool:
         x.device != positions.device or x.dtype != torch.float32 or not x.is_contiguous() for x in (*sources, *outputs)
     ):
         return False
-    _gather_rope_rows[(t,)](positions, *sources, *outputs, N=capacity)
+    if positions.dtype not in (torch.int32, torch.int64):
+        return False
+    if t:
+        _launch("gather_rope_rows", positions, *sources, *outputs, t, capacity, positions.dtype == torch.int64)
     return True

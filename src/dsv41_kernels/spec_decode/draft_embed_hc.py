@@ -3,30 +3,9 @@
 """Five draft rows expanded to four HC branches in one launch."""
 
 import torch
-import triton
-import triton.language as tl
 
 from .._internal.checks import check_device, check_tensor
-
-
-@triton.jit
-def _draft_embedding_hc5(ids, table, out, mix, mask, BASE: tl.constexpr, COUNT: tl.constexpr):
-    pid = tl.program_id(0)
-    row = pid // 10
-    col = pid % 10 * 512 + tl.arange(0, 512)
-    token = tl.load(ids + row)
-    # The caller supplies one bonus token and four vocabulary mask tokens.
-    # Keep the table byte offset bounded even in a padded graph.
-    valid = (token >= 0) & (token < 129280)
-    source = tl.where(valid, token, 0).to(tl.int32)
-    data = tl.load(table + source * 5120 + col, mask=valid, other=0.0)
-    for branch in tl.static_range(4):
-        tl.store(out + (row * 4 + branch) * 5120 + col, data)
-    if pid % 10 == 0:
-        lane = tl.arange(0, 4)
-        tl.store(mix + row * 4 + lane, (lane == 0).to(tl.float32))
-        if mask is not None:
-            tl.store(mask + row, (token >= BASE) & (token < BASE + COUNT))
+from .._internal.sampling import index, launch
 
 
 def run_draft_embedding_hc5(
@@ -41,5 +20,5 @@ def run_draft_embedding_hc5(
     mask = None if image_base is None else ids.new_empty((5,), dtype=torch.bool)
     out = table.new_empty((5, 4, 5120))
     mix = ids.new_empty((5, 4), dtype=torch.float32)
-    _draft_embedding_hc5[(50,)](ids, table, out, mix, mask, image_base or 0, image_count)
+    launch("expand_hc", 50, table, index(ids), out, mix, mask, image_base or 0, image_count, True)
     return out, mix, mask

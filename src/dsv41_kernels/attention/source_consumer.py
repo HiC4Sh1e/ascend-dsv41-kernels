@@ -4,8 +4,6 @@
 import functools
 
 import torch
-import triton
-import triton.language as tl
 
 from .._internal.core_grid import TRACK_F_GRID, stream_grid
 from .._internal.sync_contract import (
@@ -13,67 +11,8 @@ from .._internal.sync_contract import (
     STANDALONE_CONSUMER_GM_BRIDGE_PRODUCED,
     STANDALONE_CONSUMER_SCORE_READY,
 )
-from .qsli_decode import _finish_qsli, _publish_qsli_plan, can_decode_qsli
-
-
-@triton.jit
-def _publish_full_index(
-    selected,
-    pos,
-    blocks,
-    counts,
-    cu,
-    used,
-    out,
-    lengths,
-    live_blocks,
-    live_counts,
-    plan,
-    ROWS: tl.constexpr,
-    SHORT: tl.constexpr,
-):
-    # Existing QSLI plan generation reads counts only when used > 2048.
-    # It never depends on values written concurrently by other programs.
-    block = tl.program_id(0)
-    start: tl.constexpr = 14 if ROWS == 6 else 7
-    if block < start:
-        if ROWS == 6:
-            _publish_qsli_plan(selected, pos, counts, cu, used, out, lengths, plan)
-        else:
-            _finish_qsli(selected, pos, cu, used, out, lengths, 1)
-    elif block == start:
-        idx = tl.arange(0, 8)
-        mask = idx < ROWS
-        if SHORT:
-            length = tl.load(used)
-            live = tl.load(cu + 1)
-            if (length <= 512) & (live == ROWS):
-                visible = tl.maximum(length - live + idx + 1, 0)
-                # Mirror the skipped CANN output. Later partial replays
-                # leave the inactive rows of this private scratch untouched.
-                tl.store(counts + idx, (visible + 7) // 8, mask=mask)
-                tl.store(live_counts + idx, (visible + 7) // 8, mask=mask)
-                return
-        vals = tl.load(counts + idx, mask=mask, other=0)
-        tl.store(live_counts + idx, vals, mask=mask)
-    else:
-        # Up to 512 visible tokens, each row has at most 64 candidate
-        # blocks. All of them are selected in chronological block order.
-        worker = block - start - 1
-        off = tl.arange(0, 512)
-        dst = worker * 512 + off
-        if SHORT:
-            length = tl.load(used)
-            live = tl.load(cu + 1)
-            if (length <= 512) & (live == ROWS):
-                row = worker // 4
-                visible = tl.maximum(length - live + row + 1, 0)
-                candidate = worker % 4 * 512 + off
-                values = tl.where(candidate * 8 < visible, candidate, -1)
-                tl.store(blocks + dst, values)
-                tl.store(live_blocks + dst, values)
-                return
-        tl.store(live_blocks + dst, tl.load(blocks + dst))
+from .qsli_decode import can_decode_qsli
+from .rope_rows import _launch
 
 
 def _publishable(q, common, dst, counts, positions, out, lengths):
@@ -103,8 +42,8 @@ def _publishable(q, common, dst, counts, positions, out, lengths):
 def publish_full_index(indices, positions, blocks, counts, common, out, lengths, dst, dst_counts, *, short):
     rows = indices.shape[0]
     plan = torch.empty(1024, dtype=torch.int32, device=indices.device) if rows == 6 else None
-    programs = (14 if rows == 6 else 7) + 1 + rows * 4
-    _publish_full_index[(programs,)](
+    _launch(
+        "publish_full_index",
         indices,
         positions,
         blocks,
@@ -118,6 +57,7 @@ def publish_full_index(indices, positions, blocks, counts, common, out, lengths,
         plan,
         rows,
         short,
+        positions.dtype == torch.int64,
     )
     return plan
 
@@ -268,7 +208,14 @@ def compile_source_consumer(
     gm_bridge=False,
 ):
     """Keep stock MXFP4 dot and ordered BF16 accumulation. Fuse only candidate selection."""
-    if not body_only and rows == 6 and ratio == 1 and pdtype == torch.int64 and prefix_stride in (6, 32) and score_ring_depth == 4:
+    if (
+        not body_only
+        and rows == 6
+        and ratio == 1
+        and pdtype == torch.int64
+        and prefix_stride in (6, 32)
+        and score_ring_depth == 4
+    ):
         from .._internal import ascendc
 
         aot = ascendc.program(f"src_consumer_c1_s{prefix_stride}", grid)
@@ -283,6 +230,8 @@ def compile_source_consumer(
         copy_options,
         from_tensor,
         host,
+        is_aic,
+        is_aiv,
         kernel,
         make_layout,
         mem_copy,
@@ -292,7 +241,6 @@ def compile_source_consumer(
     )
     from cannbotdsl.lang.vf import vf
     from cannbotdsl.ops import reg
-    from cannbotdsl import is_aic, is_aiv
     from cannbotdsl.ops.sync import (
         PIPE,
         cube_sync_block_arrive,
@@ -419,8 +367,14 @@ def compile_source_consumer(
                                     phys = table[0, pg]
                                     k_off = dt.int64(phys) * dt.int64(k.stride[0]) + dt.int64(sb) * dt.int64(512)
                                     ks_off = dt.int64(phys) * dt.int64(ks.stride[0]) + dt.int64(sb) * dt.int64(32)
-                                    mem_copy(ku[bi : bi + 1, 0:512], from_tensor(k, dt.uint8, make_layout((1, 512)), offset=k_off))
-                                    mem_copy(ksu[bi : bi + 1, 0:32], from_tensor(ks, dt.uint8, make_layout((1, 32)), offset=ks_off))
+                                    mem_copy(
+                                        ku[bi : bi + 1, 0:512],
+                                        from_tensor(k, dt.uint8, make_layout((1, 512)), offset=k_off),
+                                    )
+                                    mem_copy(
+                                        ksu[bi : bi + 1, 0:32],
+                                        from_tensor(ks, dt.uint8, make_layout((1, 32)), offset=ks_off),
+                                    )
                                 vec_pipe_barrier(PIPE.ALL)
                                 mem_copy(gather[t : t + 1, 0:8192], ku_flat)
                                 mem_copy(gather[t : t + 1, 8192:8704], ksu_flat)
@@ -460,7 +414,9 @@ def compile_source_consumer(
                         fm = reg.update_mask(32)[0]
                         t = reg.vcast(reg.vload(head, 0), dt.bfloat16, mask=fm, reg_layout=reg.RegLayout.ZERO)
                         packed = reg.vpack(reg.vreinterpret_lanes(t, dt.uint32), dt.uint16, part="lower")
-                        reg.vstore(weights, 0, reg.vreinterpret(packed, dt.bfloat16), reg.update_mask(32, elem_bits=16)[0])
+                        reg.vstore(
+                            weights, 0, reg.vreinterpret(packed, dt.bfloat16), reg.update_mask(32, elem_bits=16)[0]
+                        )
                         reg.vmem_bar("vst_vld")
                     for ct in d.range(part, n_tiles_r, per_row, unroll=1):
                         g_off = dt.int64(r * 128 + ct) * dt.int64(8704)
@@ -478,14 +434,22 @@ def compile_source_consumer(
                             if is_aic():
                                 if step_idx >= 2:
                                     cube_sync_block_wait(PIPE.S, STANDALONE_CONSUMER_GM_BRIDGE_CONSUMED, mode=2)
-                                mem_copy(qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:64, 0:128].reshape(64, 128), y)
+                                mem_copy(
+                                    qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:64, 0:128].reshape(64, 128), y
+                                )
                                 cube_sync_block_arrive(PIPE.FIXPIPE, STANDALONE_CONSUMER_GM_BRIDGE_PRODUCED, mode=2)
                             if is_aiv():
                                 vec_sync_block_wait(PIPE.S, STANDALONE_CONSUMER_GM_BRIDGE_PRODUCED, mode=2)
                                 if sub == 0:
-                                    mem_copy(bridge, qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:32, 0:128].reshape(32, 128))
+                                    mem_copy(
+                                        bridge,
+                                        qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:32, 0:128].reshape(32, 128),
+                                    )
                                 else:
-                                    mem_copy(bridge, qk_gm[gm_slot : gm_slot + 1, block : block + 1, 32:64, 0:128].reshape(32, 128))
+                                    mem_copy(
+                                        bridge,
+                                        qk_gm[gm_slot : gm_slot + 1, block : block + 1, 32:64, 0:128].reshape(32, 128),
+                                    )
                                 vec_pipe_barrier(PIPE.MTE2)
                                 vec_sync_block_arrive(PIPE.MTE2, STANDALONE_CONSUMER_GM_BRIDGE_CONSUMED, mode=2)
                             qk = bridge
@@ -538,7 +502,9 @@ def compile_source_consumer(
                         fm = reg.update_mask(32)[0]
                         t = reg.vcast(reg.vload(head, 0), dt.bfloat16, mask=fm, reg_layout=reg.RegLayout.ZERO)
                         packed = reg.vpack(reg.vreinterpret_lanes(t, dt.uint32), dt.uint16, part="lower")
-                        reg.vstore(weights, 0, reg.vreinterpret(packed, dt.bfloat16), reg.update_mask(32, elem_bits=16)[0])
+                        reg.vstore(
+                            weights, 0, reg.vreinterpret(packed, dt.bfloat16), reg.update_mask(32, elem_bits=16)[0]
+                        )
                         reg.vmem_bar("vst_vld")
                     for nt in d.range(part, (size + 127) // 128, ntiles, unroll=1):
                         if d.const_expr(ratio == 2):
@@ -570,14 +536,22 @@ def compile_source_consumer(
                             if is_aic():
                                 if step_idx >= 2:
                                     cube_sync_block_wait(PIPE.S, STANDALONE_CONSUMER_GM_BRIDGE_CONSUMED, mode=2)
-                                mem_copy(qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:64, 0:128].reshape(64, 128), y)
+                                mem_copy(
+                                    qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:64, 0:128].reshape(64, 128), y
+                                )
                                 cube_sync_block_arrive(PIPE.FIXPIPE, STANDALONE_CONSUMER_GM_BRIDGE_PRODUCED, mode=2)
                             if is_aiv():
                                 vec_sync_block_wait(PIPE.S, STANDALONE_CONSUMER_GM_BRIDGE_PRODUCED, mode=2)
                                 if sub == 0:
-                                    mem_copy(bridge, qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:32, 0:128].reshape(32, 128))
+                                    mem_copy(
+                                        bridge,
+                                        qk_gm[gm_slot : gm_slot + 1, block : block + 1, 0:32, 0:128].reshape(32, 128),
+                                    )
                                 else:
-                                    mem_copy(bridge, qk_gm[gm_slot : gm_slot + 1, block : block + 1, 32:64, 0:128].reshape(32, 128))
+                                    mem_copy(
+                                        bridge,
+                                        qk_gm[gm_slot : gm_slot + 1, block : block + 1, 32:64, 0:128].reshape(32, 128),
+                                    )
                                 vec_pipe_barrier(PIPE.MTE2)
                                 vec_sync_block_arrive(PIPE.MTE2, STANDALONE_CONSUMER_GM_BRIDGE_CONSUMED, mode=2)
                             qk = bridge
@@ -725,9 +699,15 @@ def compile_source_consumer(
                             blk_c = reg.vbitwise_and(blk, reg.vdups(2047, dt.uint32, mask=fm), mask=fm)
                             bid = reg.vgather(ids, blk_c, mask=fm)
                             tok = reg.vadd(reg.vshl(bid, 3, mask=fm), rem, mask=fm)
-                            ix_m = reg.vselect(ix, reg.vdups(65535, dt.int32, mask=fm), cond_mask=reg.vlts(ix, c_toks, mask=fm))
-                            ix_m = reg.vselect(ix_m, reg.vdups(65535, dt.int32, mask=fm), cond_mask=reg.vges(tok, dt.int32(0), mask=fm))
-                            ix_m = reg.vselect(ix_m, reg.vdups(65535, dt.int32, mask=fm), cond_mask=reg.vlts(tok, limit, mask=fm))
+                            ix_m = reg.vselect(
+                                ix, reg.vdups(65535, dt.int32, mask=fm), cond_mask=reg.vlts(ix, c_toks, mask=fm)
+                            )
+                            ix_m = reg.vselect(
+                                ix_m, reg.vdups(65535, dt.int32, mask=fm), cond_mask=reg.vges(tok, dt.int32(0), mask=fm)
+                            )
+                            ix_m = reg.vselect(
+                                ix_m, reg.vdups(65535, dt.int32, mask=fm), cond_mask=reg.vlts(tok, limit, mask=fm)
+                            )
                             reg.vstore_pack(
                                 tmp,
                                 i * 64,
@@ -880,7 +860,9 @@ def compile_source_consumer(
                                 output,
                                 i * 64,
                                 reg.vselect(
-                                    reg.vdups(-1, dt.int32, mask=fm), token32, cond_mask=reg.veqs(token32, 65535, mask=fm)
+                                    reg.vdups(-1, dt.int32, mask=fm),
+                                    token32,
+                                    cond_mask=reg.veqs(token32, 65535, mask=fm),
                                 ),
                                 fm,
                             )
@@ -1286,7 +1268,12 @@ def supports_source_consumer(
         return False
     k, ks = cache[:2]
     table, cu, used = common["block_table"], common["cu_seqlens_q"], common["seqused_k"]
-    if table is None or table.ndim != 2 or table.shape[0] != 1 or not 4 <= table.shape[1] <= (8208 if ratio == 1 else 256):
+    if (
+        table is None
+        or table.ndim != 2
+        or table.shape[0] != 1
+        or not 4 <= table.shape[1] <= (8208 if ratio == 1 else 256)
+    ):
         return False
     if pos.dtype not in (torch.int32, torch.int64):
         return False

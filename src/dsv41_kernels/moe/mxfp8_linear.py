@@ -12,7 +12,6 @@ def compile_mxfp8_linear(width):
     return _compile_mxfp8_linear(width, stream_grid(torch.npu.current_stream()))
 
 
-@device_program
 def _compile_mxfp8_linear(width: int, grid: CoreGrid):
     """Keep the 60 logical quantization stripes independent of the resident grid."""
     from .._internal import ascendc
@@ -20,6 +19,11 @@ def _compile_mxfp8_linear(width: int, grid: CoreGrid):
     aot = ascendc.program(f"mxfp8_lin_{width}", grid)
     if aot is not None:
         return aot
+    return _compile_mxfp8_linear_dsl(width, grid)
+
+
+@device_program
+def _compile_mxfp8_linear_dsl(width: int, grid: CoreGrid):
     step = 640
     import cannbotdsl as d
     from cannbotdsl import (

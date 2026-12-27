@@ -1,4 +1,4 @@
-"""Offline only. Rebuild the checked-in 156 standalone AscendC units from the DSL specifications."""
+"""Offline only. Reconstruct legacy DSL fixtures outside the native build."""
 
 import argparse
 import os
@@ -39,19 +39,18 @@ def build_cases():
     )
     from dsv41_kernels.engram import layer_dsl as engram_dsl
     from dsv41_kernels.fused_layer.compose import compile_fused_decode_layer
-    from dsv41_kernels.fused_layer.group_compose import _compile_group_dsl, track_f_variants
     from dsv41_kernels.fused_layer.hc_pre_norm import compile_gate_hc, compile_initial_hc_pre_norm
     from dsv41_kernels.fused_layer.spec import BackEndKind, FrontEndKind, FusedLayerSpec
     from dsv41_kernels.moe.config import FP4MoEConfig
     from dsv41_kernels.moe.local_fp4 import _compile_local_fp4_dsl
-    from dsv41_kernels.moe.mxfp8_linear import _compile_mxfp8_linear
-    from dsv41_kernels.moe.prefill_cube import compile_grouped_fp4
-    from dsv41_kernels.moe.prefill_vector import compile_prefill_vector
+    from dsv41_kernels.moe.mxfp8_linear import _compile_mxfp8_linear_dsl
+    from dsv41_kernels.moe.prefill_cube import _compile_grouped_fp4_dsl
+    from dsv41_kernels.moe.prefill_vector import _compile_prefill_vector_dsl
     from dsv41_kernels.spec_decode import draft_context, dspark_glue
     from dsv41_kernels.spec_decode.lmhead_mix import _compile_mix_dsl
-    from dsv41_kernels.spec_decode.markov import _compile as _compile_markov
-    from dsv41_kernels.spec_decode.rejection_sampler import _compile_opt65
-    from dsv41_kernels.spec_decode.verify_dsl import compile_fused_verify, compile_resolve
+    from dsv41_kernels.spec_decode.markov import _compile_dsl as _compile_markov
+    from dsv41_kernels.spec_decode.rejection_sampler import _compile_opt65_dsl
+    from dsv41_kernels.spec_decode.verify_dsl import _compile_fused_verify_dsl, _compile_resolve_dsl
 
     cases = {}
     for n in SUPPORTED_AIC:
@@ -65,36 +64,54 @@ def build_cases():
         ):
             name = f"mix_t{rows}" + ("_aux" if aux else "") + ("_greedy" if greedy else "")
             cases[f"{name}_aic{n}"] = (_compile_mix_dsl.__wrapped__, (rows, aux, greedy, g), {})
-        cases[f"prefill_cube_up_aic{n}"] = (compile_grouped_fp4.__wrapped__, (n, False), {})
-        cases[f"prefill_cube_down_aic{n}"] = (compile_grouped_fp4.__wrapped__, (n, True), {})
-        cases[f"prefill_vec_x_aic{n}"] = (compile_prefill_vector.__wrapped__, (2 * n, False), {})
-        cases[f"prefill_vec_gate_aic{n}"] = (compile_prefill_vector.__wrapped__, (2 * n, True), {})
-        cases[f"mxfp8_lin_15360_aic{n}"] = (_compile_mxfp8_linear.__wrapped__, (15360, g), {})
-        cases[f"mxfp8_lin_5120_aic{n}"] = (_compile_mxfp8_linear.__wrapped__, (5120, g), {})
-        cases[f"draft_fc_context_aic{n}"] = (draft_context._compile_fc_context.__wrapped__, (g,), {})
-        cases[f"draft_m10_context_aic{n}"] = (draft_context._compile_m10_context.__wrapped__, (g,), {})
+        cases[f"prefill_cube_up_aic{n}"] = (_compile_grouped_fp4_dsl.__wrapped__, (n, False), {})
+        cases[f"prefill_cube_down_aic{n}"] = (_compile_grouped_fp4_dsl.__wrapped__, (n, True), {})
+        cases[f"prefill_vec_x_aic{n}"] = (_compile_prefill_vector_dsl.__wrapped__, (2 * n, False), {})
+        cases[f"prefill_vec_gate_aic{n}"] = (_compile_prefill_vector_dsl.__wrapped__, (2 * n, True), {})
+        cases[f"mxfp8_lin_15360_aic{n}"] = (_compile_mxfp8_linear_dsl.__wrapped__, (15360, g), {})
+        cases[f"mxfp8_lin_5120_aic{n}"] = (_compile_mxfp8_linear_dsl.__wrapped__, (5120, g), {})
+        cases[f"draft_fc_context_aic{n}"] = (draft_context._compile_fc_context_dsl.__wrapped__, (g,), {})
+        cases[f"draft_m10_context_aic{n}"] = (draft_context._compile_m10_context_dsl.__wrapped__, (g,), {})
         cases[f"markov_local_i64_aic{n}"] = (_compile_markov.__wrapped__, (True, False, True, 8, g), {})
         cases[f"markov_local_i32_aic{n}"] = (_compile_markov.__wrapped__, (True, False, False, 8, g), {})
         cases[f"markov_sharded_i64_aic{n}"] = (_compile_markov.__wrapped__, (False, True, True, 8, g), {})
         cases[f"markov_sharded_i32_aic{n}"] = (_compile_markov.__wrapped__, (False, True, False, 8, g), {})
         cases[f"hc_gate_post_aic{n}"] = (compile_gate_hc.__wrapped__, (True, g), {})
         cases[f"hc_gate_nopost_aic{n}"] = (compile_gate_hc.__wrapped__, (False, g), {})
-        cases[f"qli_cp8_c1_aic{n}"] = (compile_qli_cp8.__wrapped__, (6, 1024, 8192, 1028, torch.int64), {"ratio": 1, "candidate_source": True, "grid": g})
-        cases[f"qli_cp8_c2_aic{n}"] = (compile_qli_cp8.__wrapped__, (6, 1024, 8192, 1028, torch.int64), {"ratio": 2, "candidate_source": False, "grid": g})
-        cases[f"ubmem_large_ag_2d_b{2 * n}"] = (compile_large_all_gather_2d, (), {"strided": False, "poll_pause_cycles": 8, "blocks": 2 * n})
-        cases[f"ubmem_r18_ag_2d_b{2 * n}"] = (compile_large_all_gather_2d, (), {"strided": True, "poll_pause_cycles": 8, "blocks": 2 * n})
+        cases[f"qli_cp8_c1_aic{n}"] = (
+            compile_qli_cp8.__wrapped__,
+            (6, 1024, 8192, 1028, torch.int64),
+            {"ratio": 1, "candidate_source": True, "grid": g},
+        )
+        cases[f"qli_cp8_c2_aic{n}"] = (
+            compile_qli_cp8.__wrapped__,
+            (6, 1024, 8192, 1028, torch.int64),
+            {"ratio": 2, "candidate_source": False, "grid": g},
+        )
+        cases[f"ubmem_large_ag_2d_b{2 * n}"] = (
+            compile_large_all_gather_2d,
+            (),
+            {"strided": False, "poll_pause_cycles": 8, "blocks": 2 * n},
+        )
+        cases[f"ubmem_r18_ag_2d_b{2 * n}"] = (
+            compile_large_all_gather_2d,
+            (),
+            {"strided": True, "poll_pause_cycles": 8, "blocks": 2 * n},
+        )
         cases[f"ubmem_zb_ag_2d_b{2 * n}"] = (compile_zb_all_gather_2d, (), {"poll_pause_cycles": 8, "blocks": 2 * n})
         for draft in (False, True):
             cases[f"local_fp4_{'draft' if draft else 'target'}_aic{n}"] = (
-                _compile_local_fp4_dsl,
+                _compile_local_fp4_dsl.__wrapped__,
                 (FP4MoEConfig(pramp_mode=0),),
                 {"draft": draft, "batched": True, "grid": g, "single_launch": True},
             )
         for idx64 in (False, True):
             for staged in (False, True):
                 for tagged in (True, False):
-                    t = f"verify_fused_{'i64' if idx64 else 'i32'}_{'staged' if staged else 'plain'}_{'tagged' if tagged else 'ring'}_aic{n}"
-                    cases[t] = (compile_fused_verify.__wrapped__, (idx64, staged, tagged, 8, g), {})
+                    dtype = "i64" if idx64 else "i32"
+                    layout = "staged" if staged else "plain"
+                    t = f"verify_fused_{dtype}_{layout}_{'tagged' if tagged else 'ring'}_aic{n}"
+                    cases[t] = (_compile_fused_verify_dsl.__wrapped__, (idx64, staged, tagged, 8, g), {})
 
     for s in (6, 32):
         cases[f"src_consumer_c1_s{s}_aic32"] = (
@@ -103,25 +120,19 @@ def build_cases():
             {"ratio": 1, "prefix_stride": s, "score_ring_depth": 4, "grid": CoreGrid(32, 64)},
         )
 
-    for spec, name in track_f_variants().items():
-        cases[name] = (_compile_group_dsl.__wrapped__, (spec,), {})
-        if not spec.inline_c1_consumer:
-            for n in (28, 36):
-                cases[f"{name}_aic{n}"] = (_compile_group_dsl.__wrapped__, (spec, CoreGrid(n, 2 * n)), {})
-
     for tag, fn in (
-        ("engram_post_mx", engram_dsl._compile_engram_post_mx),
-        ("engram_wkv", engram_dsl._compile_engram_wkv),
-        ("engram_m10_quant", engram_dsl._compile_m10_quant),
-        ("engram_m10_wkv_nd", engram_dsl._compile_m10_wkv_nd),
+        ("engram_post_mx", engram_dsl._compile_engram_post_mx_dsl),
+        ("engram_wkv", engram_dsl._compile_engram_wkv_dsl),
+        ("engram_m10_quant", engram_dsl._compile_m10_quant_dsl),
+        ("engram_m10_wkv_nd", engram_dsl._compile_m10_wkv_nd_dsl),
     ):
         cases[tag] = (fn.__wrapped__, (), {})
 
     for rows in (5, 6):
-        cases[f"dspark_tail_post_t{rows}"] = (dspark_glue._compile_tail_post.__wrapped__, (rows,), {})
-        cases[f"dspark_m9_tail_t{rows}"] = (dspark_glue._compile_m9_tail.__wrapped__, (rows,), {})
+        cases[f"dspark_tail_post_t{rows}"] = (dspark_glue._compile_tail_post_dsl.__wrapped__, (rows,), {})
+        cases[f"dspark_m9_tail_t{rows}"] = (dspark_glue._compile_m9_tail_dsl.__wrapped__, (rows,), {})
 
-    cases["opt65_ag"] = (_compile_opt65.__wrapped__, (), {})
+    cases["opt65_ag"] = (_compile_opt65_dsl.__wrapped__, (), {})
     cases["swa_ctx3_i64"] = (_compiled_ctx3_write.__wrapped__, (False,), {})
     cases["swa_ctx3_i32"] = (_compiled_ctx3_write.__wrapped__, (True,), {})
     cases["ubmem_all_reduce"] = (compile_all_reduce, (), {"poll_pause_cycles": 8})
@@ -148,21 +159,45 @@ def build_cases():
         ("layer_c1_short", "consumer_short", False, 6, 2, True),
     ):
         spec = FusedLayerSpec(
-            6, FrontEndKind(fe), BackEndKind.W4A_N1_FULL, swa_only=swa, quant_mode=1,
-            projection_stride=ps, w4b_mhc_mode=mhc, w4b_gsf_stride=6,
-            consumer_pages=1 if c1 else 0, consumer_pitch=69632 if c1 else 0,
-            consumer_capacity=1 if c1 else 0, consumer_dtype=torch.int64,
+            6,
+            FrontEndKind(fe),
+            BackEndKind.W4A_N1_FULL,
+            swa_only=swa,
+            quant_mode=1,
+            projection_stride=ps,
+            w4b_mhc_mode=mhc,
+            w4b_gsf_stride=6,
+            consumer_pages=1 if c1 else 0,
+            consumer_pitch=69632 if c1 else 0,
+            consumer_capacity=1 if c1 else 0,
+            consumer_dtype=torch.int64,
         )
         cases[tag] = (compile_fused_decode_layer.__wrapped__, (spec,), {})
 
     for s in (6, 32):
         cases[f"qkv_prelude_idx_s{s}"] = (compile_qkv_prelude, (6, s, False), {"indexed": True})
-        cases[f"src_cache_c2_reidx_s{s}"] = (compile_source_cache.__wrapped__, (s, 64, False, 2, 128, False, False, (1024, 69632, 256, torch.int64), False), {})
-        cases[f"src_cache_c2_plain_s{s}"] = (compile_source_cache.__wrapped__, (s, 64, False, 2, 128, False, False, None, False), {})
-        cases[f"src_cache_c1_folded_s{s}"] = (compile_source_cache.__wrapped__, (s, 128, True, 1, 0, False, False, None, False), {})
-        cases[f"src_l20_short_s{s}"] = (compile_l20_source.__wrapped__, (s, 128, True, False, False), {"ub_publish": True})
+        cases[f"src_cache_c2_reidx_s{s}"] = (
+            compile_source_cache.__wrapped__,
+            (s, 64, False, 2, 128, False, False, (1024, 69632, 256, torch.int64), False),
+            {},
+        )
+        cases[f"src_cache_c2_plain_s{s}"] = (
+            compile_source_cache.__wrapped__,
+            (s, 64, False, 2, 128, False, False, None, False),
+            {},
+        )
+        cases[f"src_cache_c1_folded_s{s}"] = (
+            compile_source_cache.__wrapped__,
+            (s, 128, True, 1, 0, False, False, None, False),
+            {},
+        )
+        cases[f"src_l20_short_s{s}"] = (
+            compile_l20_source.__wrapped__,
+            (s, 128, True, False, False),
+            {"ub_publish": True},
+        )
 
-    cases["verify_resolve_t6"] = (compile_resolve.__wrapped__, (6, 8), {})
+    cases["verify_resolve_t6"] = (_compile_resolve_dsl.__wrapped__, (6, 8), {})
     return cases
 
 
@@ -200,13 +235,15 @@ def export(raw, out, *, reuse, only):
             print(tag, len(code), flush=True)
     if not only:
         sources = ((out / f"{tag}.asc").read_text(encoding="utf-8") for tag in sorted(cases))
-        (out.parent / "dsv41_ascendc_aot.h").write_text(public_header(sources), encoding="utf-8", newline="\n")
+        header = "dsv41_ascendc_aot.h"
+        declarations = public_header(sources, native=Path(__file__).with_name(header))
+        (out.parent / header).write_text(declarations, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw", type=Path, default=Path("build/raw"))
-    parser.add_argument("--out", type=Path, default=Path("generated"))
+    parser.add_argument("--out", type=Path, default=Path("build/legacy"))
     parser.add_argument("--reuse", action="store_true", help="Reuse known matching raw exports")
     parser.add_argument("--only", nargs="+")
     options = parser.parse_args()

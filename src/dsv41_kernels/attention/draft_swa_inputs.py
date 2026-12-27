@@ -2,63 +2,8 @@
 """Fused slot coordinates, RoPE rows, and DSpark SWA visibility."""
 
 import torch
-import triton
-import triton.language as tl
 
-
-@triton.jit
-def _draft_swa_inputs5(
-    slots,
-    cu,
-    pos,
-    seq,
-    coords,
-    flat,
-    idx,
-    lengths,
-    c0,
-    s0,
-    c1,
-    s1,
-    oc0,
-    os0,
-    oc1,
-    os1,
-    PAGE: tl.constexpr,
-    N: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid == 0:
-        tok = tl.arange(0, 8)
-        slot = tl.load(slots + tok, tok < 5, other=-1).to(tl.int64)
-        end = tl.load(cu + 1)
-        valid = (tok < end) & (slot >= 0)
-        physical = tl.maximum(slot, 0)
-        tl.store(flat + tok, tl.where(valid, slot, -1), tok < 5)
-        tl.store(coords + tok * 2, tl.where(valid, physical // PAGE, -1), tok < 5)
-        tl.store(coords + tok * 2 + 1, tl.where(valid, physical % PAGE, -1), tok < 5)
-    elif pid <= 5:
-        row = pid - 1
-        p = tl.load(pos + row)
-        off = tl.arange(0, 64)
-        src = tl.where((p >= 0) & (p < N), p, 0).to(tl.int32) * 64 + off
-        dst = row * 64 + off
-        tl.store(oc0 + dst, tl.load(c0 + src))
-        tl.store(os0 + dst, tl.load(s0 + src))
-        tl.store(oc1 + dst, tl.load(c1 + src))
-        tl.store(os1 + dst, tl.load(s1 + src))
-    else:
-        # One request, five query rows. Preserve the invalid suffix even if
-        # the previous graph replay wrote a longer window into this buffer.
-        row = pid - 6
-        end = tl.load(cu + 1)
-        query_len = end - tl.load(cu)
-        seq_len = tl.load(seq)
-        start = tl.maximum(seq_len - query_len - 128, 0)
-        count = tl.where(row < end, seq_len - start, 0)
-        col = tl.arange(0, 256)
-        tl.store(idx + row * 256 + col, tl.where(col < count, start + col, -1))
-        tl.store(lengths + row, count)
+from .rope_rows import _launch
 
 
 def run_draft_swa_inputs5(
@@ -91,7 +36,17 @@ def run_draft_swa_inputs5(
         raise ValueError("DSpark SWA input publication requires five rows and a positive page size")
     if cos0.ndim != 2 or cos0.shape[1] != 64 or not (cos0.shape == sin0.shape == cos1.shape == sin1.shape):
         raise ValueError("The two RoPE pairs must share the [positions, 64] layout")
-    _draft_swa_inputs5[(11,)](
+    if any(x.dtype not in (torch.int32, torch.int64) for x in (positions, slots)):
+        raise ValueError("Expected int32 or int64 slots and positions")
+    if (
+        any(x.dtype != torch.int32 for x in (cu, seq_lens, coordinates, indices, lengths))
+        or flat_slots.dtype != torch.int64
+    ):
+        raise ValueError("Expected int32 metadata and int64 flat slots")
+    if any(x.dtype != torch.float32 for x in (cos0, sin0, cos1, sin1, out_cos0, out_sin0, out_cos1, out_sin1)):
+        raise ValueError("Expected float32 RoPE tables and rows")
+    _launch(
+        "draft_swa_inputs5",
         slots,
         cu,
         positions,
@@ -108,6 +63,8 @@ def run_draft_swa_inputs5(
         out_sin0,
         out_cos1,
         out_sin1,
-        PAGE=page_size,
-        N=cos0.shape[0],
+        page_size,
+        cos0.shape[0],
+        slots.dtype == torch.int64,
+        positions.dtype == torch.int64,
     )

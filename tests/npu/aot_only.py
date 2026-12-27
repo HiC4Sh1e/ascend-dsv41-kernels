@@ -10,6 +10,8 @@ def smoke():
     if "cannbotdsl" in sys.modules:
         raise AssertionError("Expected a fresh interpreter")
     sys.modules["cannbotdsl"] = None
+    sys.modules["triton"] = None
+    from dsv41_kernels.attention.qli_cp8 import compile_qli_cp8
     from dsv41_kernels.fused_layer.group_compose import compile_fused_decode_group, track_f_variants
     from dsv41_kernels.spec_decode import compile_mix_lmhead
 
@@ -18,6 +20,11 @@ def smoke():
     from dsv41_kernels._internal.core_grid import stream_grid
 
     grid = stream_grid(stream)
+    for ratio in (1, 2):
+        qli = compile_qli_cp8(
+            6, 1024, 8192, 1028, torch.int64, ratio=ratio, candidate_source=ratio == 1, grid=grid
+        )
+        assert qli.__name__ == f"dsv41_qli_cp8_c{ratio}_aic{grid.num_aic}_v1"
     for spec, name in track_f_variants().items():
         assert compile_fused_decode_group(spec).__name__ == f"dsv41_{name}_aic{grid.num_aic}_v1"
     for rows, aux, greedy in [

@@ -205,7 +205,11 @@ def reference_qli_cp1(
                 out[r, :cnt] = torch.arange(cnt, dtype=torch.int32)
             lens[r] = cnt
             if candidate_source:
-                bcnt = min((eff + candidate_block_size - 1) // candidate_block_size, candidate_topk_blocks) if r < live else 0
+                bcnt = (
+                    min((eff + candidate_block_size - 1) // candidate_block_size, candidate_topk_blocks)
+                    if r < live
+                    else 0
+                )
                 if bcnt > 0:
                     cand_out[r, :bcnt] = torch.arange(bcnt, dtype=torch.int32)
                 cand_lens[r] = bcnt
@@ -247,7 +251,9 @@ def reference_qli_cp8_simulate(
 ):
     size = int(used.item())
     if size <= cp8_threshold:
-        return reference_qli_cp1(order_keys, positions, cu, used, residual, ratio=ratio, candidate_source=candidate_source)
+        return reference_qli_cp1(
+            order_keys, positions, cu, used, residual, ratio=ratio, candidate_source=candidate_source
+        )
     rows = order_keys.shape[0]
     live = int(cu[1].item())
     res = int(residual.item()) if ratio == 2 else 0
@@ -275,7 +281,12 @@ def reference_qli_cp8_simulate(
                 peer_tok_offs[rank, r, :lcnt] = lidx[:lcnt].to(torch.int32)
             if candidate_source:
                 local_blks = (t_end - t_start) * TILE_BLOCKS
-                blk_max = local_slice.view(local_blks, CANDIDATE_BLOCK_SIZE).to(torch.int32).max(dim=1).values.to(torch.uint16)
+                blk_max = (
+                    local_slice.view(local_blks, CANDIDATE_BLOCK_SIZE)
+                    .to(torch.int32)
+                    .max(dim=1)
+                    .values.to(torch.uint16)
+                )
                 peer_blk_scores[rank, r, :local_blks] = blk_max
 
     out = torch.full((rows, TOKEN_TOPK), -1, dtype=torch.int32)
@@ -292,7 +303,9 @@ def reference_qli_cp8_simulate(
         if n_valid <= TOKEN_TOPK:
             chosen_pos, cnt = valid_positions, n_valid
         else:
-            order = torch.argsort(merged_keys[valid_positions].to(torch.int64), descending=True, stable=True)[:TOKEN_TOPK]
+            order = torch.argsort(merged_keys[valid_positions].to(torch.int64), descending=True, stable=True)[
+                :TOKEN_TOPK
+            ]
             chosen_pos = valid_positions[torch.sort(order).values]
             cnt = TOKEN_TOPK
         for j in range(cnt):
@@ -366,7 +379,7 @@ def compile_qli_cp8(
         and ratio in (1, 2)
         and candidate_source == (ratio == 1)
         and cp8_enabled
-        and cp8_threshold is None
+        and cp8_threshold == 4096  # LocalLimit in aot/qli_cp8.asc
         and score_ring_depth == 4
         and poll_pause_cycles == _POLL_PAUSE_CYCLES
     ):
@@ -767,7 +780,9 @@ def compile_qli_cp8(
                             reg.vstore(
                                 out_ub,
                                 i * 64,
-                                reg.vselect(col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, eff, mask=fm)),
+                                reg.vselect(
+                                    col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, eff, mask=fm)
+                                ),
                                 fm,
                             )
                         reg.vstore_first(tot_ub, 0, reg.vdups(eff, dt.int32, mask=fm))
@@ -789,7 +804,9 @@ def compile_qli_cp8(
                             reg.vstore(
                                 cand_ub,
                                 i * 64,
-                                reg.vselect(col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, num_blks, mask=fm)),
+                                reg.vselect(
+                                    col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, num_blks, mask=fm)
+                                ),
                                 fm,
                             )
                         reg.vstore_first(ctot_ub, 0, reg.vdups(num_blks, dt.int32, mask=fm))
@@ -822,7 +839,9 @@ def compile_qli_cp8(
                                 reg.vstore(
                                     out_ub,
                                     i * 64,
-                                    reg.vselect(col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, eff, mask=fm)),
+                                    reg.vselect(
+                                        col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, eff, mask=fm)
+                                    ),
                                     fm,
                                 )
                             reg.vstore_first(tot_ub, 0, reg.vdups(eff, dt.int32, mask=fm))
@@ -868,7 +887,11 @@ def compile_qli_cp8(
                                 reg.vstore(
                                     cand_ub,
                                     i * 64,
-                                    reg.vselect(col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, num_blks, mask=fm)),
+                                    reg.vselect(
+                                        col,
+                                        reg.vdups(-1, dt.int32, mask=fm),
+                                        cond_mask=reg.vlts(col, num_blks, mask=fm),
+                                    ),
                                     fm,
                                 )
                             reg.vstore_first(ctot_ub, 0, reg.vdups(num_blks, dt.int32, mask=fm))
@@ -1037,7 +1060,9 @@ def compile_qli_cp8(
                                             reg.vstore(
                                                 mk_ub,
                                                 TOKEN_TOPK + j * 128,
-                                                reg.vselect(kv, zero16, cond_mask=reg.vlts(col16, dt.uint16(c_len), mask=m16)),
+                                                reg.vselect(
+                                                    kv, zero16, cond_mask=reg.vlts(col16, dt.uint16(c_len), mask=m16)
+                                                ),
                                                 m16,
                                             )
                                         for i in d.range_constexpr(TOKEN_TOPK // 64):
@@ -1062,16 +1087,22 @@ def compile_qli_cp8(
                                         for j in d.range_constexpr(TOKEN_TOPK // 128):
                                             reg.vstore(mk_ub, j * 128, reg.vload(pub_keys, j * 128), m16)
                                             ix16 = reg.vload(win16_ub, j * 128)
-                                            reg.vstore(mk_ub, TOKEN_TOPK + j * 128, reg.vgather(keys_ub, ix16, mask=m16), m16)
+                                            reg.vstore(
+                                                mk_ub, TOKEN_TOPK + j * 128, reg.vgather(keys_ub, ix16, mask=m16), m16
+                                            )
                                         for i in d.range_constexpr(TOKEN_TOPK // 64):
                                             reg.vstore(mo_ub, i * 64, reg.vload(pub_offs, i * 64), fm)
                                             ix32 = reg.vreinterpret_lanes(
-                                                reg.vload_unpack(win16_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                                reg.vload_unpack(
+                                                    win16_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32
+                                                ),
                                                 dt.int32,
                                             )
                                             reg.vstore(mo_ub, TOKEN_TOPK + i * 64, reg.vadds(ix32, c_off, mask=fm), fm)
                                         reg.vmem_bar("vst_vld")
-                                _rank_and_sort_fast(mk_ub, dt.int32(2 * TOKEN_TOPK), TOKEN_TOPK, tmp_ub, flags_ub, mwin_ub)
+                                _rank_and_sort_fast(
+                                    mk_ub, dt.int32(2 * TOKEN_TOPK), TOKEN_TOPK, tmp_ub, flags_ub, mwin_ub
+                                )
                                 with vf(mode="simd"):
                                     m16 = reg.full_mask(elem_bits=16)
                                     fm = reg.full_mask()
@@ -1080,7 +1111,8 @@ def compile_qli_cp8(
                                         reg.vstore(pub_keys, j * 128, reg.vgather(mk_ub, wx16, mask=m16), m16)
                                     for i in d.range_constexpr(TOKEN_TOPK // 64):
                                         wx32 = reg.vreinterpret_lanes(
-                                            reg.vload_unpack(mwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.uint32
+                                            reg.vload_unpack(mwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                            dt.uint32,
                                         )
                                         reg.vstore(pub_offs, i * 64, reg.vgather(mo_ub, wx32, mask=fm), fm)
                                     reg.vmem_bar("vst_vld")
@@ -1162,9 +1194,14 @@ def compile_qli_cp8(
                                     bkeys_pub[bi] = b_ub[dt.int32(boffs_pub[bi])]
                             vec_pipe_barrier(PIPE.ALL)
                         blk_row_off = slot_base + blk_slot_offset + row * BLOCK_ROW_MAX_BYTES
-                        dst_bk = from_tensor(window, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)), offset=blk_row_off)
+                        dst_bk = from_tensor(
+                            window, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)), offset=blk_row_off
+                        )
                         dst_bo = from_tensor(
-                            window, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)), offset=blk_row_off + BLOCK_KEYS_BYTES
+                            window,
+                            dt.uint16,
+                            make_layout((CANDIDATE_TOPK_BLOCKS,)),
+                            offset=blk_row_off + BLOCK_KEYS_BYTES,
                         )
                         mem_copy(dst_bk, bkeys_pub, options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP))
                         mem_copy(dst_bo, boffs_pub, options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP))
@@ -1213,7 +1250,9 @@ def compile_qli_cp8(
                                 reg.vstore(
                                     out_ub,
                                     i * 64,
-                                    reg.vselect(col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, eff, mask=fm)),
+                                    reg.vselect(
+                                        col, reg.vdups(-1, dt.int32, mask=fm), cond_mask=reg.vlts(col, eff, mask=fm)
+                                    ),
                                     fm,
                                 )
                             reg.vstore_first(cnt_ub, 0, reg.vdups(eff, dt.int32, mask=fm))
@@ -1235,9 +1274,12 @@ def compile_qli_cp8(
                         for step in d.range_constexpr(WORLD_SIZE):
                             peer = (rank_i32 + step) % WORLD_SIZE
                             p_addr = dt.int64(peers[peer]) + row_rel
-                            src_k = make_tensor(make_pointer(dt.uint16, p_addr, MemLoc.GM), make_layout((1, TOKEN_TOPK)))
+                            src_k = make_tensor(
+                                make_pointer(dt.uint16, p_addr, MemLoc.GM), make_layout((1, TOKEN_TOPK))
+                            )
                             src_o = make_tensor(
-                                make_pointer(dt.int32, p_addr + TOKEN_KEYS_BYTES, MemLoc.GM), make_layout((1, TOKEN_TOPK))
+                                make_pointer(dt.int32, p_addr + TOKEN_KEYS_BYTES, MemLoc.GM),
+                                make_layout((1, TOKEN_TOPK)),
                             )
                             mem_copy(
                                 m_keys_2d[peer : peer + 1, 0:TOKEN_TOPK],
@@ -1332,7 +1374,8 @@ def compile_qli_cp8(
                                 fm = reg.full_mask()
                                 for i in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 64):
                                     b32 = reg.vreinterpret_lanes(
-                                        reg.vload_unpack(bwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.int32
+                                        reg.vload_unpack(bwin_ub, i * 64, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                        dt.int32,
                                     )
                                     reg.vstore(cand_ub, i * 64, b32, fm)
                                 reg.vstore_first(ctot_ub, 0, reg.vdups(CANDIDATE_TOPK_BLOCKS, dt.int32, mask=fm))
@@ -1342,8 +1385,12 @@ def compile_qli_cp8(
                             m_b_len = WORLD_SIZE * CANDIDATE_TOPK_BLOCKS  # 16,384
                             mb_keys = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
                             mb_offs = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
-                            mb_keys_2d = from_tensor(mb_keys, dt.uint16, make_layout((WORLD_SIZE, CANDIDATE_TOPK_BLOCKS)))
-                            mb_offs_2d = from_tensor(mb_offs, dt.uint16, make_layout((WORLD_SIZE, CANDIDATE_TOPK_BLOCKS)))
+                            mb_keys_2d = from_tensor(
+                                mb_keys, dt.uint16, make_layout((WORLD_SIZE, CANDIDATE_TOPK_BLOCKS))
+                            )
+                            mb_offs_2d = from_tensor(
+                                mb_offs, dt.uint16, make_layout((WORLD_SIZE, CANDIDATE_TOPK_BLOCKS))
+                            )
                             btmp_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
                             bflg_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((m_b_len,)))
                             bwin_ub = Buffer(MemLoc.UB, dt.uint16, make_layout((CANDIDATE_TOPK_BLOCKS,)))
@@ -1368,7 +1415,9 @@ def compile_qli_cp8(
                                     options=copy_options(l2_cache_ctl=_CACHE_NOTALLOC_KEEP),
                                 )
                             vec_pipe_barrier(PIPE.ALL)
-                            _rank_and_sort_fast(mb_keys, dt.int32(m_b_len), CANDIDATE_TOPK_BLOCKS, btmp_ub, bflg_ub, bwin_ub)
+                            _rank_and_sort_fast(
+                                mb_keys, dt.int32(m_b_len), CANDIDATE_TOPK_BLOCKS, btmp_ub, bflg_ub, bwin_ub
+                            )
                             with vf(mode="simt", thread=512):
                                 tid = dt.int32(d.simt.thread_idx()[0])
                                 for s in d.range_constexpr(CANDIDATE_TOPK_BLOCKS // 512):

@@ -257,13 +257,7 @@ torch.Tensor = type("Tensor", (), {{}})
 torch.device = type("device", (), {{}})
 torch.dtype = type("dtype", (), {{}})
 sys.modules["torch"] = torch
-triton = ModuleType("triton")
-triton.__path__ = []
-triton.jit = lambda fn: fn
-sys.modules["triton"] = triton
-language = ModuleType("triton.language")
-language.constexpr = object()
-sys.modules["triton.language"] = language
+sys.modules["triton"] = None
 
 from dsv41_kernels import attention
 from dsv41_kernels.attention import c2_compress, decode_plan, qsmla_n8, source_consumer

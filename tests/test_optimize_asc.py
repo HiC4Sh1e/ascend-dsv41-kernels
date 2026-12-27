@@ -15,36 +15,32 @@ GENERATED = ROOT / "ascendc" / "generated"
 GRID24_TAR = ROOT / "dist" / "rsi-r2-grid" / "rsi-r2-grid-source.tar.gz"
 
 
-def test_track_f_generated_units_are_optimized_and_idempotent():
-    track_f_files = sorted(GENERATED.glob("track_f_*.asc"))
-    assert len(track_f_files) == 10
-    for path in track_f_files:
-        src = path.read_text(encoding="utf-8")
-        assert "__builtin_ctz" in src, path.name
-        assert "mem_dsb_t::DSB_DDR" in src, path.name
-        assert 'extern "C" __attribute__((visibility("default")))' in src, path.name
-        # Already-optimized sources must be strictly idempotent under re-running
-        opt, rep = optimize_asc.optimize_source(src)
-        assert opt == src, path.name
-        assert rep["dedup_vf_removed"] == 0, path.name
-        assert rep["cleared_unroll_warns"] == 0, path.name
-        assert rep["ubmem_grp1"] == 0, path.name
-        assert rep["ubmem_grp2"] == 0, path.name
-        assert rep["g1_mte2_v"] == 0, path.name
-        assert rep["g2_mte2_v"] == 0, path.name
+def test_track_f_native_sources():
+    import re
+
+    assert not list(GENERATED.glob("track_f_*.asc"))
+    native = GENERATED.parent / "aot"
+    headers = sorted((native / "track_f").glob("*.hpp"))
+    assert headers
+    total = 0
+    for path in [native / "track_f.asc", *headers]:
+        source = path.read_text(encoding="utf-8")
+        assert not re.search(r"\b(?:v|in_tile|offset|view)\d+\b|\+ 0\b|cannbot", source, re.I)
+        lines = len(source.splitlines())
+        assert lines <= 600, path
+        total += lines
+    assert total <= 5000
 
 
-def test_mix_generated_units_are_clean_and_idempotent():
-    mix_files = sorted(GENERATED.glob("mix_*_aic*.asc"))
-    assert len(mix_files) == 15
-    for path in mix_files:
-        src = path.read_text(encoding="utf-8")
-        assert 'extern "C" __attribute__((visibility("default")))' in src, path.name
-        opt, rep = optimize_asc.optimize_source(src)
-        assert opt == src, path.name
-        assert rep["cleared_unroll_warns"] == 0, path.name
-        assert rep["ubmem_grp1"] == 0, path.name
-        assert rep["ubmem_grp2"] == 0, path.name
+def test_mix_template_is_clean_and_idempotent():
+    assert not list(GENERATED.glob("mix_*_aic*.asc"))
+    src = (ROOT / "ascendc/aot/lmhead_mix.asc").read_text(encoding="utf-8")
+    assert src.count('extern "C" __attribute__((visibility("default"))) void dsv41_mix_') == 15
+    opt, rep = optimize_asc.optimize_source(src)
+    assert opt == src
+    assert rep["cleared_unroll_warns"] == 0
+    assert rep["ubmem_grp1"] == 0
+    assert rep["ubmem_grp2"] == 0
 
 
 def test_raw_unroll_warning_clearing():

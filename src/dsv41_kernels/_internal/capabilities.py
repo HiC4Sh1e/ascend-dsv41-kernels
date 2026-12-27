@@ -21,7 +21,6 @@ def probe(device: object) -> tuple[bool, bool, int, int, bool, str]:
         name
         for name, ok in (
             ("cannbotdsl", dsl),
-            ("triton", triton),
             ("torch", _available("torch")),
             ("torch_npu", _available("torch_npu")),
         )
@@ -51,7 +50,6 @@ def probe(device: object) -> tuple[bool, bool, int, int, bool, str]:
             version = npu_extension.utils.get_cann_version()
             if not version or str(version).split(".")[:2] != ["9", "3"]:
                 return dsl, triton, cube, vector, False, f"Expected CANN 9.3, found {version or 'unknown version'}"
-            import_module("triton.language")
             quota = torch.npu.get_stream_limit(torch.npu.current_stream())
             if quota["cube_core_num"] < cube or quota["vector_core_num"] < vector:
                 return dsl, triton, cube, vector, False, "Insufficient stream core quota for resident grid barriers"
