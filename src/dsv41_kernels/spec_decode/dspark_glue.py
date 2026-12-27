@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in R17A short-decode kernels. All dispatch decisions use static metadata."""
+"""Opt-in short-decode kernels. All dispatch decisions use static metadata."""
 
 import torch
 import triton

@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 from .._internal.programs import device_program
-from .._internal.sync_contract import W4B_STANDALONE_C2V, W4B_STANDALONE_P8_SYNC
+from .._internal.sync_contract import MOE_STANDALONE_C2V, MOE_STANDALONE_P8_SYNC
 from .config import FP4MoEConfig
 from .fp4_moe import (
     DEDUP_META_I32,
@@ -77,11 +77,11 @@ def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool):
     @d.jit
     def _local_epilogue(part24, out):
         if is_aic():
-            BlockSync("all_cube_to_vec", flag_id=W4B_STANDALONE_C2V).arrive(PIPE.FIXPIPE)
+            BlockSync("all_cube_to_vec", flag_id=MOE_STANDALONE_C2V).arrive(PIPE.FIXPIPE)
         else:
-            BlockSync("all_cube_to_vec", flag_id=W4B_STANDALONE_C2V).wait(PIPE.S)
+            BlockSync("all_cube_to_vec", flag_id=MOE_STANDALONE_C2V).wait(PIPE.S)
             vec_pipe_barrier(PIPE.MTE3)
-            p_sync = BlockSync("all_vec_to_vec", flag_id=W4B_STANDALONE_P8_SYNC)
+            p_sync = BlockSync("all_vec_to_vec", flag_id=MOE_STANDALONE_P8_SYNC)
             p_sync.arrive(PIPE.MTE3)
             p_sync.wait(PIPE.S)
             aiv = dt.int64(get_block_idx()) * 2 + dt.int64(get_subblock_id())

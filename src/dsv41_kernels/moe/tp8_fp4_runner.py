@@ -222,7 +222,7 @@ class TP8FP4MoERunner:
         capture: Hashable | None = None,
         packed_activation: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Run local packed experts and TP8 reduce, or the fused W4B mHC tail."""
+        """Run local packed experts and TP8 reduce, or the fused MoE epilogue mHC tail."""
         t, experts, routes = (5, 128, 15) if self.draft else (6, 384, 36)
         if (hidden_states.shape, hidden_states.dtype) != ((t, H), torch.bfloat16):
             raise ValueError("FP4 expert input must be BF16 [T, 5120]")
@@ -292,7 +292,7 @@ class TP8FP4MoERunner:
             weights.multiplier,
         )
         wait_for_ubmem_producer()
-        from ..fused_layer.w4b import compile_w4b_standalone
+        from ..fused_layer.moe_epilogue import compile_moe_epilogue_standalone
 
         if mhc_mode == -1:
             residual = scratch("unused_residual", (t, 4, H), B)
@@ -325,7 +325,7 @@ class TP8FP4MoERunner:
         spec = FusedLayerSpec(
             t,
             FrontEndKind.NONE,
-            BackEndKind.W4A_N1_FULL,
+            BackEndKind.ATTENTION_MOE_FULL,
             self.draft,
             quant_mode=0 if self.draft else 1,
             projection_stride=t,
@@ -333,7 +333,7 @@ class TP8FP4MoERunner:
             w4b_gsf_stride=scale_stride,
             fp4_moe=self.config,
         )
-        compile_w4b_standalone(spec)(
+        compile_moe_epilogue_standalone(spec)(
             *local_arguments,
             ubmem_ctx.window,
             ubmem_ctx.rank,

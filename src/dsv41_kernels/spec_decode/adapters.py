@@ -132,9 +132,7 @@ def try_tp8_mix_lmhead_projection(
         or any(t.dtype != torch.float32 for t in (post, comb, pre))
     ):
         return None
-    if aux_inputs is not None and (
-        len(aux_inputs) != 3 or any(t.shape != (rows, 4, 5120) for t in aux_inputs)
-    ):
+    if aux_inputs is not None and (len(aux_inputs) != 3 or any(t.shape != (rows, 4, 5120) for t in aux_inputs)):
         return None
 
     if cached is None or cached[0] != identity:
@@ -162,7 +160,17 @@ def try_tp8_mix_lmhead_projection(
         out_t = x.new_empty((rows, 16160))
         pairs_t = x.new_empty((1, 96), dtype=torch.float32) if greedy else None
         call_args: list[Any] = [
-            x, residual, post, comb, pre, norm_weight.detach(), float(norm_eps), cached[1], norm_gm, rms_scr, out_t
+            x,
+            residual,
+            post,
+            comb,
+            pre,
+            norm_weight.detach(),
+            float(norm_eps),
+            cached[1],
+            norm_gm,
+            rms_scr,
+            out_t,
         ]
         if pairs_t is not None:
             call_args.append(pairs_t.view(-1))

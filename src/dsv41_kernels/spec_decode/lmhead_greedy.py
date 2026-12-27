@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""BF16 LMHead and R22 greedy local winners on the same device launch."""
+"""BF16 LMHead and greedy local winners on the same device launch."""
 
 from collections.abc import Callable
 from typing import Any

@@ -1,0 +1,129 @@
+{
+  "target": "8 x Ascend950DT",
+  "compiler": [
+    "2026-12-01T12:09:24+08:00 clang version 15.0.5 (clang-5c68a1cb1231 flang-5c68a1cb1231)",
+    "Target: aarch64-unknown-linux-gnu",
+    "Thread model: posix",
+    "InstalledDir: /usr/local/Ascend/cann-9.3.0.P253/bin"
+  ],
+  "original": "3ccf19bc845301b647d30b008df8c52f2cb2d826",
+  "verify": "a49daf1914c138bdaf7ef1adc2c52789c5785331",
+  "draft": "3ccf19bc845301b647d30b008df8c52f2cb2d826",
+  "original_verify_error": "stages/detail/head_projection.hpp:50:5: error: function type 'void (unsigned long) noexcept' of 'set_mte2_nz_para' does not support the given target feature",
+  "source_sha256": {
+    "ascendc/README.md": "e224ef3377fb467b896d82a30a08e6513ba54c214895b0282b3bd4f536d07357",
+    "ascendc/abi/generate_python.py": "e044a2e7027e7ff0273e0d69a8f5f191bb7c7cb1f079538cb4acf758f27cf8c5",
+    "ascendc/abi/launch.hpp": "5dca6d0326b5ccde634a9304c30e7d19a17d524942aa4184d749ac9b7000a7bf",
+    "ascendc/audit_mix.py": "12f9bb8030b3cdbdbb2e3e166e3cd541005690d2a6f14671705b7a091431df57",
+    "ascendc/build_draft.sh": "4a44b357d6d1561d29f71c08d60a35bc30b8d15153d4c4918f7c08ed61207c9d",
+    "ascendc/build_verify.sh": "e625109a793e52c86cbbbbae6d1c9263e11aeb7d938e1d7fa6899cfe59cd9090",
+    "ascendc/config/draft.hpp": "a1e21eb5cb427700f44ee1ecc4e755cdcdc054d339cfca6add9c3b2ca9a6c082",
+    "ascendc/config/kernel_config.hpp": "027c4e6e1a8e88eb6e74a3b7da79b9e970fddb0e3711e6e865cb5744efb0ef08",
+    "ascendc/config/verify.hpp": "25d0832e6ec6e5a2b7568128d07f7374a9ad240635f3663fe64079439904e752",
+    "ascendc/kernels/d_both_bs4.asc": "ccbe57e46052a1904c5e674073e671291208f4702636fb5e4cc3e0d0cfdbc120",
+    "ascendc/kernels/ep8_tp8_verify_bs4.asc": "b4397d0be5c659de7f1c2f860101fe61e3a042a631fdac68d493e64ece0f27dd",
+    "ascendc/memory/collectives_draft.hpp": "b65b775fd79326b40265e83cd19678cad3179129c5e2b309a835b6fe8f14c82c",
+    "ascendc/memory/collectives_owner_rsag.hpp": "67e0be8a1d5d734824278abe16d581d63c0cdd7990c68b4abfdd7b41b48f6621",
+    "ascendc/memory/draft_owner.hpp": "90ea221b410c0822627ab45913552beb9dbfa8d929ccb4f609a13506c7f2a42b",
+    "ascendc/memory/layout.hpp": "e5b1dce617d39cd90706182636b081f42136f3cc17e3e75f66229f02b8f65e53",
+    "ascendc/memory/peer_pull.hpp": "2fe770657c4d63959162cd5397dc0da2016e4437313605d8a2fdcb196ade4052",
+    "ascendc/memory/res_nz.hpp": "39322f71abf442504c08cde39fb0ad43f1306e4bc790965b7c8baafe3a5d77f9",
+    "ascendc/memory/res_nz_fp8.hpp": "79215d55c8952c5287a2a5d77ba7dfbafe1021ebaef73544eb51ff077f904f2b",
+    "ascendc/memory/verify_scratch.hpp": "378bb9f428ea48a433720f82fc436a5fda3702323c2b5bd568f52b461e275f2d",
+    "ascendc/stages/detail/attention.hpp": "536339d712b20da6a8e01ce07033d30ec701031a26dd24a3a2bdb0afb6c18fb9",
+    "ascendc/stages/detail/barriers.hpp": "72a3fc2c446767fcddd3aefc2826185c588882329aba6128d2eb53af33810890",
+    "ascendc/stages/detail/device.hpp": "506099667c08191d1c62c1fcc60b81d6fa7a997c225f134195a938d90b2e032e",
+    "ascendc/stages/detail/engram.hpp": "c735b45a7e31ee4bfc2abce6500026ffdd421385f0bbf03fea30b2970845d652",
+    "ascendc/stages/detail/experts.hpp": "a048828dc17b3e70412caeb1aeaaecb2ec67c3eefa4b9b316f693709eae63ee3",
+    "ascendc/stages/detail/gate.hpp": "733173626ce3f8aea2d876a186c226b10b40508cf55edf7778b12b5d553db41a",
+    "ascendc/stages/detail/gather.hpp": "fff99a06461bf8a29801a0d61f9679440ab7ba637c418e89ce75257cd68c46e0",
+    "ascendc/stages/detail/head_join.hpp": "ec539ba87183f3ce189385729ee219ff07fbc29aca62aa56fcd9193e99518b27",
+    "ascendc/stages/detail/head_projection.hpp": "a4fcd4f872ae846b41a9e76d2fbbcec3d776d9ecded06bb02b596e3dd39046fe",
+    "ascendc/stages/detail/hyperconnection.hpp": "b8cba134a08da1b0aeee0d3f76be69dd154cfe6be4ed881ca460f5cada1eb88b",
+    "ascendc/stages/detail/native.hpp": "45323a47546da39182afc203ddc99bfa1da026bb2508027fa28610e7c58fa71d",
+    "ascendc/stages/detail/projection.hpp": "b22d96ef927f8813730fa88043df14fd24835d45ade0d24e3ef445151a7ce4a3",
+    "ascendc/stages/detail/quantize.hpp": "682091a4657ed5471a6893170333a5a27111aaaabd3bf0eddd91284501f2ea33",
+    "ascendc/stages/detail/requests.hpp": "6ebcd8124c5478fb4e2402f148504b3dd77c814ecf1977867d6c56e4aae520e1",
+    "ascendc/stages/detail/residual.hpp": "4d853daae38aed52798afa797f5b9029bff99443a69a5014c7f31a81e7b7b2b7",
+    "ascendc/stages/detail/routed_w2.hpp": "56cf15db4773e2f681e4d28ecb7663bbe37c44e05c68fb48505a9942accc7ac1",
+    "ascendc/stages/draft/detail/attention.hpp": "6c03efde7f6fde835c15284c465a866b6cf991952df0a580cbbf29a044938f30",
+    "ascendc/stages/draft/detail/head.hpp": "d9610d82069c60e2f39be8ba086b51a118c45e8e6e7d26a9844d4166b6fad3db",
+    "ascendc/stages/draft/detail/hyperconnection.hpp": "db1d6ae96ca392c5b488e5a24836c94fbae1914fd754de030add2e306ddfb609",
+    "ascendc/stages/draft/detail/qkv.hpp": "a1fef0c2524d4c288360b1995ef272ec53fddca568d9a7bad59df408f81eacb2",
+    "ascendc/stages/draft/detail/quantize.hpp": "1caec4b0e567eba4cc4ca69e50916be56349940161134001200dd59c4d2a7756",
+    "ascendc/stages/draft/detail/residual.hpp": "b30f4874fa60f7527bfc165bdbe9dac837b7c51d740dad155377cc87f462c229",
+    "ascendc/stages/draft/detail/routed_w2.hpp": "a797f1a17d42efb81e35d08ca3b6a0422545b749f500a00b2e727e764da7bc18",
+    "ascendc/stages/draft/detail/routing.hpp": "8f11627165d9bd13b21f08ca12fe223d2805a2812485ed5a2c3cc1c17c938f38",
+    "ascendc/stages/draft/device.hpp": "d54dfe1432370b789bcddac8ca10d9eace02d9e8a74a246a8d2794273350a880",
+    "ascendc/stages/draft/layer.hpp": "f738b0463a545a0cc4a9d4df2a866f032f300d7917214d75d02e131c699ba75f",
+    "ascendc/stages/draft/route.hpp": "4f5f567ba050331793a348aaab36ee4900acba1ba129e5ed87706d3ce5601ee3",
+    "ascendc/stages/draft/scratch.hpp": "aaae2c1ede3adac5c5f8ebab5fa1a79860be57633afa5ee4aba86405d071a49e",
+    "ascendc/stages/draft/stage1_qkv.hpp": "31423f8bf97460ffcbd549cbd4bd055aadf87c350c9ceace24a5854c3db7ec09",
+    "ascendc/stages/draft/stage2_mla.hpp": "e133f05bf41025faf9ab71f80b8a08484574709cb685b1dff7ef19215b9412ce",
+    "ascendc/stages/draft/stage3_wo_mhc.hpp": "a025ffde539b1285ca882ca8f1612afdffe3cae604c25d7bd8a88391b768d3af",
+    "ascendc/stages/draft/stage4_gate_route.hpp": "45f4a7a5af54cd7c68082c6d9b718ef2232122047a1871e976d0d8afaef3c15f",
+    "ascendc/stages/draft/stage5_moe.hpp": "145246d944853f6441a9b89f58300d4f7acfae85059d1fafa85568c44de12c63",
+    "ascendc/stages/draft/stage6_post.hpp": "891494d50af9bee378387b0a77f7da0f35c8ab8c7645d0849b5d94c03d2fd698",
+    "ascendc/stages/draft/stage_head.hpp": "29ac9e978590bae98554129e7834bb68e337c8d4c98c46846cbe0ba530243043",
+    "ascendc/stages/draft/stage_seed.hpp": "722364378134cc7d614bace0b58eaca7d0be89e22135ebba6cec4c655f6cafb7",
+    "ascendc/stages/stage1_qkv.hpp": "4d3e03c0e7262e963481d04261c0279c689ab636056077b692d3e4dcc97f06b7",
+    "ascendc/stages/stage2_mla.hpp": "39c942361cc48954069ce279c88427aac42db1f5217a836b85385d864a729065",
+    "ascendc/stages/stage3_wo_mhc.hpp": "d7c13a4b1cba60d48289225526a065e16ba456e25184139369b6880cebc06daa",
+    "ascendc/stages/stage4_gate_route.hpp": "5eff615e1b5fa18e806904ec9eaf771aa8adf46ad3f54fceaa58bd4d4b56eda0",
+    "ascendc/stages/stage5_moe.hpp": "d23b91e7923e49dd54a92ee6d9af933ce136c700f5512e184523f390a7410c7f",
+    "ascendc/stages/stage6_post_ca.hpp": "426781253c66c593274bdb9b8ab75f97fb77ee15e227cfbd9a8d4701dc9e148b",
+    "ascendc/stages/stage_head.hpp": "17be9ad6f587ff3f0ac28c006d0f2bac060102c171c63fec9e600ec905f84ef9",
+    "ascendc/stages/verify_layer.hpp": "a090e69e9802571adc134cc0f421818ed5f3065fac72742981ac531cf30fb72f"
+  },
+  "verify_overrides_sha256": {
+    "ascendc/stages/detail/head_projection.hpp": "342eed215c3dbc30c0825c08e01c74610e005f4b2e6bc25326bfa2cffcf83ca8",
+    "ascendc/stages/stage_head.hpp": "068ec37e7322dea8b911b56ff1780d48df5719e21d313119e5d11ad11105400c"
+  },
+  "baseline_sha256": {
+    "baseline/v_bs2_4m.o": "1928cdbcda1e722fdb2b657c11d2b341802ea48f1b1dc19a022279f8edb92f73",
+    "baseline/v_bs3_4m.o": "37c1a55f3ebb2dc9a21697cbf89365149f2c926be2225cf7fb50bb98f36d6f57",
+    "baseline/v_bs4_4m.o": "3428707f1831229cd04e4b61cd9ea7217f286a20bb5c147533e2ab07eb469f26",
+    "baseline/d_bs4_m20_1m.o": "dec36a32069ed5ad7757c245776a85101da9d56cb622f146cdd639381b9ed27c"
+  },
+  "objects": {
+    "verify/v_bs2_4m.o": {
+      "mix_aic_bytes": 14520,
+      "mix_aiv_bytes": 20240,
+      "zero_rodata": true,
+      "sha256": "aa5cc184d185017c97b1acac88487dba48abb186d954346f7ab1c0e22a7e2309"
+    },
+    "verify/v_bs3_4m.o": {
+      "mix_aic_bytes": 14564,
+      "mix_aiv_bytes": 21756,
+      "zero_rodata": true,
+      "sha256": "5bc756f425093df635f674867a16d268debe8ad1dcbf7ee211de82499c009a9b"
+    },
+    "verify/v_bs4_4m.o": {
+      "mix_aic_bytes": 14860,
+      "mix_aiv_bytes": 21792,
+      "zero_rodata": true,
+      "sha256": "946a00c73163a9ef893d392eff2d6551420f206015abc7641087561cdb8f56b9"
+    },
+    "draft/d_bs4_m20_1m.o": {
+      "mix_aic_bytes": 15096,
+      "mix_aiv_bytes": 18944,
+      "zero_rodata": true,
+      "sha256": "19235c400d64f688131dcb61f31d00b8b493ab359c747245609277acb4e02221"
+    }
+  },
+  "script_sha256": {
+    "paired.py": "59a5d7549c413dbed4b228e577f0cc8a5cf66311d5254d0a9d7daa79aad24428",
+    "draft_pair.py": "7ff019a42fc6c0997e9b8451896f6078dbf262f4f153275a423930b7ce642828",
+    "launch.sh": "15ac8a168e753168611f9dd3d9789ea4af705a1e92dca217e3be38d70156496c"
+  },
+  "lease": {
+    "exit_code": 0,
+    "drained_clean": true,
+    "released": true,
+    "id": "lease-443a7c64de05"
+  },
+  "results_sha256": {
+    "verify_r8.json": "3414cc3ff75c2b840b75c2cd523456a498e8514ce879c21aada4ccdbfacd9d29",
+    "draft_r8.json": "6213c1c8d1c7939f8c48ddb3128cd2aa1a3bf84fecdd446962f8b7ff9175b385"
+  }
+}

@@ -1,6 +1,7 @@
 """CPU checks for ABI, protocol layout, ordering and ownership. No NPU initialization."""
 
 import contextlib
+import inspect
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
@@ -138,6 +139,66 @@ def test_public_c2_projection(monkeypatch):
     assert (x.data_ptr(), w.data_ptr()) == (hidden.data_ptr(), weight.data_ptr())
     assert not x.requires_grad and not w.requires_grad
     assert out is result and result.shape == (6, 1024) and result.dtype == torch.float32
+
+
+def test_c2_reindex_contract():
+    pytest.importorskip("torch")
+    from dsv41_kernels.attention import run_source_cache_publish_checked
+    from dsv41_kernels.attention.source_cache import c2_reindex_specs
+
+    inspect.signature(run_source_cache_publish_checked).bind(
+        *([None] * 17), reindex_info=None, wait_compressor_fn=None, wait_reindex_fn=None
+    )
+    specs = tuple(range(15))
+    assert c2_reindex_specs(specs) == specs[3:14]
+
+
+@pytest.mark.parametrize("layout", [None, (32, 64, 128)])
+def test_source_cache_compile_tail(monkeypatch, layout):
+    pytest.importorskip("torch")
+    from dsv41_kernels.attention import source_cache
+
+    # Exercise the actual compile call without building a device program or caching a fake one.
+    specs = tuple(object() for _ in range(15))
+    expected = (None,) * 11 if layout is None else specs[3:14]
+
+    def compile_host(launch, *args):
+        params = inspect.signature(launch).parameters
+        assert tuple(name for name, p in params.items() if p.default is None) == (
+            "index_k",
+            "index_scale",
+            "table",
+            "pos",
+            "cu",
+            "used",
+            "candidates",
+            "residual",
+            "scores",
+            "topk",
+            "lens",
+        )
+        return args
+
+    dsl = NS(
+        PIPE=object(),
+        Tensor=object,
+        dtypes=NS(int64=int, float32=float),
+        host=lambda fn: fn,
+        kernel=lambda **kw: lambda fn: fn,
+        compile=compile_host,
+    )
+    monkeypatch.setitem(sys.modules, "cannbotdsl", dsl)
+    monkeypatch.setitem(sys.modules, "cannbotdsl.ops.sync", NS(cube_pipe_barrier=None, vec_pipe_barrier=None))
+    package = source_cache.__package__
+    monkeypatch.setitem(sys.modules, f"{package}.qkv_prelude", NS(compile_qkv_prelude=lambda *a, **kw: (None, ())))
+    monkeypatch.setitem(
+        sys.modules, f"{package}.c2_compress", NS(compile_c1_compress=None, compile_c2_compress=lambda *a, **kw: None)
+    )
+    monkeypatch.setitem(
+        sys.modules, f"{package}.source_consumer", NS(compile_source_consumer=lambda *a, **kw: (None, specs))
+    )
+    monkeypatch.setattr(source_cache, "_cache_body", lambda *a: (None, ()))
+    assert source_cache.compile_source_cache.__wrapped__(6, 6, False, 2, 4, False, False, layout) == expected
 
 
 @pytest.mark.parametrize(("stride", "position_type"), [(6, "int64"), (32, "int32")])

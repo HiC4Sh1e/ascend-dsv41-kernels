@@ -63,7 +63,9 @@ def audit(source: str, path: str = "module.py") -> list[str]:
                         reject(f"cross-layer import {name}.{entry.name}")
                     if node.level:
                         continue
-                    aliases[entry.asname or entry.name] = entry.name
+                    # Immutable spec updates are distinct from rewriting kernel source.
+                    symbol = "dataclasses.replace" if (name, entry.name) == ("dataclasses", "replace") else entry.name
+                    aliases[entry.asname or entry.name] = symbol
                     if entry.name in BAD_MEMBERS or (name == "os" and entry.name == "*"):
                         reject(entry.name)
                 else:
@@ -142,6 +144,13 @@ def audit(source: str, path: str = "module.py") -> list[str]:
 )
 def test_cross_layer_imports(path, source):
     assert audit(source, path)
+
+
+def test_dataclass_copy_does_not_exempt_source_rewrites():
+    copy = "from dataclasses import replace as update\nupdate(spec, mode=1)"
+    assert not audit(copy)
+    assert audit(copy + "\nsource.replace('x', 'y')")
+    assert audit("from os import replace as move\nmove(a, b)")
 
 
 def test_complete_distribution_boundary():

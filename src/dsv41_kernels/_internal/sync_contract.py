@@ -1,8 +1,8 @@
 """Hardware flag registry from RFC 3.3. Reuse requires the documented stage fence.
 
 Front-end arrival 10 is consumed by MLA. Front-end and MLA retain the sync
-allocator. After the global MLA fence, W4A may reuse the low flags. W4A resets
-the allocator before FP4. FP4 keeps it alive through the W4B entry fence.
+allocator. After the global MLA fence, attention epilogue may reuse the low flags. attention epilogue resets
+the allocator before FP4. FP4 keeps it alive through the MoE epilogue entry fence.
 Flags 13 through 15 are unassigned in the fused path.
 """
 
@@ -49,23 +49,23 @@ FRONT_MLA_ARRIVE = FLAG_10
 MLA_ADDR_BAR = FLAG_9
 MLA_FRONT_ARRIVE = FRONT_MLA_ARRIVE
 
-W4A_DMA_EVENT = FLAG_5  # Intra-pipe notification, separate from BlockSync.
-W4A_S1_V2C = FLAG_0
-W4A_S2_C2V = FLAG_1
-W4A_S3_V2C = FLAG_2
-W4A_X_FP4 = FLAG_4
-W4A_SH13 = FLAG_5
-W4A_META = FLAG_6
-W4A_S2_V2V = FLAG_8
-W4A_S5_A = W4A_N1_META = FLAG_9
-W4A_S5_B = FLAG_10
-W4A_S5_C = FLAG_11
-W4A_N1_GATE_INPUT_READY = W4A_S1_V2C
-W4A_N1_GATE_LOGITS = W4A_S2_C2V
-W4A_N1_SHARED_INPUT_READY = W4A_S3_V2C
+ATTN_DMA_EVENT = FLAG_5  # Intra-pipe notification, separate from BlockSync.
+ATTN_S1_V2C = FLAG_0
+ATTN_S2_C2V = FLAG_1
+ATTN_S3_V2C = FLAG_2
+ATTN_X_FP4 = FLAG_4
+ATTN_SH13 = FLAG_5
+ATTN_META = FLAG_6
+ATTN_S2_V2V = FLAG_8
+ATTN_S5_A = ATTN_N1_META = FLAG_9
+ATTN_S5_B = FLAG_10
+ATTN_S5_C = FLAG_11
+ATTN_N1_GATE_INPUT_READY = ATTN_S1_V2C
+ATTN_N1_GATE_LOGITS = ATTN_S2_C2V
+ATTN_N1_SHARED_INPUT_READY = ATTN_S3_V2C
 
 FP4_GATE_LOGITS = FLAG_8
-FP4_UP_INPUT_READY = W4A_META
+FP4_UP_INPUT_READY = ATTN_META
 FP4_SH_Q_READY = FLAG_0
 FP4_T9A = FLAG_1
 FP4_T10A = FLAG_3
@@ -74,11 +74,11 @@ FP4_T9B = FLAG_5
 FP4_DOWN_W0 = FLAG_11
 FP4_DOWN_READY = FLAG_12
 
-W4B_AR_A = FLAG_3
-W4B_AR_B = FLAG_4
-W4B_AR_C = FLAG_5
-W4B_DOWN_AIC2VEC = FLAG_7
-W4B_P8_SYNC = FLAG_11
+MOE_AR_A = FLAG_3
+MOE_AR_B = FLAG_4
+MOE_AR_C = FLAG_5
+MOE_DOWN_AIC2VEC = FLAG_7
+MOE_P8_SYNC = FLAG_11
 
 # Standalone kernels may reuse the same numbers in different lifetimes.
 STANDALONE_FP4_ACTIVATION_READY = FLAG_1
@@ -91,8 +91,9 @@ STANDALONE_FP4_T10A = FLAG_10
 STANDALONE_FP4_SH_Q_READY = FLAG_11
 STANDALONE_FP4_DOWN_W0_READY = FLAG_14
 STANDALONE_FP4_T9B = FLAG_15
-W4B_STANDALONE_C2V = FLAG_12
-W4B_STANDALONE_P8_SYNC = FLAG_13
+GROUP_NEXT_QKV_READY = FLAG_13
+MOE_STANDALONE_C2V = FLAG_12
+MOE_STANDALONE_P8_SYNC = FLAG_13
 
 STANDALONE_CONSUMER_SCORE_READY = FLAG_5
 STANDALONE_COMPRESS_PROJECTION_READY = FLAG_10
@@ -116,19 +117,19 @@ STAGE_FLAGS = MappingProxyType(
         "front": (FRONT_QKV, FRONT_Q_NORM, FRONT_MLA_ARRIVE),
         "mla": (MLA_ADDR_BAR, MLA_FRONT_ARRIVE),
         "w4a": (
-            W4A_S1_V2C,
-            W4A_S2_C2V,
-            W4A_S3_V2C,
-            W4A_X_FP4,
-            W4A_SH13,
-            W4A_META,
-            W4A_S2_V2V,
-            W4A_S5_A,
-            W4A_S5_B,
-            W4A_S5_C,
+            ATTN_S1_V2C,
+            ATTN_S2_C2V,
+            ATTN_S3_V2C,
+            ATTN_X_FP4,
+            ATTN_SH13,
+            ATTN_META,
+            ATTN_S2_V2V,
+            ATTN_S5_A,
+            ATTN_S5_B,
+            ATTN_S5_C,
         ),
         "fp4": (FP4_SH_Q_READY, FP4_T9A, FP4_T10A, FP4_T10B, FP4_T9B, FP4_DOWN_W0, FP4_DOWN_READY),
-        "w4b": (W4B_AR_A, W4B_AR_B, W4B_AR_C, W4B_DOWN_AIC2VEC, W4B_P8_SYNC),
+        "w4b": (MOE_AR_A, MOE_AR_B, MOE_AR_C, MOE_DOWN_AIC2VEC, MOE_P8_SYNC),
         "fp4_standalone": (
             STANDALONE_FP4_ACTIVATION_READY,
             STANDALONE_FP4_T10B,
@@ -142,7 +143,7 @@ STAGE_FLAGS = MappingProxyType(
             STANDALONE_FP4_DOWN_W0_READY,
             STANDALONE_FP4_T9B,
         ),
-        "w4b_standalone": (W4B_STANDALONE_C2V, W4B_STANDALONE_P8_SYNC),
+        "w4b_standalone": (MOE_STANDALONE_C2V, MOE_STANDALONE_P8_SYNC),
         "consumer_standalone": (STANDALONE_CONSUMER_SCORE_READY,),
         "compress_standalone": (STANDALONE_COMPRESS_PROJECTION_READY,),
         "source_standalone": (
@@ -161,3 +162,27 @@ STAGE_FLAGS = MappingProxyType(
         "lmhead_greedy_standalone": LMHEAD_GREEDY_STRIPES,
     }
 )
+
+# Existing synchronization IDs remain importable by older launchers.
+W4A_DMA_EVENT = ATTN_DMA_EVENT
+W4A_META = ATTN_META
+W4A_N1_GATE_INPUT_READY = ATTN_N1_GATE_INPUT_READY
+W4A_N1_GATE_LOGITS = ATTN_N1_GATE_LOGITS
+W4A_N1_META = ATTN_N1_META
+W4A_N1_SHARED_INPUT_READY = ATTN_N1_SHARED_INPUT_READY
+W4A_S1_V2C = ATTN_S1_V2C
+W4A_S2_C2V = ATTN_S2_C2V
+W4A_S2_V2V = ATTN_S2_V2V
+W4A_S3_V2C = ATTN_S3_V2C
+W4A_S5_A = ATTN_S5_A
+W4A_S5_B = ATTN_S5_B
+W4A_S5_C = ATTN_S5_C
+W4A_SH13 = ATTN_SH13
+W4A_X_FP4 = ATTN_X_FP4
+W4B_AR_A = MOE_AR_A
+W4B_AR_B = MOE_AR_B
+W4B_AR_C = MOE_AR_C
+W4B_DOWN_AIC2VEC = MOE_DOWN_AIC2VEC
+W4B_P8_SYNC = MOE_P8_SYNC
+W4B_STANDALONE_C2V = MOE_STANDALONE_C2V
+W4B_STANDALONE_P8_SYNC = MOE_STANDALONE_P8_SYNC

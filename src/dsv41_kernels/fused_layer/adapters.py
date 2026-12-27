@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 from .spec import (
+    AttentionEpilogueInputs,
     BackEndKind,
     ConsumerShortFrontBundle,
     FrontEndKind,
@@ -20,8 +21,7 @@ from .spec import (
     MLATensors,
     MoEBodyTensors,
     MoEHeadTensors,
-    R21FrontBundle,
-    W4AInputs,
+    QkvSwaMlaBundle,
 )
 
 _WARMED_FUSED_SPECS: set[Any] = set()
@@ -258,7 +258,7 @@ def try_hc_boot(
     )
 
 
-def bind_w4a_inputs(
+def bind_attention_epilogue_inputs(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -268,8 +268,8 @@ def bind_w4a_inputs(
     wo_b_scale: torch.Tensor,
     *,
     cache_owner: Any = None,
-) -> W4AInputs | None:
-    """Validate and NZ-cache WO_A/WO_B weights and allocate W4A scratch buffers."""
+) -> AttentionEpilogueInputs | None:
+    """Validate and NZ-cache WO_A/WO_B weights and allocate attention epilogue scratch buffers."""
     from torch_npu import get_npu_format, npu, npu_format_cast
 
     rows = x.shape[0]
@@ -298,7 +298,7 @@ def bind_w4a_inputs(
         cached = (identity, converted)
         if cache_owner is not None:
             cache_owner._fused_wo_weights = cached
-    return W4AInputs(
+    return AttentionEpilogueInputs(
         x.new_empty((rows, 8, 512)),
         cos.reshape(rows, 64),
         sin.reshape(rows, 64),
@@ -420,8 +420,8 @@ def prepare_fused_layer_launch(
     front: Any = None
     pages = pitch = capacity = 0
     position_dtype = torch.int64
-    projection = R21FrontBundle(*args)
-    if kind == "r21_mla":
+    projection = QkvSwaMlaBundle(*args)
+    if kind == FrontEndKind.QKV_SWA_MLA.value:
         front = projection
     elif kind == "consumer_short":
         if consumer_info is None or cmp_indices is None or cmp_lengths is None:
@@ -466,16 +466,16 @@ def prepare_fused_layer_launch(
     current = MHCInputs(
         residual, pre, post, comb, *(w.detach() for w in cur_mhc_weights), float(cur_eps[0]), float(cur_eps[1])
     )
-    w4a_only = next_mhc_weights is None or next_eps is None
-    boundary_n1 = w4a_only and fuse_boundary_moe
+    attention_only = next_mhc_weights is None or next_eps is None
+    boundary_n1 = attention_only and fuse_boundary_moe
     spec = FusedLayerSpec(
         rows,
         FrontEndKind(kind),
-        BackEndKind.W4A_N1_FULL if (not w4a_only or boundary_n1) else BackEndKind.W4A_ONLY,
+        BackEndKind.ATTENTION_MOE_FULL if (not attention_only or boundary_n1) else BackEndKind.ATTENTION_ONLY,
         not ratio,
         quant_mode=0 if rows == 5 else 1,
         projection_stride=stride,
-        w4b_mhc_mode=-1 if w4a_only else 2,
+        w4b_mhc_mode=-1 if attention_only else 2,
         w4b_gsf_stride=rows,
         consumer_pages=pages,
         consumer_pitch=pitch,
@@ -484,7 +484,7 @@ def prepare_fused_layer_launch(
     )
     following = (
         (current if boundary_n1 else None)
-        if w4a_only
+        if attention_only
         else MHCInputs(
             residual,
             pre,
@@ -501,7 +501,7 @@ def prepare_fused_layer_launch(
 def launch_fused_layer(
     spec: Any,
     window: Any,
-    w4a: W4AInputs,
+    w4a: AttentionEpilogueInputs,
     mla: Any,
     current_mhc: MHCInputs,
     next_mhc: MHCInputs | None,
@@ -517,7 +517,7 @@ def launch_fused_layer(
     mhc = FusedMHCBundle(current_mhc, y, x.new_empty((37120,), dtype=torch.float32))
     moe = None
     next_out = None
-    if spec.back_end is not BackEndKind.W4A_ONLY:
+    if spec.back_end is not BackEndKind.ATTENTION_ONLY:
         assert next_mhc is not None
         rows = spec.num_tokens
         experts = 128 if rows == 5 else 384
@@ -587,7 +587,7 @@ def launch_fused_layer(
 
 
 def build_fused_group_descriptor(
-    layer_entries: list[tuple[W4AInputs, MLATensors, MHCInputs, MHCInputs, Any, R21FrontBundle]],
+    layer_entries: list[tuple[AttentionEpilogueInputs, MLATensors, MHCInputs, MHCInputs, Any, QkvSwaMlaBundle]],
     device: torch.device,
 ) -> torch.Tensor:
     """Pack static per-layer weight & KV-cache pointers into an immutable [N, 31] int64 GM table."""
@@ -630,7 +630,7 @@ def build_fused_group_descriptor(
     )
 
     rows = []
-    for w4a, mla, cur_mhc, nxt_mhc, moe, front in layer_entries:
+    for attention, mla, cur_mhc, nxt_mhc, moe, front in layer_entries:
         row = [0] * DESC_COLS
         row[DESC_WQKV] = front.qkv_weight.data_ptr()
         row[DESC_WQKV_SF] = front.qkv_scale.data_ptr()
@@ -643,10 +643,10 @@ def build_fused_group_descriptor(
         row[DESC_ORI_TABLE] = mla.ori_table.data_ptr()
         row[DESC_P_SLOTS] = front.slots.data_ptr()
         row[DESC_SINKS] = mla.sinks.data_ptr()
-        row[DESC_WA] = w4a.woa.data_ptr()
-        row[DESC_SA] = w4a.woa_scale.data_ptr()
-        row[DESC_WB] = w4a.wob.data_ptr()
-        row[DESC_SB] = w4a.wob_scale.data_ptr()
+        row[DESC_WA] = attention.woa.data_ptr()
+        row[DESC_SA] = attention.woa_scale.data_ptr()
+        row[DESC_WB] = attention.wob.data_ptr()
+        row[DESC_SB] = attention.wob_scale.data_ptr()
         row[DESC_FN] = cur_mhc.projection.data_ptr()
         row[DESC_SC] = cur_mhc.scale.data_ptr()
         row[DESC_BS] = cur_mhc.base.data_ptr()
@@ -676,12 +676,12 @@ def launch_fused_decode_group(
     desc_gm: torch.Tensor,
     n_layers: int,
     window: Any,
-    head_w4a: W4AInputs,
+    head_w4a: AttentionEpilogueInputs,
     head_mla: MLATensors,
     head_mhc: MHCInputs,
     head_next_eps: tuple[float, float],
     head_moe_weights: Any,
-    head_front: R21FrontBundle,
+    head_front: QkvSwaMlaBundle,
     x: torch.Tensor,
     *,
     cpu_group: Any = None,
@@ -710,7 +710,6 @@ def launch_fused_decode_group(
     experts = 128 if rows == 5 else 384
     routes = 15 if rows == 5 else 36
     slices = group_spec.layer_spec.fp4_moe.slices
-    device = x.device
     mhc_scr = x.new_empty((37120,), dtype=torch.float32)
     nres = x.new_empty((rows, 4, 5120))
     npre = x.new_empty((rows, 4), dtype=torch.float32)
@@ -847,3 +846,8 @@ def launch_fused_decode_group(
         return tail_y, moe_out, res_ping, res_pong, out_res
     next_out = MHCOutputs(out_res, head_mhc.pre, head_mhc.post, head_mhc.comb, next_y, px, px_sf)
     return next_out, npre, res_ping, res_pong
+
+
+W4AInputs = AttentionEpilogueInputs
+R21FrontBundle = QkvSwaMlaBundle
+bind_w4a_inputs = bind_attention_epilogue_inputs

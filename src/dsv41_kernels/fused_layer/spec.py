@@ -14,16 +14,17 @@ class FrontEndKind(Enum):
 
     NONE = "none"
     MLA_ONLY = "mla_only"
-    R21_MLA = "r21_mla"
+    # Preserve Enum.name as well as value for previously serialized specifications.
+    R21_MLA = QKV_SWA_MLA = "r21_mla"
     SOURCE_CONSUMER_SHORT = "consumer_short"
 
 
 class BackEndKind(Enum):
     """Fused output projection and optional expert work."""
 
-    W4A_ONLY = "w4a_only"
-    W4A_N1_HEAD = "w4a_n1_head"
-    W4A_N1_FULL = "w4a_n1_full"
+    W4A_ONLY = ATTENTION_ONLY = "w4a_only"
+    W4A_N1_HEAD = ATTENTION_MOE_HEAD = "w4a_n1_head"
+    W4A_N1_FULL = ATTENTION_MOE_FULL = "w4a_n1_full"
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,32 +50,53 @@ class FusedLayerSpec:
     consumer_dtype: torch.dtype = torch.bfloat16
     poll_pause_cycles: int = 8
 
+    # Keep constructor keywords, dataclass fields and specialization keys stable.
+    @property
+    def moe_mhc_mode(self) -> int:
+        return self.w4b_mhc_mode
+
+    @property
+    def moe_gsf_stride(self) -> int:
+        return self.w4b_gsf_stride
+
+    @property
+    def attention_plinear(self) -> bool:
+        return self.w4a_plinear
+
+    @property
+    def attention_front_prefetch(self) -> bool:
+        return self.w4a_front_prefetch
+
+    @property
+    def moe_zb_ll(self) -> bool:
+        return self.w4b_zb_ll
+
     def __post_init__(self) -> None:
         if not isinstance(self.front_end, FrontEndKind) or not isinstance(self.back_end, BackEndKind):
             raise TypeError("Use FrontEndKind and BackEndKind")
         if self.num_tokens not in (5, 6) or self.quant_mode not in (0, 1):
             raise ValueError("Expected five or six rows and quantization mode 0 or 1")
-        if not self.w4a_plinear or self.w4b_zb_ll:
-            raise ValueError("Delivery W4A requires PLINEAR and delivery W4B requires the Push-40 barrier")
-        if self.front_end in (FrontEndKind.R21_MLA, FrontEndKind.SOURCE_CONSUMER_SHORT):
+        if not self.attention_plinear or self.moe_zb_ll:
+            raise ValueError("Attention requires PLINEAR and MoE requires the Push-40 barrier")
+        if self.front_end in (FrontEndKind.QKV_SWA_MLA, FrontEndKind.SOURCE_CONSUMER_SHORT):
             if self.projection_stride not in (self.num_tokens, 32):
                 raise ValueError("Projection scale stride must match the row count or be 32")
-        if self.front_end is not FrontEndKind.NONE and not self.w4a_front_prefetch:
+        if self.front_end is not FrontEndKind.NONE and not self.attention_front_prefetch:
             raise ValueError("MLA fusion requires retained WO_A prefetch")
         if self.num_tokens == 5 and self.front_end is not FrontEndKind.NONE and not self.swa_only:
             raise ValueError("The five-row draft fusion only supports SWA")
-        if self.back_end is BackEndKind.W4A_N1_HEAD and (self.num_tokens, self.quant_mode) != (6, 1):
+        if self.back_end is BackEndKind.ATTENTION_MOE_HEAD and (self.num_tokens, self.quant_mode) != (6, 1):
             raise ValueError("N1 head requires six rows and quantized output")
-        if self.back_end is BackEndKind.W4A_N1_FULL:
+        if self.back_end is BackEndKind.ATTENTION_MOE_FULL:
             if (self.num_tokens, self.quant_mode) not in ((6, 1), (5, 0)):
                 raise ValueError("N1 full requires six quantized target rows or five draft rows")
-            if self.w4b_mhc_mode not in (-1, 0, 2) or self.w4b_gsf_stride not in (self.num_tokens, 32):
-                raise ValueError("Invalid W4B mHC mode or scale stride")
+            if self.moe_mhc_mode not in (-1, 0, 2) or self.moe_gsf_stride not in (self.num_tokens, 32):
+                raise ValueError("Invalid MoE epilogue mHC mode or scale stride")
         if self.front_end is FrontEndKind.SOURCE_CONSUMER_SHORT:
-            if (self.num_tokens, self.swa_only, self.back_end, self.w4b_mhc_mode, self.w4b_gsf_stride) != (
+            if (self.num_tokens, self.swa_only, self.back_end, self.moe_mhc_mode, self.moe_gsf_stride) != (
                 6,
                 False,
-                BackEndKind.W4A_N1_FULL,
+                BackEndKind.ATTENTION_MOE_FULL,
                 2,
                 6,
             ):
@@ -88,8 +110,8 @@ class FusedLayerSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class W4AInputs:
-    """W4A input, output-weight planes and caller-owned WO_A/WO_B scratch."""
+class AttentionEpilogueInputs:
+    """Attention epilogue input, output-weight planes and caller-owned WO_A/WO_B scratch."""
 
     attention: torch.Tensor
     cosine: torch.Tensor
@@ -129,10 +151,14 @@ class MLATensors:
 
 @dataclass(frozen=True, slots=True)
 class FusedAttentionBundle:
-    """Attention output for standalone W4A, or inputs for its fused MLA producer."""
+    """Attention output for standalone attention epilogue, or inputs for its fused MLA producer."""
 
-    w4a: W4AInputs
+    w4a: AttentionEpilogueInputs
     mla: MLATensors | None = None
+
+    @property
+    def attention_epilogue(self) -> AttentionEpilogueInputs:
+        return self.w4a
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +192,7 @@ class MHCOutputs:
 
 @dataclass(frozen=True, slots=True)
 class FusedMHCBundle:
-    """W4A mHC arguments and scratch reused by the W4B tail."""
+    """Attention epilogue mHC arguments and scratch reused by the MoE epilogue."""
 
     inputs: MHCInputs
     outputs: MHCOutputs
@@ -224,8 +250,8 @@ class FusedMoEBundle:
 
 
 @dataclass(frozen=True, slots=True)
-class R21FrontBundle:
-    """R21 projection tensors ordered identically to the standalone prelude ABI."""
+class QkvSwaMlaBundle:
+    """QKV/SWA projection tensors ordered identically to the standalone prelude ABI."""
 
     activation: torch.Tensor
     activation_scale: torch.Tensor
@@ -254,7 +280,7 @@ class R21FrontBundle:
 class ConsumerShortFrontBundle:
     """Short C1 visibility binding. The scheduler must enforce this on each replay."""
 
-    projection: R21FrontBundle
+    projection: QkvSwaMlaBundle
     positions: torch.Tensor
     cu: torch.Tensor
     used: torch.Tensor
@@ -275,3 +301,8 @@ class FusedLayerResult:
     mhc: MHCOutputs
     expert_output: torch.Tensor | None
     next_mhc: MHCOutputs | None
+
+
+# Pickles and positional tensor bindings from earlier releases.
+W4AInputs = AttentionEpilogueInputs
+R21FrontBundle = QkvSwaMlaBundle

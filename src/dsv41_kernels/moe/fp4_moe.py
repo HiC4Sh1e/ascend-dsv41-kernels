@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""R22.6 (W4B v4.6): Native FP4xFP4 MX Cube MoE + Fixed-Offset Nested Slicing +
+"""Native FP4xFP4 MX Cube MoE + Fixed-Offset Nested Slicing +
 Adaptive Sigma(S_t)<=16 + 2-Wave UP->SwiGLU(lane==1)->Preloaded-DOWN (06a/06b/06c)."""
 
 from functools import cache
@@ -2080,12 +2080,12 @@ def build_fp4_moe_body(config: FP4MoEConfig, *, bf16_ep: bool = True, draft: boo
             if is_aic():
                 BlockSync(
                     "all_vec_to_cube",
-                    flag_id=sync_contract.W4A_X_FP4 if n1_full else sync_contract.STANDALONE_FP4_ACTIVATION_READY,
+                    flag_id=sync_contract.ATTN_X_FP4 if n1_full else sync_contract.STANDALONE_FP4_ACTIVATION_READY,
                 ).wait(PIPE.MTE2)
         elif d.const_expr(n1_full):
             if is_aic():
-                BlockSync("all_vec_to_cube", flag_id=sync_contract.W4A_X_FP4).wait(PIPE.MTE2)
-                BlockSync("all_vec_to_cube", flag_id=sync_contract.W4A_META).wait(PIPE.S)
+                BlockSync("all_vec_to_cube", flag_id=sync_contract.ATTN_X_FP4).wait(PIPE.MTE2)
+                BlockSync("all_vec_to_cube", flag_id=sync_contract.ATTN_META).wait(PIPE.S)
         _phase_up_fp4_dedup(
             meta_gm,
             x_fp4,

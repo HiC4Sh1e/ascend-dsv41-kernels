@@ -788,7 +788,7 @@ def local_winners(shard: torch.Tensor) -> torch.Tensor:
     check_device(shard)
     check_tensor(shard, (6, 16160), torch.bfloat16)
     pairs = shard.new_empty((1, 96), dtype=torch.float32)
-    _r22_local_winners[(48,)](shard, pairs, has_auto_blockify_blacklist_op=True)
+    _local_greedy_winners[(48,)](shard, pairs, has_auto_blockify_blacklist_op=True)
     return pairs
 
 
@@ -827,7 +827,7 @@ def greedy_sample(
         _opt65_finish[(1,)](work, sampled, count, rejected, num_warps=1)
         return sampled, count, rejected, drafted, verified
     peers = ubmem_ctx.all_gather_dim(pairs, dim=0)
-    _r22_finish_greedy[(1,)](peers, *inputs, sampled, count, rejected, num_warps=1)
+    _finish_greedy[(1,)](peers, *inputs, sampled, count, rejected, num_warps=1)
     if table is not None and cu is not None:
         from .dspark_glue import draft_counts
 
@@ -836,3 +836,8 @@ def greedy_sample(
             raise ValueError("Unsupported draft count metadata")
         return sampled, count, rejected, *counts
     return sampled, count, rejected, None, None
+
+
+# Triton hashes the decorated source and its line number. Keep those stable.
+_local_greedy_winners = _r22_local_winners
+_finish_greedy = _r22_finish_greedy

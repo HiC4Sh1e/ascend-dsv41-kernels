@@ -5,7 +5,7 @@ from dataclasses import fields
 from functools import cache
 from typing import TYPE_CHECKING
 
-from .._internal.sync_contract import W4B_DOWN_AIC2VEC, W4B_P8_SYNC
+from .._internal.sync_contract import MOE_DOWN_AIC2VEC, MOE_P8_SYNC
 from .spec import (
     BackEndKind,
     ConsumerShortFrontBundle,
@@ -16,7 +16,7 @@ from .spec import (
     FusedMHCBundle,
     FusedMoEBundle,
     MHCInputs,
-    R21FrontBundle,
+    QkvSwaMlaBundle,
 )
 
 if TYPE_CHECKING:
@@ -27,7 +27,7 @@ def _tensor_fields(bundle) -> tuple:
     return tuple(getattr(bundle, field.name) for field in fields(bundle))
 
 
-def _w4b_tensor_specs(spec: FusedLayerSpec) -> tuple:
+def _moe_epilogue_tensor_specs(spec: FusedLayerSpec) -> tuple:
     import cannbotdsl as dsl
     from cannbotdsl import dtypes as dt
 
@@ -42,14 +42,14 @@ def _w4b_tensor_specs(spec: FusedLayerSpec) -> tuple:
         TARGET_ROUTES,
     )
 
-    if spec.back_end is not BackEndKind.W4A_N1_FULL:
+    if spec.back_end is not BackEndKind.ATTENTION_MOE_FULL:
         return (*(None,) * 25, dt.float32, dt.float32)
     rows = spec.num_tokens
     experts = DSPARK_EXPERTS if rows == 5 else TARGET_EXPERTS
     routes = DSPARK_ROUTES if rows == 5 else TARGET_ROUTES
     slices = spec.fp4_moe.slices
     hidden = 5120
-    gsf_bytes = (hidden // 64) * spec.w4b_gsf_stride * 2
+    gsf_bytes = (hidden // 64) * spec.moe_gsf_stride * 2
     sp = dsl.TensorSpec
     return (
         sp((experts * N_UP * hidden // 2,), dt.uint8),
@@ -107,36 +107,36 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
     from cannbotdsl.ops.sync import BlockSync, cube_pipe_barrier, global_sync_all, onchip_rewind, vec_pipe_barrier
     from cannbotdsl.tensor import make_layout, tile_slice
 
+    from ..attention.qkv_swa_mla import build_qkv_swa_mla_stage, qkv_swa_mla_tensor_specs
     from ..attention.qsmla_n8_dsl import build_mla_decode_stage, mla_tensor_specs
-    from ..attention.r21_projection import build_r21_projection_stage, r21_projection_tensor_specs
     from ..attention.source_consumer import build_source_consumer_short_stage
     from ..moe.fp4_moe import build_fp4_moe_stage
-    from .w4a import build_w4a_stage, w4a_tensor_specs
-    from .w4b import build_w4b_stage
+    from .attention_epilogue import attention_epilogue_tensor_specs, build_attention_epilogue_stage
+    from .moe_epilogue import build_moe_epilogue_stage
 
     has_mla = spec.front_end is not FrontEndKind.NONE
-    has_r21 = spec.front_end is FrontEndKind.R21_MLA
+    has_projection = spec.front_end is FrontEndKind.QKV_SWA_MLA
     is_short = spec.front_end is FrontEndKind.SOURCE_CONSUMER_SHORT
-    full = spec.back_end is BackEndKind.W4A_N1_FULL
+    full = spec.back_end is BackEndKind.ATTENTION_MOE_FULL
     has_cmp = not spec.swa_only
     rows = spec.num_tokens
     ori_width = 256 if rows == 5 else 128
     addr_mode = "compact32" if has_cmp else "swa32"
     projection_specs = (*(None,) * 18, dt.int64, dt.float32, dt.float32)
     short_specs = (None,) * 5
-    projection = short_consumer = mla = fp4 = w4b = None
+    projection = short_consumer = mla = fp4 = moe_epilogue = None
     mla_specs = (*(None,) * 13, dt.float32, dt.int32, None)
     if has_mla:
-        mla = build_mla_decode_stage(has_cmp, addr_mode, wait_front_event=has_r21)
+        mla = build_mla_decode_stage(has_cmp, addr_mode, wait_front_event=has_projection)
         original = mla_tensor_specs(has_cmp, True, has_cmp, False, addr_mode)
         mla_specs = tuple(
             (None if is_short and i in (0, 11, 13) else tensor_spec)
             for i, tensor_spec in enumerate(original)
             if i not in (5, 14)
         )
-    if has_r21:
-        projection = build_r21_projection_stage(rows, spec.projection_stride, has_cmp)
-        projection_specs = r21_projection_tensor_specs(rows, spec.projection_stride)
+    if has_projection:
+        projection = build_qkv_swa_mla_stage(rows, spec.projection_stride, has_cmp)
+        projection_specs = qkv_swa_mla_tensor_specs(rows, spec.projection_stride)
     if is_short:
         short_consumer, specs = build_source_consumer_short_stage(
             spec.consumer_pages,
@@ -146,10 +146,10 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
             spec.projection_stride,
         )
         projection_specs, short_specs = specs[:21], specs[21:]
-    w4a = build_w4a_stage(spec, after_mla=has_mla)
+    attention_epilogue = build_attention_epilogue_stage(spec, after_mla=has_mla)
     if full:
         fp4 = build_fp4_moe_stage(spec)
-        w4b = build_w4b_stage(spec)
+        moe_epilogue = build_moe_epilogue_stage(spec)
 
     @kernel(schedmode=1)
     def decode_kernel(
@@ -269,7 +269,7 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
         short_indices: Tensor,
         short_lengths: Tensor,
     ):
-        if dsl.const_expr(has_r21):
+        if dsl.const_expr(has_projection):
             projection(
                 px,
                 px_sf,
@@ -374,11 +374,11 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
             )
             global_sync_all()
             onchip_rewind(reset_sync_id=False)
-            # Rebind in the original allocation order before W4A allocates any L1.
+            # Rebind in the original allocation order before attention epilogue allocates any L1.
             pre_a = Buffer(MemLoc.L1, dt.float8_e4m3fn, make_layout((1024, 32)), data_format="nz")
             pre_s = Buffer(MemLoc.L1, dt.float8_e8m0, make_layout((128, 32)), data_format="nz")
 
-        w4a(
+        attention_epilogue(
             o_gm,
             cos_gm,
             sin_gm,
@@ -470,17 +470,17 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
                 wave0_push=True,
             )
             if is_aic():
-                if dsl.const_expr(spec.w4b_mhc_mode < 0):
-                    BlockSync("all_cube_to_vec", flag_id=W4B_DOWN_AIC2VEC).arrive(PIPE.FIXPIPE)
+                if dsl.const_expr(spec.moe_mhc_mode < 0):
+                    BlockSync("all_cube_to_vec", flag_id=MOE_DOWN_AIC2VEC).arrive(PIPE.FIXPIPE)
             elif is_aiv():
-                if dsl.const_expr(spec.w4b_mhc_mode < 0):
-                    BlockSync("all_cube_to_vec", flag_id=W4B_DOWN_AIC2VEC).wait(PIPE.S)
+                if dsl.const_expr(spec.moe_mhc_mode < 0):
+                    BlockSync("all_cube_to_vec", flag_id=MOE_DOWN_AIC2VEC).wait(PIPE.S)
                 vec_pipe_barrier(PIPE.MTE3)
-                p8_sync = BlockSync("all_vec_to_vec", flag_id=W4B_P8_SYNC)
+                p8_sync = BlockSync("all_vec_to_vec", flag_id=MOE_P8_SYNC)
                 p8_sync.arrive(PIPE.MTE3)
                 p8_sync.wait(PIPE.S)
             onchip_rewind()
-            w4b(
+            moe_epilogue(
                 part24,
                 shared,
                 moe_out,
@@ -506,7 +506,7 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
                 next_gsf,
                 neps2,
                 heps2,
-                spec.w4b_mhc_mode,
+                spec.moe_mhc_mode,
             )
 
     @host
@@ -747,8 +747,8 @@ def compile_fused_decode_layer(spec: FusedLayerSpec):
 
     return dsl.compile(
         launch,
-        *w4a_tensor_specs(spec),
-        *_w4b_tensor_specs(spec),
+        *attention_epilogue_tensor_specs(spec),
+        *_moe_epilogue_tensor_specs(spec),
         *mla_specs,
         *projection_specs,
         *short_specs,
@@ -765,7 +765,7 @@ def fused_decode_layer(
     attn_bundle: FusedAttentionBundle,
     mhc_bundle: FusedMHCBundle,
     moe_bundle: FusedMoEBundle | None = None,
-    front_bundle: R21FrontBundle | ConsumerShortFrontBundle | None = None,
+    front_bundle: QkvSwaMlaBundle | ConsumerShortFrontBundle | None = None,
 ) -> FusedLayerResult:
     """Launch with preallocated device buffers and return views of written outputs.
 
@@ -781,7 +781,7 @@ def fused_decode_layer(
     m = mhc_bundle.inputs
     y = mhc_bundle.outputs
     args = (
-        *_tensor_fields(attn_bundle.w4a),
+        *_tensor_fields(attn_bundle.attention_epilogue),
         ubmem_ctx.window,
         ubmem_ctx.rank,
         m.residual,
@@ -794,7 +794,7 @@ def fused_decode_layer(
         m.norm_eps,
         m.hc_eps,
     )
-    if (spec.back_end is BackEndKind.W4A_ONLY) != (moe_bundle is None):
+    if (spec.back_end is BackEndKind.ATTENTION_ONLY) != (moe_bundle is None):
         raise ValueError("MoE bindings must match the selected back-end stage")
     if moe_bundle is not None:
         args += _tensor_fields(moe_bundle.head)
@@ -802,7 +802,7 @@ def fused_decode_layer(
         args += (0.0,)
     expert_output = None
     next_mhc = None
-    if spec.back_end is BackEndKind.W4A_N1_FULL:
+    if spec.back_end is BackEndKind.ATTENTION_MOE_FULL:
         if (
             moe_bundle is None
             or moe_bundle.body is None
@@ -819,16 +819,16 @@ def fused_decode_layer(
             next_m.norm_eps,
             next_m.hc_eps,
         )
-        if spec.w4b_mhc_mode >= 0:
+        if spec.moe_mhc_mode >= 0:
             next_mhc = next_y
         else:
             expert_output = moe_bundle.body.out
     else:
         args += (0.0, 0.0)
 
-    if spec.front_end is FrontEndKind.R21_MLA:
-        if not isinstance(front_bundle, R21FrontBundle):
-            raise ValueError("R21 projection requires its tensor bindings")
+    if spec.front_end is FrontEndKind.QKV_SWA_MLA:
+        if not isinstance(front_bundle, QkvSwaMlaBundle):
+            raise ValueError("QKV/SWA projection requires its tensor bindings")
     elif spec.front_end is FrontEndKind.SOURCE_CONSUMER_SHORT:
         if not isinstance(front_bundle, ConsumerShortFrontBundle):
             raise ValueError("Short C1 requires projection and scheduler proof")
@@ -859,7 +859,7 @@ def fused_decode_layer(
         )
     else:
         args += (0.0, 0)
-    if isinstance(front_bundle, R21FrontBundle):
+    if isinstance(front_bundle, QkvSwaMlaBundle):
         args += _tensor_fields(front_bundle)
     elif isinstance(front_bundle, ConsumerShortFrontBundle):
         args += (
@@ -875,4 +875,8 @@ def fused_decode_layer(
 
     wait_for_ubmem_producer()
     compile_fused_decode_layer(spec)(*args)
-    return FusedLayerResult(attn_bundle.w4a.attention, y, expert_output, next_mhc)
+    return FusedLayerResult(attn_bundle.attention_epilogue.attention, y, expert_output, next_mhc)
+
+
+R21FrontBundle = QkvSwaMlaBundle
+_w4b_tensor_specs = _moe_epilogue_tensor_specs

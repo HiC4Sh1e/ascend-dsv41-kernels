@@ -7,7 +7,7 @@ On Ascend 950DT (32 AIC / 64 AIV):
   depth-5 L1 RingBuffer, hiding the entire collapse+norm latency behind HBM weight reads.
 - After AIV->AIC handshake, AICs run the 4-tile BF16 GEMM with continuous 4-block lookahead
   across all 4 tiles, while AIVs execute 3x Target aux_hidden_states means (and optional
-  R22 greedy argmax stripes) completely hidden in the AIC shadow.
+  greedy argmax stripes) completely hidden in the AIC shadow.
 """
 
 from collections.abc import Callable
@@ -147,18 +147,30 @@ def compile_mix_lmhead(rows: int, *, has_aux: bool = False, greedy: bool = False
                     fm = reg.full_mask()
                     ss_acc = reg.vdups(dt.float32(0.0), dtype=dt.float32)
                     for c in d.range(0, 512, 64, unroll=2):
-                        r0 = reg.vcast(reg.vload_unpack(r, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                        r1 = reg.vcast(reg.vload_unpack(r, c + 512, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                        r2 = reg.vcast(reg.vload_unpack(r, c + 1024, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                        r3 = reg.vcast(reg.vload_unpack(r, c + 1536, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                        add = reg.vcast(reg.vload_unpack(ff, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
+                        r0 = reg.vcast(
+                            reg.vload_unpack(r, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
+                        r1 = reg.vcast(
+                            reg.vload_unpack(r, c + 512, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
+                        r2 = reg.vcast(
+                            reg.vload_unpack(r, c + 1024, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
+                        r3 = reg.vcast(
+                            reg.vload_unpack(r, c + 1536, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
+                        add = reg.vcast(
+                            reg.vload_unpack(ff, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
 
                         h0 = reg.vmul(r0, reg.vload_broadcast(mix, 0), mask=fm)
                         h0 = reg.vmula(h0, r3, reg.vload_broadcast(mix, 12), mask=fm)
                         h0 = reg.vmula(h0, r1, reg.vload_broadcast(mix, 4), mask=fm)
                         h0 = reg.vmula(h0, r2, reg.vload_broadcast(mix, 8), mask=fm)
                         h0 = reg.vmula(h0, add, reg.vload_broadcast(additive, 0), mask=fm)
-                        h0 = reg.vcast(reg.vcast(h0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm)
+                        h0 = reg.vcast(
+                            reg.vcast(h0, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
+                        )
                         p0 = reg.vmul(h0, reg.vload_broadcast(collapse, 0), mask=fm)
 
                         h1 = reg.vmul(r0, reg.vload_broadcast(mix, 1), mask=fm)
@@ -166,7 +178,9 @@ def compile_mix_lmhead(rows: int, *, has_aux: bool = False, greedy: bool = False
                         h1 = reg.vmula(h1, r1, reg.vload_broadcast(mix, 5), mask=fm)
                         h1 = reg.vmula(h1, r2, reg.vload_broadcast(mix, 9), mask=fm)
                         h1 = reg.vmula(h1, add, reg.vload_broadcast(additive, 1), mask=fm)
-                        h1 = reg.vcast(reg.vcast(h1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm)
+                        h1 = reg.vcast(
+                            reg.vcast(h1, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
+                        )
                         p1 = reg.vmul(h1, reg.vload_broadcast(collapse, 1), mask=fm)
 
                         h2 = reg.vmul(r0, reg.vload_broadcast(mix, 2), mask=fm)
@@ -174,7 +188,9 @@ def compile_mix_lmhead(rows: int, *, has_aux: bool = False, greedy: bool = False
                         h2 = reg.vmula(h2, r1, reg.vload_broadcast(mix, 6), mask=fm)
                         h2 = reg.vmula(h2, r2, reg.vload_broadcast(mix, 10), mask=fm)
                         h2 = reg.vmula(h2, add, reg.vload_broadcast(additive, 2), mask=fm)
-                        h2 = reg.vcast(reg.vcast(h2, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm)
+                        h2 = reg.vcast(
+                            reg.vcast(h2, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
+                        )
                         p2 = reg.vmul(h2, reg.vload_broadcast(collapse, 2), mask=fm)
 
                         h3 = reg.vmul(r0, reg.vload_broadcast(mix, 3), mask=fm)
@@ -182,7 +198,9 @@ def compile_mix_lmhead(rows: int, *, has_aux: bool = False, greedy: bool = False
                         h3 = reg.vmula(h3, r1, reg.vload_broadcast(mix, 7), mask=fm)
                         h3 = reg.vmula(h3, r2, reg.vload_broadcast(mix, 11), mask=fm)
                         h3 = reg.vmula(h3, add, reg.vload_broadcast(additive, 3), mask=fm)
-                        h3 = reg.vcast(reg.vcast(h3, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm)
+                        h3 = reg.vcast(
+                            reg.vcast(h3, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), dt.float32, mask=fm
+                        )
                         p3 = reg.vmul(h3, reg.vload_broadcast(collapse, 3), mask=fm)
 
                         merged = reg.vadd(reg.vadd(p0, p2, mask=fm), reg.vadd(p1, p3, mask=fm), mask=fm)
@@ -218,11 +236,19 @@ def compile_mix_lmhead(rows: int, *, has_aux: bool = False, greedy: bool = False
                         mask=fm,
                     )
                     for c in d.range(0, 512, 64, unroll=2):
-                        yv = reg.vcast(reg.vload_unpack(y_bf, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                        gv = reg.vcast(reg.vload_unpack(g_bf, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
+                        yv = reg.vcast(
+                            reg.vload_unpack(y_bf, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
+                        gv = reg.vcast(
+                            reg.vload_unpack(g_bf, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                        )
                         nv = reg.vmul(reg.vmul(yv, inv_v, mask=fm), gv, mask=fm)
                         reg.vstore_pack(
-                            y_bf, c, reg.vcast(nv, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), fm, pack_mode=reg.PackMode.B32_TO_B16
+                            y_bf,
+                            c,
+                            reg.vcast(nv, dt.bfloat16, mask=fm, rounding=RoundingMode.RN),
+                            fm,
+                            pack_mode=reg.PackMode.B32_TO_B16,
                         )
                     reg.vmem_bar(mode="vst_vld")
                 vec_pipe_barrier(PIPE.ALL)
@@ -246,17 +272,39 @@ def compile_mix_lmhead(rows: int, *, has_aux: bool = False, greedy: bool = False
                             fm = reg.full_mask()
                             q = reg.vdups(dt.float32(0.25), dtype=dt.float32)
                             for c in d.range(0, 512, 64, unroll=2):
-                                r0 = reg.vcast(reg.vload_unpack(r, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                                r1 = reg.vcast(reg.vload_unpack(r, c + 512, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                                r2 = reg.vcast(reg.vload_unpack(r, c + 1024, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                                r3 = reg.vcast(reg.vload_unpack(r, c + 1536, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm)
-                                m = reg.vmul(reg.vadd(reg.vadd(r0, r2, mask=fm), reg.vadd(r1, r3, mask=fm), mask=fm), q, mask=fm)
+                                r0 = reg.vcast(
+                                    reg.vload_unpack(r, c, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
+                                )
+                                r1 = reg.vcast(
+                                    reg.vload_unpack(r, c + 512, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                    dt.float32,
+                                    mask=fm,
+                                )
+                                r2 = reg.vcast(
+                                    reg.vload_unpack(r, c + 1024, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                    dt.float32,
+                                    mask=fm,
+                                )
+                                r3 = reg.vcast(
+                                    reg.vload_unpack(r, c + 1536, unpack_mode=reg.UnpackMode.B16_TO_B32),
+                                    dt.float32,
+                                    mask=fm,
+                                )
+                                m = reg.vmul(
+                                    reg.vadd(reg.vadd(r0, r2, mask=fm), reg.vadd(r1, r3, mask=fm), mask=fm), q, mask=fm
+                                )
                                 reg.vstore_pack(
-                                    y_bf, c, reg.vcast(m, dt.bfloat16, mask=fm, rounding=RoundingMode.RN), fm, pack_mode=reg.PackMode.B32_TO_B16
+                                    y_bf,
+                                    c,
+                                    reg.vcast(m, dt.bfloat16, mask=fm, rounding=RoundingMode.RN),
+                                    fm,
+                                    pack_mode=reg.PackMode.B32_TO_B16,
                                 )
                             reg.vmem_bar(mode="vst_vld")
                         vec_pipe_barrier(PIPE.ALL)
-                        mem_copy(from_tensor(aout, dt.bfloat16, make_layout((512,)), offset=(row * 5120 + col) * 2), y_bf)
+                        mem_copy(
+                            from_tensor(aout, dt.bfloat16, make_layout((512,)), offset=(row * 5120 + col) * 2), y_bf
+                        )
                         vec_pipe_barrier(PIPE.MTE3)
 
             if d.const_expr(greedy):

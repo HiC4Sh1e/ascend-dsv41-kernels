@@ -208,6 +208,7 @@ All public configs are `@dataclass(frozen=True, slots=True)`. All tensor argumen
 ~~~python
 ABI_VERSION: str = "1.0"
 
+
 @dataclass(frozen=True, slots=True)
 class CapabilityReport:
     abi_version: str
@@ -218,6 +219,7 @@ class CapabilityReport:
     vector_cores: int
     eligible_950dt_tp8: bool
     reason: str
+
 
 def check_compatibility(device: torch.device | int | None = None) -> CapabilityReport: ...
 ~~~
@@ -232,6 +234,7 @@ class UbMemConfig:
     enable_large_ag_2d: bool = True
     enable_engram_ag_2d: bool = True
     enable_zb_ag: bool = True
+
 
 class UbMemWindowContext:
     # Owns UbMem TP8 window, HCCL peer links, and collective kernels (zero attention/MoE coupling).
@@ -257,6 +260,7 @@ class UbMemWindowContext:
     def all_gather_last_dim_2d(self, tensor: torch.Tensor) -> torch.Tensor: ...
     def close(self) -> None: ...
 
+
 @contextmanager
 def order_ubmem_after(stream: torch.npu.Stream) -> Iterator[None]: ...
 def wait_for_ubmem_producer() -> None: ...
@@ -268,24 +272,43 @@ def wait_for_ubmem_producer() -> None: ...
 class AttentionKernelConfig:
     batch_consistency: bool = False
     score_ring_depth: int = 4
-    replicated_qkv_projection: bool = True   # True on 950DT (R21B); set False on 950PR (P-Regime -126us)
+    replicated_qkv_projection: bool = True  # True on 950DT (R21B); set False on 950PR (P-Regime -126us)
+
 
 def build_qsmla_n8_metadata(
-    ori_topk_length: torch.Tensor, cmp_topk_length: torch.Tensor, *,
-    cu_seqlens_q: torch.Tensor, num_heads_q: int = 8, num_heads_kv: int = 1,
-    head_dim: int = 512, quant_mode: int = 1, has_ori_kv: bool = True,
-    has_cmp_kv: bool = True, split_kv: bool = True,
+    ori_topk_length: torch.Tensor,
+    cmp_topk_length: torch.Tensor,
+    *,
+    cu_seqlens_q: torch.Tensor,
+    num_heads_q: int = 8,
+    num_heads_kv: int = 1,
+    head_dim: int = 512,
+    quant_mode: int = 1,
+    has_ori_kv: bool = True,
+    has_cmp_kv: bool = True,
+    split_kv: bool = True,
 ) -> torch.Tensor: ...
 
+
 def run_qsmla_n8(
-    q: torch.Tensor, ori_kv: torch.Tensor, ori_sparse_indices: torch.Tensor,
-    ori_block_table: torch.Tensor, ori_topk_length: torch.Tensor,
-    out: torch.Tensor, sinks: torch.Tensor, cu_seqlens_q: torch.Tensor,
-    metadata: torch.Tensor, scale: float, *,
-    cmp_kv: torch.Tensor | None = None, cmp_sparse_indices: torch.Tensor | None = None,
-    cmp_block_table: torch.Tensor | None = None, cmp_topk_length: torch.Tensor | None = None,
+    q: torch.Tensor,
+    ori_kv: torch.Tensor,
+    ori_sparse_indices: torch.Tensor,
+    ori_block_table: torch.Tensor,
+    ori_topk_length: torch.Tensor,
+    out: torch.Tensor,
+    sinks: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    metadata: torch.Tensor,
+    scale: float,
+    *,
+    cmp_kv: torch.Tensor | None = None,
+    cmp_sparse_indices: torch.Tensor | None = None,
+    cmp_block_table: torch.Tensor | None = None,
+    cmp_topk_length: torch.Tensor | None = None,
     config: AttentionKernelConfig = AttentionKernelConfig(),
 ) -> None: ...
+
 
 # Additional pure-tensor entry points:
 # run_qkv_prelude, run_qnorm_mx6, run_qb_rope, run_swa_kv_write, run_ctx3_kv_write,
@@ -399,8 +422,8 @@ In `r18_stage`, `_rsi_opt71_consumer_4in1.py` patched `_rsi_opt59.py` via `Path.
 ~~~python
 @cache
 def compile_fused_decode_layer(spec: FusedLayerSpec):
-    front_fn = _build_front_stage(spec)       # None | r21_projection_stage | source_consumer_short_stage
-    attn_fn = _build_attn_stage(spec)         # None | mla_decode_stage(has_cmp=not spec.swa_only, addr_mode=...)
+    front_fn = _build_front_stage(spec)  # None | r21_projection_stage | source_consumer_short_stage
+    attn_fn = _build_attn_stage(spec)  # None | mla_decode_stage(has_cmp=not spec.swa_only, addr_mode=...)
     w4a_fn = build_w4a_stage(spec, after_mla=(attn_fn is not None))
     fp4_fn = build_fp4_moe_stage(spec) if spec.back_end == BackEndKind.W4A_N1_FULL else None
     w4b_fn = build_w4b_stage(spec) if spec.back_end == BackEndKind.W4A_N1_FULL else None
@@ -503,12 +526,12 @@ class LowLatencyDecodeConfig:
     # Core pipeline switches (all True by default when enabled=True -> exact 58-Win ba7e58d profile)
     enable_ubmem_comm: bool = True
     enable_fp4_tp8_moe: bool = True
-    enable_fused_4in1_layer: bool = True          # OPT-59 + N1-Full + OPT-71 short consumer
-    enable_engram_fused: bool = True              # GUARD54 + fused Engram layer kernels
-    enable_spec_decode_fast_path: bool = True     # OPT-41B + OPT-65/66B/70 + R18 LMHead + DSpark Markov
+    enable_fused_4in1_layer: bool = True  # OPT-59 + N1-Full + OPT-71 short consumer
+    enable_engram_fused: bool = True  # GUARD54 + fused Engram layer kernels
+    enable_spec_decode_fast_path: bool = True  # OPT-41B + OPT-65/66B/70 + R18 LMHead + DSpark Markov
     # Explicit hardware / experimental toggles
-    enable_dspark_4in1: bool = False              # Off in 58-Win champion (R36 paused)
-    replicated_qkv_projection: bool = True        # True on 950DT (R21B); set False on Ascend 950PR (P-Regime -126us)
+    enable_dspark_4in1: bool = False  # Off in 58-Win champion (R36 paused)
+    replicated_qkv_projection: bool = True  # True on 950DT (R21B); set False on Ascend 950PR (P-Regime -126us)
 
     @classmethod
     def from_additional_config(cls, raw: bool | dict[str, Any] | None) -> "LowLatencyDecodeConfig": ...

@@ -442,7 +442,7 @@ def _compile(local: bool, sharded: bool, wide: bool, pause: int):
                                 order_key = bits ^ dt.uint32(4294967295)
                             reverse_id = dt.uint32(131071) - dt.uint32(dt.int32(pair[1]))
                             # Nibbles 6 and 7 on both halves cannot match a zero header,
-                            # a previous positive token (R22) or R27D's high-bit-set epoch.
+                            # a previous positive token or a high-bit-set epoch.
                             stamp = dt.uint64(tag + 5) << 28
                             generation = stamp | (stamp << 32)
                             check = (dt.uint64(15) << 60) | (dt.uint64(15) << 28)

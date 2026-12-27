@@ -612,6 +612,11 @@ def _cache_body(rows, folded, compressor, ratio, ring_pages, index64, flat64, ub
     return write, specs
 
 
+def c2_reindex_specs(specs):
+    """Share QKV inputs and exclude the C1-only gather workspace."""
+    return specs[3:-1]
+
+
 @cache
 def compile_source_cache(
     stride, rows, folded, ratio, ring_pages, index64, flat64, reindex_layout=None, ub_publish=False
@@ -634,7 +639,7 @@ def compile_source_cache(
         from .source_consumer import compile_source_consumer
 
         reindex, all_specs = compile_source_consumer(6, *reindex_layout, ratio=2, body_only=True)
-        reindex_specs = all_specs[3:]
+        reindex_specs = c2_reindex_specs(all_specs)
 
     @kernel(schedmode=1)
     def fused(

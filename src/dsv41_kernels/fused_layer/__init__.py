@@ -5,6 +5,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from .adapters import bind_attention_epilogue_inputs as bind_attention_epilogue_inputs
     from .adapters import bind_w4a_inputs as bind_w4a_inputs
     from .adapters import build_fused_group_descriptor as build_fused_group_descriptor
     from .adapters import engram_gate_hc as engram_gate_hc
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from .hc_pre_norm import run_hc_boot as run_hc_boot
     from .hc_pre_norm import run_initial_hc_pre_norm as run_initial_hc_pre_norm
     from .mhc import run_mhc_into as run_mhc_into
+    from .spec import AttentionEpilogueInputs as AttentionEpilogueInputs
     from .spec import BackEndKind as BackEndKind
     from .spec import ConsumerShortFrontBundle as ConsumerShortFrontBundle
     from .spec import FrontEndKind as FrontEndKind
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
     from .spec import MLATensors as MLATensors
     from .spec import MoEBodyTensors as MoEBodyTensors
     from .spec import MoEHeadTensors as MoEHeadTensors
+    from .spec import QkvSwaMlaBundle as QkvSwaMlaBundle
     from .spec import R21FrontBundle as R21FrontBundle
     from .spec import W4AInputs as W4AInputs
 
@@ -77,6 +80,9 @@ _EXPORTS = {
     "launch_fused_layer": "adapters",
     "build_fused_group_descriptor": "adapters",
     "launch_fused_decode_group": "adapters",
+    "AttentionEpilogueInputs": "spec",
+    "QkvSwaMlaBundle": "spec",
+    "bind_attention_epilogue_inputs": "adapters",
 }
 __all__ = list(_EXPORTS)
 
