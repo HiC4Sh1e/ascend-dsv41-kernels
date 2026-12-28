@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from dsv41_kernels._internal.owners import cache_for
+
 
 def _weight_identity(tensor: torch.Tensor) -> tuple[Any, ...]:
     return id(tensor), tensor.device, tensor.data_ptr(), None if tensor.is_inference() else tensor._version
@@ -57,7 +59,7 @@ def prepare_decode_qkv_weights_cached(
     ):
         return None
     identity = tuple(_weight_identity(tensor) for pair in weights for tensor in pair)
-    cached = getattr(cache_owner, "_decode_qkv_weights", None) if cache_owner is not None else None
+    cached = cache_for(cache_owner).get("decode_qkv_weights")
     if cached is not None and cached[0] == identity:
         return cached[1]
     if npu.is_current_stream_capturing():
@@ -71,7 +73,7 @@ def prepare_decode_qkv_weights_cached(
     qb = pack_qb_32aic_1d_nz(matrices[2], weights[2][1].detach())
     packed = (*qkv, *qb)
     if cache_owner is not None:
-        cache_owner._decode_qkv_weights = (identity, packed)
+        cache_for(cache_owner)["decode_qkv_weights"] = (identity, packed)
     return packed
 
 
@@ -93,7 +95,7 @@ def prepare_decode_index_weights_cached(
     ):
         return None
     identity = tuple(_weight_identity(tensor) for tensor in (weight, scale, head))
-    cached = getattr(cache_owner, "_decode_index_weights", None) if cache_owner is not None else None
+    cached = cache_for(cache_owner).get("decode_index_weights")
     if cached is not None and cached[0] == identity:
         return cached[1]
     if torch_npu.npu.is_current_stream_capturing():
@@ -104,7 +106,7 @@ def prepare_decode_index_weights_cached(
 
     packed = (*pack_qb_32aic_1d_nz(_dense_weight(weight), scale.detach().flatten(1)), head.detach())
     if cache_owner is not None:
-        cache_owner._decode_index_weights = (identity, packed)
+        cache_for(cache_owner)["decode_index_weights"] = (identity, packed)
     return packed
 
 
@@ -332,6 +334,10 @@ def _validate_source_wk_and_planes(
     ):
         return None
     cache_rows = 128 // ratio
+    # Valid page/row pairs, flat slots and the -1 sentinel must fit the
+    # int32 source ABI. Inspect capacities only, never synchronize live slots.
+    if key.shape[0] > 2**31 or compressed.shape[0] * cache_rows > 2**31:
+        raise RuntimeError("Source cache exceeds AscendC int32 slot capacity")
     planes = (
         byte_plane(key, cache_rows, 64, hidden.device),
         byte_plane(scale, cache_rows, 4, hidden.device),
@@ -400,6 +406,7 @@ def run_source_cache_publish_checked(
     reindex_layout = None
     reindex_args: tuple[Any, ...] = ()
     from . import run_source_cache_publish, supports_source_consumer
+    from .source_cache import source_indices
 
     if ratio == 2 and reindex_info is not None:
         positions, table, cu, used, residual, candidates, out, lengths = reindex_info
@@ -454,8 +461,7 @@ def run_source_cache_publish_checked(
         hidden.new_empty((6, 128)),
         hidden.new_empty((6, 64), dtype=torch.uint8),
         hidden.new_empty((6,), dtype=torch.int32).view(torch.uint32),
-        slots,
-        flat[:6],
+        *source_indices(slots, flat),
         *cache_planes,
         *pitches,
         float(knorm_eps),
@@ -471,8 +477,6 @@ def run_source_cache_publish_checked(
         folded=fold is not None,
         ratio=ratio,
         ring_pages=ring_pages,
-        index64=slots.dtype == torch.int64,
-        flat64=flat.dtype == torch.int64,
         reindex_layout=reindex_layout,
     )
     return (
@@ -532,6 +536,7 @@ def run_short_candidate_source_checked(
         and candidate_lengths is not None
     )
     from . import run_source_cache_publish
+    from .source_cache import source_indices
 
     run_source_cache_publish(
         *args,
@@ -550,8 +555,7 @@ def run_short_candidate_source_checked(
         hidden.new_empty((6, 128)),
         hidden.new_empty((6, 64), dtype=torch.uint8),
         hidden.new_empty((6,), dtype=torch.int32).view(torch.uint32),
-        slots,
-        flat[:6],
+        *source_indices(slots, flat),
         *cache_planes,
         *pitches,
         float(knorm_eps),
@@ -571,8 +575,6 @@ def run_short_candidate_source_checked(
         cache_page_rows=128,
         folded=fold is not None,
         ratio=1,
-        index64=slots.dtype == torch.int64,
-        flat64=flat.dtype == torch.int64,
         short_l20=True,
     )
     return True
@@ -763,11 +765,11 @@ def run_draft_swa_inputs_checked(
         return False, None
     from . import build_draft_table, build_qsmla_n8_metadata, run_draft_swa_inputs5
 
-    table = getattr(cache_owner, "_native_draft_smla_table", None) if cache_owner is not None else None
+    table = cache_for(cache_owner).get("native_draft_smla_table")
     if table is None and not torch.npu.is_current_stream_capturing():
         table = build_draft_table(positions.device, build_qsmla_n8_metadata)
         if cache_owner is not None:
-            cache_owner._native_draft_smla_table = table
+            cache_for(cache_owner)["native_draft_smla_table"] = table
     if (
         table is not None
         and not device_metadata_enabled
@@ -877,11 +879,11 @@ def run_native_smla_plan_checked(
     from .qsmla_n8 import _get_cube_core_num
 
     if plan_ratio == 0 and metadata_tokens == 5 and noncausal and window_size == 128:
-        table = getattr(cache_owner, "_native_draft_smla_table", None) if cache_owner is not None else None
+        table = cache_for(cache_owner).get("native_draft_smla_table")
         if table is None and not torch.npu.is_current_stream_capturing():
             table = build_draft_table(native_plan.device, build_qsmla_n8_metadata)
             if cache_owner is not None:
-                cache_owner._native_draft_smla_table = table
+                cache_for(cache_owner)["native_draft_smla_table"] = table
         if table is not None:
             copy_draft_plan(native_plan, table, req_query_start_loc)
             return
@@ -929,13 +931,13 @@ def get_or_build_qli_table(
     cache_owner: Any = None,
 ) -> torch.Tensor | None:
     """Return or lazily build the QLI decode plan lookup table outside graph capture."""
-    table = getattr(cache_owner, "_decode_qli_table", None) if cache_owner is not None else None
+    table = cache_for(cache_owner).get("decode_qli_table")
     if table is None and not torch.npu.is_current_stream_capturing():
         from . import build_qli_table
 
         table = build_qli_table(device, compress_ratio, builder_fn)
         if cache_owner is not None:
-            cache_owner._decode_qli_table = table
+            cache_for(cache_owner)["decode_qli_table"] = table
     return table
 
 

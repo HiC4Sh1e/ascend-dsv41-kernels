@@ -113,7 +113,7 @@ __aicore__ inline void resolve(const Args& a, int core, int lane, int first, int
         read(pages, a.ori_table, a.ori_table_shape1 * 4);
         read(original, a.ori_idx + first * 128, rows * 512);
         read(lengths, a.ori_lengths + first, rows * 4);
-        if constexpr (Args::mla || Args::c1) {
+        if constexpr (Args::compressed) {
             read(pages + 8192, a.cmp_table, a.cmp_table_shape1 * 4);
             auto ids = Args::c1 ? a.short_indices : a.cmp_idx;
             auto counts = Args::c1 ? a.short_lengths : a.cmp_lengths;
@@ -122,7 +122,7 @@ __aicore__ inline void resolve(const Args& a, int core, int lane, int first, int
         }
         fence<PIPE_MTE2, PIPE_V>();
         mapPages<128, 17>(pages, original, lengths, addresses, rows, lane, a.ori_shape1, a.ori_stride0 / 32);
-        if constexpr (Args::mla || Args::c1) {
+        if constexpr (Args::compressed) {
             mapPages<512, 10>(pages + 8192, compressed, lengths + 8, addresses + 64,
                                rows, lane, a.cmp_shape1, a.cmp_stride0 / 32);
         } else {

@@ -9,7 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src/dsv41_kernels"
-RUNTIME = frozenset({"torch", "torch_npu", "triton", "cannbotdsl", "dsv41_kernels"})
+RUNTIME = frozenset({"torch", "torch_npu", "dsv41_kernels"})
 BAD_MEMBERS = {
     "getenv",
     "environ",
@@ -63,7 +63,10 @@ def audit(source: str, path: str = "module.py") -> list[str]:
                         reject(f"cross-layer import {name}.{entry.name}")
                     if node.level:
                         continue
-                    aliases[entry.asname or entry.name] = entry.name
+                    # Immutable tensor bundles use dataclasses.replace, never source rewriting.
+                    aliases[entry.asname or entry.name] = (
+                        "dataclasses.replace" if name == "dataclasses" and entry.name == "replace" else entry.name
+                    )
                     if entry.name in BAD_MEMBERS or (name == "os" and entry.name == "*"):
                         reject(entry.name)
                 else:
@@ -135,7 +138,7 @@ def audit(source: str, path: str = "module.py") -> list[str]:
     [
         ("comm/ubmem_runtime.py", "from dsv41_kernels import attention"),
         ("comm/ubmem_runtime.py", "from ..moe.config import FP4MoEConfig"),
-        ("comm/ubmem_dsl.py", "from importlib import import_module\nm=import_module('dsv41_kernels.moe')"),
+        ("comm/ubmem_aot.py", "from importlib import import_module\nm=import_module('dsv41_kernels.moe')"),
         ("attention/qsmla_n8.py", "from ..moe import routing"),
         ("attention/qsmla_n8.py", "from .. import moe"),
     ],
@@ -273,8 +276,7 @@ for name, module in {{
 }}.items():
     assert name in attention.__all__
     assert getattr(attention, name) is getattr(module, name)
-assert c2_compress._compile.cache_info().currsize == 0
-assert source_consumer._write_short_indices_body.cache_info().currsize == 0
+assert source_consumer.compile_source_consumer.cache_info().currsize == 0
 assert "dsv41_kernels.attention.qkv_prelude" not in sys.modules
 assert "dsv41_kernels.attention.qsmla_n8_dsl" not in sys.modules
 """

@@ -14,7 +14,7 @@ $(filter build/aot/%,$(OBJECTS)): $(wildcard aot/*.hpp aot/detail/*.hpp)
 build/aot/decoder_layer.o: dsv41_ascendc_aot.h $(wildcard aot/decoder_layer/*.hpp)
 build/aot/track_f.o: dsv41_ascendc_aot.h $(wildcard aot/track_f/*.hpp)
 $(filter build/vector/%,$(OBJECTS)): $(wildcard vector/*.hpp vector/*/*.hpp vector/*/detail/*.hpp)
-build/vector/engram/%.o build/vector/moe/%.o: EXTRA = -std=c++17 -ffp-contract=off
+build/vector/engram/%.o build/vector/moe/%.o build/vector/setup/%.o: EXTRA = -std=c++17 -ffp-contract=off
 
 SPEC := vector/spec_decode
 build/$(SPEC)/%.asc: $(SPEC)/%.asc $(SPEC)/build.py
@@ -48,7 +48,7 @@ check: $(LIB) dsv41_ascendc_aot.h
 	@grep -hoE '__global__ __aicore__ void [[:alnum:]_]+[(]' $(SPEC)/*.asc | sed 's/.* void \(.*\)(/dsv41_\1_v1/' >> build/names
 	@awk '{print; print $$0 "_abi"}' build/names | LC_ALL=C sort > build/expected
 	@nm -D --defined-only $< | awk '$$2 == "T" && $$3 ~ /^dsv41_.*_v1(_abi)?$$/ {print $$3}' | LC_ALL=C sort > build/actual
-	@test "$$(sort -u build/names | wc -l)" = 195
+	@test "$$(sort -u build/names | wc -l)" = 215
 	diff -u build/expected build/actual
 	python3 check_abi.py $<
 	python3 vector/spec_decode/audit.py $(OBJECTS) $<

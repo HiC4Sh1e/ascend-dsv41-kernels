@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Ascend TP8 decode kernels for DeepSeek-V4.1"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["torch", "torch-npu", "cannbotdsl"]
+dependencies = ["torch", "torch-npu"]
 
 [tool.hatch.version]
 path = "src/dsv41_kernels/version.py"
@@ -35,7 +35,7 @@ python_version = "3.10"
 warn_unused_configs = true
 disable_error_code = ["annotation-unchecked"]
 mypy_path = "src"
-# RFC 7.1 checks host interfaces. Device DSL annotations are compiler intrinsics.
+# RFC 7.1 checks host interfaces.
 files = [
     "src/dsv41_kernels/version.py",
     "src/dsv41_kernels/abi.py",
@@ -47,7 +47,7 @@ files = [
 follow_imports = "silent"
 
 [[tool.mypy.overrides]]
-module = ["torch_npu.*", "cannbotdsl.*"]
+module = ["torch_npu.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

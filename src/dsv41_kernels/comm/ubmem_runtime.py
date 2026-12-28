@@ -14,9 +14,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from threading import RLock
 from typing import TYPE_CHECKING
-from weakref import WeakKeyDictionary
 
 from .config import (
     AIV_BLOCKS,
@@ -33,7 +31,6 @@ from .config import (
     MAX_GATHER_LOCAL_BYTES,
     MAX_GATHER_LOCAL_NUMEL,
     MAX_NUMEL,
-    RANKS_PER_ISLAND,
     RESERVED_BYTES,
     SLOT_BYTES,
     TAGGED_GATHER_BASE,
@@ -96,25 +93,6 @@ def hccl_group_name(group: dist.ProcessGroup, rank_in_group: int) -> str:
     return backend.get_hccl_comm_name(rank_in_group)
 
 
-def _find_layer(domain, peers, protocol) -> int | None:
-    """Accept both the per-peer query and the 0.8.2 layer/reachability API."""
-    for layer in sorted(domain.get_layers()):
-        if hasattr(domain, "get_peer_protocols"):
-            if all(protocol in domain.get_peer_protocols(layer, p) for p in peers):
-                return layer
-        elif protocol in domain.get_protocols(layer) and all(
-            domain.check_reachable(domain.get_rank_id(), p, layer, protocol) for p in peers
-        ):
-            return layer
-    return None
-
-
-# HCOMM may retain registrations after disconnect. Retain storage and any
-# still-live handles until the borrowed process group is released. Construction
-# is serialized by TP group initialization. Epochs live entirely on the device.
-_REGISTERED_WORKSPACES: WeakKeyDictionary = WeakKeyDictionary()
-
-_REGISTRATION_LOCK = RLock()
 _NARROW_SHAPES = ((6, 640), (6, 3200), (12, 768), (6, 768))
 
 
@@ -167,6 +145,31 @@ def _agree(group: dist.ProcessGroup, device: torch.device, config: UbMemConfig, 
     return ready and all(torch.equal(p, local) for p in peers)
 
 
+def _initialize_peers(window, mapped):
+    """Publish local virtual addresses in rank order and seed epoch one."""
+    import torch
+
+    from .._internal.vector import launch
+
+    addresses = [peer.data_ptr() for peer in mapped]
+    if (
+        len(set(addresses)) != WORLD_SIZE
+        or len(mapped) != WORLD_SIZE
+        or any(not ptr or ptr % CACHE_LINE_BYTES for ptr in addresses)
+        or any(
+            peer.numel() != WINDOW_BYTES
+            or peer.device != window.device
+            or peer.dtype != torch.uint8
+            or not peer.is_contiguous()
+            for peer in mapped
+        )
+    ):
+        raise RuntimeError("Invalid TP8 peer window mapping")
+    if window.numel() != 4203008 or window.data_ptr() not in addresses:
+        raise RuntimeError("Incompatible AscendC TP8 window")
+    launch("ubmem_init", window, *addresses)
+
+
 class UbMemWindowContext:
     """Own TP8 transport registrations, collective programs and two disjoint windows.
 
@@ -199,20 +202,12 @@ class UbMemWindowContext:
             raise ValueError("The control group must cover the same TP8 ranks")
         ready = False
         blocks = 0
-        domain = None
         try:
-            from . import ubmem_dsl as runtime
-
             if dist.get_rank(device_group) != rank_in_group:
                 raise ValueError("Expected TP-local rank")
-            name = hccl_group_name(device_group, rank_in_group)
-            domain = runtime.comm.get_comm_by_name(name)
             vectors = torch.npu.get_stream_limit(torch.npu.current_stream())["vector_core_num"]
             blocks = large_ag_blocks(vectors) if config.enable_large_ag_2d or config.enable_engram_ag_2d else AIV_BLOCKS
-            ready = (domain.get_rank_id(), domain.get_rank_size()) == (
-                rank_in_group,
-                WORLD_SIZE,
-            ) and 0 < blocks <= vectors
+            ready = 0 < blocks <= vectors and (cpu_group is None or dist.get_rank(cpu_group) == rank_in_group)
         except (ImportError, OSError, AttributeError, RuntimeError, ValueError) as exc:
             logger.warning("UbMem unavailable on rank %d: %s", rank_in_group, exc)
         supported = (
@@ -223,18 +218,18 @@ class UbMemWindowContext:
         if not supported:
             logger.warning("TP8 ranks lack a common UbMem configuration, host or core quota")
             return None
-        return cls(device_group, domain, rank_in_group, device, config, blocks)
+        return cls(device_group, cpu_group, rank_in_group, device, config, blocks)
 
     def __init__(
         self,
         group: dist.ProcessGroup,
-        domain: object,
+        cpu_group: dist.ProcessGroup | None,
         rank: int,
         device: torch.device,
         config: UbMemConfig,
         blocks: int,
     ) -> None:
-        from . import ubmem_dsl as runtime
+        from . import ubmem_aot as runtime
 
         self.config = config
         self._device = device
@@ -261,13 +256,11 @@ class UbMemWindowContext:
                     self._strided_ag_2d_program = self._own(
                         runtime.compile_large_all_gather_2d(strided=True, poll_pause_cycles=pause, blocks=blocks)
                     )
-            self._window = self._register(group, domain, runtime)
+            self._window = self._register(group, cpu_group)
             self._warmup(group)
             if self._zb_ag_2d_program is not None:
-                self._init_private(group, domain, runtime)
-        except Exception as error:
-            if isinstance(error, runtime.comm.CommError) and error.cleanup_connection is not None:
-                self._connections.append(error.cleanup_connection)
+                self._init_private(group, cpu_group, runtime)
+        except Exception:
             self.close()
             raise
 
@@ -276,39 +269,50 @@ class UbMemWindowContext:
             self._programs.callback(program.close)
         return program
 
-    def _register(self, group, domain, runtime):
+    def _register(self, group, cpu_group):
+        """Exchange one torch-npu IPC export per reader before graph capture."""
         import torch
         import torch.distributed as dist
+        from torch.multiprocessing.reductions import reduce_tensor
+        from torch_npu.multiprocessing.reductions import rebuild_npu_tensor
 
-        comm = runtime.comm
-        storage = torch.zeros(RESERVED_BYTES + WINDOW_BYTES, dtype=torch.uint8, device=self._device)
+        control = cpu_group if cpu_group is not None else group
+        storage = torch.empty(RESERVED_BYTES + WINDOW_BYTES, dtype=torch.uint8, device=self._device)
         window = storage[RESERVED_BYTES:]
-        if window.data_ptr() % CACHE_LINE_BYTES:
-            raise ValueError("UbMem requires a cache-line aligned workspace")
-        memories = [comm.MemoryDesc(t.data_ptr(), t.numel()) for t in (storage[:RESERVED_BYTES], window)]
-        peers = [r for r in range(WORLD_SIZE) if r != self._rank]
-        local = [r for r in peers if r // RANKS_PER_ISLAND == self._rank // RANKS_PER_ISLAND]
-        remote = [r for r in peers if r not in local]
-
-        with _REGISTRATION_LOCK:
-            registrations = _REGISTERED_WORKSPACES.setdefault(group, [])
-            tag = f"dsv41_ar_{len(registrations)}"
-            registrations.append((storage, self._connections))
         torch.npu.synchronize(self._device)
-        island = self._connect_island(comm, domain, local, memories, tag)
-        self._connections.append(island)
-        layer, transport = self._cross_transport(comm, domain, remote)
-        cross = domain.connect(
-            peers=remote,
-            layer=layer,
-            transport=comm.UbMem(protocol=transport),
-            memories=memories,
-            tag=tag + "_cross",
-        )
-        self._connections.append(cross)
-
-        self._initialize_peers(runtime, window, island, cross)
-        dist.barrier(group=group)
+        # Each reduction transfers a single IPC reference. Sharing one handle
+        # tuple among seven readers would release its refcount seven times.
+        try:
+            exports = [None if peer == self.rank else reduce_tensor(window)[1] for peer in range(WORLD_SIZE)]
+        except Exception as exc:
+            exports = str(exc)
+        peers = [None] * WORLD_SIZE
+        dist.all_gather_object(peers, exports, group=control)
+        if any(isinstance(handles, str) for handles in peers):
+            raise RuntimeError(
+                f"TP8 IPC export failed on ranks {[i for i, h in enumerate(peers) if isinstance(h, str)]}"
+            )
+        mapped = []
+        error = None
+        try:
+            for owner, handles in enumerate(peers):
+                if owner == self.rank:
+                    mapped.append(window)
+                else:
+                    args = list(handles[self.rank])
+                    # The storage device in torch-npu's rebuild tuple is local to the reader.
+                    args[6] = self._device.index
+                    mapped.append(rebuild_npu_tensor(*args))
+            _initialize_peers(window, mapped)
+            torch.npu.synchronize(self._device)
+        except Exception as exc:
+            error = exc
+        # No rank may enter a polling kernel if another failed to map a peer.
+        status = torch.tensor(int(error is None), device="cpu" if cpu_group is not None else self._device)
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=control)
+        if not status.item():
+            raise RuntimeError("TP8 IPC mapping failed before collective startup") from error
+        self._connections.append(mapped)
         return window
 
     def _warmup(self, group):
@@ -334,13 +338,13 @@ class UbMemWindowContext:
         if not valid.item():
             raise RuntimeError("TP8 collective startup self-check failed")
 
-    def _init_private(self, group, domain, runtime):
+    def _init_private(self, group, cpu_group, runtime):
         # Untagged BF16 can forge a valid packet. Use an independent zeroed window.
         import torch
         import torch.distributed as dist
 
         rank = self.rank
-        window = self._register(group, domain, runtime)
+        window = self._register(group, cpu_group)
         # One bank per shape and parity. Keep separate per-stripe counters.
         programs = {}
         base = TAGGED_GATHER_BASE
@@ -363,47 +367,6 @@ class UbMemWindowContext:
         if not valid.item():
             raise RuntimeError("OPT-62 startup all-gather mismatch")
         self._private = window, programs
-
-    @staticmethod
-    def _connect_island(comm, domain, peers, memories, tag):
-        layer = _find_layer(domain, peers, comm.Protocol.UB_MEM)
-        if layer is None:
-            raise ValueError(f"No UB_MEM layer reaches island peers {peers}")
-        return domain.connect(
-            peers=peers,
-            layer=layer,
-            transport=comm.UbMem(protocol=comm.UbMemProtocol.UB_MEM),
-            memories=memories,
-            tag=tag + "_island",
-        )
-
-    @staticmethod
-    def _cross_transport(comm, domain, peers):
-        for protocol, transport in (
-            (comm.Protocol.PCIE, comm.UbMemProtocol.PCIE),
-            (comm.Protocol.UB_MEM, comm.UbMemProtocol.UB_MEM),
-        ):
-            layer = _find_layer(domain, peers, protocol)
-            if layer is not None:
-                return layer, transport
-        raise ValueError(f"No PCIE or UB_MEM layer reaches cross-island peers {peers}")
-
-    def _initialize_peers(self, runtime, window, island, cross):
-        import torch
-
-        dsl = runtime.dsl
-        setup = dsl.compile(
-            runtime.initialize_peer_table,
-            dsl.TensorSpec((WINDOW_BYTES,), dsl.dtypes.uint8),
-            island,
-            cross,
-            dsl.dtypes.uint64,
-        )
-        try:
-            setup(window, island, cross, self._rank)
-            torch.npu.synchronize(self._device)
-        finally:
-            setup.close()
 
     @property
     def rank(self) -> int:
@@ -587,7 +550,5 @@ class UbMemWindowContext:
 
         self._programs.close()
         self._private = None
-        while self._connections:
-            self._connections[-1].disconnect()
-            self._connections.pop()
+        self._connections.clear()
         self._closed = True

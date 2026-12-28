@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from dsv41_kernels._internal.owners import cache_for
+
 from .spec import (
     BackEndKind,
     ConsumerShortFrontBundle,
@@ -286,7 +288,7 @@ def bind_w4a_inputs(
     ):
         return None
     identity = tuple((id(w), w.data_ptr(), None if w.is_inference() else w._version) for w in weights)
-    cached = getattr(cache_owner, "_fused_wo_weights", None) if cache_owner is not None else None
+    cached = cache_for(cache_owner).get("fused_wo_weights")
     if cached is None or cached[0] != identity:
         if npu.is_current_stream_capturing():
             return None
@@ -298,7 +300,7 @@ def bind_w4a_inputs(
         )
         cached = (identity, converted)
         if cache_owner is not None:
-            cache_owner._fused_wo_weights = cached
+            cache_for(cache_owner)["fused_wo_weights"] = cached
     return W4AInputs(
         x.new_empty((rows, 8, 512)),
         cos.reshape(rows, 64),
@@ -928,7 +930,10 @@ def bind_c1_consumer_context(
     slots: list[tuple[Any, Any, Any, Any, Any] | None],
     positions: torch.Tensor,
     head_cu: torch.Tensor | None = None,
-) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None], tuple[Any, ...], C1ConsumerGroupContext, int] | None:
+) -> (
+    tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None], tuple[Any, ...], C1ConsumerGroupContext, int]
+    | None
+):
     """Validate and bind shared C1 consumer cache/weights for inline Track F M1 (32K/256-page fast path)."""
     consumer_weights: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * len(slots)
     weight_ids: list[tuple[int, int, int] | None] = [None] * len(slots)

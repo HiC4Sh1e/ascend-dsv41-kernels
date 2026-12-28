@@ -16,7 +16,7 @@ from dsv41_kernels._internal.scratch import ScratchPool
 from dsv41_kernels.attention.config import AttentionKernelConfig
 from dsv41_kernels.comm import UbMemConfig, UbMemWindowContext, order_ubmem_after, wait_for_ubmem_producer
 from dsv41_kernels.comm import config as wire
-from dsv41_kernels.comm.ubmem_runtime import _NARROW_SHAPES, _can_gather_2d, _find_layer
+from dsv41_kernels.comm.ubmem_runtime import _NARROW_SHAPES, _can_gather_2d, _initialize_peers
 from dsv41_kernels.moe.config import FP4MoEConfig
 
 
@@ -58,12 +58,14 @@ def test_capability_gate(monkeypatch, name, cube, vector, version, quota, eligib
     packages = {
         "torch": NS(npu=npu),
         "torch_npu": NS(utils=NS(get_cann_version=lambda: version)),
-        "cannbotdsl": NS(get_platform_info=lambda: NS(cube_core_num=cube, vector_core_num=quota)),
     }
-    monkeypatch.setattr(capabilities, "_available", lambda name: name != "triton")
+    from dsv41_kernels._internal import ascendc
+
+    monkeypatch.setattr(ascendc, "_LIBRARY", NS(is_file=lambda: True))
+    monkeypatch.setattr(capabilities, "_available", lambda name: True)
     monkeypatch.setattr(capabilities, "import_module", packages.__getitem__)
     report = kernels.check_compatibility(0)
-    assert not report.triton_available
+    assert report.aot_available and report.torch_npu_available
     assert report.eligible_950dt_tp8 is eligible
     assert (report.cube_cores, report.vector_cores) == (cube, vector)
     assert report.reason
@@ -131,19 +133,12 @@ def test_fused_mla_workspace(monkeypatch, rows, swa_only, columns, n):
         allocate_fused_mla_workspace(metadata, num_tokens=rows, swa_only=swa_only)
 
 
-def test_public_c2_projection(monkeypatch):
+def test_public_c2_projection():
     torch = pytest.importorskip("torch")
-    from dsv41_kernels.attention import c2_compress, project_t6
+    from dsv41_kernels.attention import project_t6
 
-    launches = []
-    monkeypatch.setattr(c2_compress, "_compile", lambda: lambda *args: launches.append(args))
-    hidden = torch.empty((6, 5120), dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.empty((1024, 5120), dtype=torch.bfloat16, requires_grad=True)
-    result = project_t6(hidden, weight)
-    [(x, w, out)] = launches
-    assert (x.data_ptr(), w.data_ptr()) == (hidden.data_ptr(), weight.data_ptr())
-    assert not x.requires_grad and not w.requires_grad
-    assert out is result and result.shape == (6, 1024) and result.dtype == torch.float32
+    with pytest.raises(RuntimeError, match="project_t6"):
+        project_t6(torch.empty((6, 5120), dtype=torch.bfloat16), torch.empty((1024, 5120), dtype=torch.bfloat16))
 
 
 def test_c2_reindex_contract():
@@ -158,52 +153,17 @@ def test_c2_reindex_contract():
     assert c2_reindex_specs(specs) == specs[3:14]
 
 
-@pytest.mark.parametrize("layout", [None, (32, 64, 128)])
-def test_source_cache_compile_tail(monkeypatch, layout):
-    pytest.importorskip("torch")
+def test_source_cache_compile_tail(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from dsv41_kernels._internal import ascendc
     from dsv41_kernels.attention import source_cache
 
-    # Exercise the actual compile call without building a device program or caching a fake one.
-    specs = tuple(object() for _ in range(15))
-    expected = (None,) * 11 if layout is None else specs[3:14]
-
-    def compile_host(launch, *args):
-        params = inspect.signature(launch).parameters
-        assert tuple(name for name, p in params.items() if p.default is None) == (
-            "index_k",
-            "index_scale",
-            "table",
-            "pos",
-            "cu",
-            "used",
-            "candidates",
-            "residual",
-            "scores",
-            "topk",
-            "lens",
-        )
-        return args
-
-    dsl = NS(
-        PIPE=object(),
-        Tensor=object,
-        dtypes=NS(int64=int, float32=float),
-        host=lambda fn: fn,
-        kernel=lambda **kw: lambda fn: fn,
-        compile=compile_host,
-    )
-    monkeypatch.setitem(sys.modules, "cannbotdsl", dsl)
-    monkeypatch.setitem(sys.modules, "cannbotdsl.ops.sync", NS(cube_pipe_barrier=None, vec_pipe_barrier=None))
-    package = source_cache.__package__
-    monkeypatch.setitem(sys.modules, f"{package}.qkv_prelude", NS(compile_qkv_prelude=lambda *a, **kw: (None, ())))
-    monkeypatch.setitem(
-        sys.modules, f"{package}.c2_compress", NS(compile_c1_compress=None, compile_c2_compress=lambda *a, **kw: None)
-    )
-    monkeypatch.setitem(
-        sys.modules, f"{package}.source_consumer", NS(compile_source_consumer=lambda *a, **kw: (None, specs))
-    )
-    monkeypatch.setattr(source_cache, "_cache_body", lambda *a: (None, ()))
-    assert source_cache.compile_source_cache.__wrapped__(6, 6, False, 2, 4, False, False, layout) == expected
+    monkeypatch.setattr(ascendc, "program", lambda name: name)
+    bind = source_cache.compile_source_cache.__wrapped__
+    assert bind(6, 64, False, 2, 4, False, False) == "src_cache_c2_plain_s6"
+    assert bind(32, 64, False, 2, 4, False, False, (32, 64, 128, torch.int64)) == "src_cache_c2_reidx_s32"
+    with pytest.raises(RuntimeError):
+        bind(6, 6, False, 2, 4, False, False)
 
 
 @pytest.mark.parametrize(("stride", "position_type"), [(6, "int64"), (32, "int32")])
@@ -419,18 +379,19 @@ def test_public_collective_eligibility(monkeypatch):
         assert not ctx.can_all_reduce(tensor) and not ctx.can_all_gather(tensor)
 
 
-def test_link_requires_every_peer():
-    per_peer = NS(get_layers=lambda: [2, 1], get_peer_protocols=lambda layer, p: ["ub"] if layer == 2 or p == 0 else [])
-    assert _find_layer(per_peer, [0, 3], "ub") == 2
-    assert _find_layer(per_peer, [0, 3], "pcie") is None
-    legacy = NS(
-        get_layers=lambda: [4],
-        get_protocols=lambda _: ["ub"],
-        get_rank_id=lambda: 0,
-        check_reachable=lambda rank, peer, layer, protocol: peer == 1,
-    )
-    assert _find_layer(legacy, [1], "ub") == 4
-    assert _find_layer(legacy, [1, 2], "ub") is None
+def test_link_requires_every_peer(a3_cpu):
+    torch = pytest.importorskip("torch")
+    from dsv41_kernels.comm.config import WINDOW_BYTES
+
+    windows = list(torch.full((8, WINDOW_BYTES), 0xA5, dtype=torch.uint8).unbind())
+    _initialize_peers(windows[3], windows)
+    assert not windows[3][72:].any()
+    assert windows[2][-1] == windows[4][0] == 0xA5
+    assert windows[3][:72].view(torch.int64).tolist() == [w.data_ptr() for w in windows] + [1]
+    with pytest.raises(RuntimeError):
+        _initialize_peers(windows[3], windows[:-1])
+    with pytest.raises(RuntimeError):
+        _initialize_peers(windows[3], windows[:-1] + [windows[0]])
 
 
 def test_no_pending_dependency_without_runtime(monkeypatch):

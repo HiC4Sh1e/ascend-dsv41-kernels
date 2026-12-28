@@ -1,4 +1,4 @@
-﻿"""Zero-dependency, 0-ULP-preserving C++ microarchitecture optimizer for exported AscendC .asc units.
+"""Zero-dependency, 0-ULP-preserving C++ microarchitecture optimizer for exported AscendC .asc units.
 
 Validated on PoD .68 (8x Ascend 950DT, dav-3510, CANN 9.3.0.P253) across Track F
 (head, tail, draft) and MIX LMHead units:
@@ -55,9 +55,7 @@ _BACKOFF_RE = re.compile(
     r"\1    if \(!\6\) break;\n"
     r"\1\}"
 )
-_GRP1_START_RE = re.compile(
-    r"^(\s*)int64_t (t\d+) = \(int64_t\)\(\(uint64_t\)(t\d+) \* \(uint64_t\)524288\);\s*$"
-)
+_GRP1_START_RE = re.compile(r"^(\s*)int64_t (t\d+) = \(int64_t\)\(\(uint64_t\)(t\d+) \* \(uint64_t\)524288\);\s*$")
 _GRP1_END_RE = re.compile(
     r"\(__ubuf__ uint8_t\*\)(\w+) \+ (13440|11200)\),\s*"
     r"\(__gm__ bfloat16_t\*\)\(\(__gm__ uint8_t\*\)(\w+) \+[^,]+,\s*1,\s*(\d+),"

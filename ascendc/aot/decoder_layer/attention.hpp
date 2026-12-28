@@ -69,7 +69,7 @@ __aicore__ inline void publish(const Args& a, int row, int lane, int slot) {
 
 template<class Args>
 __aicore__ inline void reduce(const Args& a, int worker) {
-    constexpr bool compact = Args::mla || Args::c1;
+    constexpr bool compact = Args::compressed;
     // Compact records describe pairs of physical half rows. In ordinary
     // SWA mode each worker consumes its own record and optional ready word.
     auto record = a.metadata + 324 + (compact ? worker / 8 * 16 : worker * 8);
@@ -103,7 +103,7 @@ namespace dsv41::aot::layer {
 template<class Args>
 __aicore__ inline void attention(const Args& a, int core, int lane) {
     using namespace attn;
-    constexpr bool compact = Args::mla || Args::c1;
+    constexpr bool compact = Args::compressed;
     if constexpr (Args::c1) shortIndex(a, core * 2 + lane);
     if ASCEND_IS_AIC { preload(a, core); }
     auto plan = a.metadata + core * 9;
@@ -111,7 +111,7 @@ __aicore__ inline void attention(const Args& a, int core, int lane) {
     int leading = plan[3], trailing = plan[6], count = end - first + int(trailing > 0);
     if ASCEND_IS_AIV {
         resolve(a, core, lane, first, count);
-        if constexpr (!compact) asc_sync_block_wait(PIPE_S, 10);
+        if constexpr (!Args::mla && !Args::c1) asc_sync_block_wait(PIPE_S, 10);
         if (lane == 0 && count > 0) read(ub<float>(Sinks), a.sinks, 32);
     }
     for (int seq = 0; seq < count; ++seq) {

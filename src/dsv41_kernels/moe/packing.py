@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from dsv41_kernels._internal.owners import cache_for
+
 from .tp8_fp4_runner import FP4MoEWeights, TP8FP4MoERunner, pack_w2_fp4, pack_w13_fp4
 
 TP_SIZE = 8
@@ -144,7 +146,7 @@ def bind_fp4_moe_weights(
     up_w, up_s = shared_up
     down_w, down_s = shared_down
     sh_id = tuple((id(w), w.data_ptr(), None if w.is_inference() else w._version) for w in (up_w, down_w, up_s, down_s))
-    sh_cached = getattr(cache_owner, "_tp8_shared_packed", None) if cache_owner is not None else None
+    sh_cached = cache_for(cache_owner).get("tp8_shared_packed")
     if sh_cached is None or sh_cached[0] != sh_id:
         import torch_npu
 
@@ -157,10 +159,10 @@ def bind_fp4_moe_weights(
             (*_pack_shared_projection(up_w, up_s, up=True), *_pack_shared_projection(down_w, down_s, up=False)),
         )
         if cache_owner is not None:
-            cache_owner._tp8_shared_packed = sh_cached
+            cache_for(cache_owner)["tp8_shared_packed"] = sh_cached
 
     g_id = (id(gate_weight), gate_weight.data_ptr(), None if gate_weight.is_inference() else gate_weight._version)
-    g_cached = getattr(cache_owner, "_tp8_gate_packed", None) if cache_owner is not None else None
+    g_cached = cache_for(cache_owner).get("tp8_gate_packed")
     if g_cached is None or g_cached[0] != g_id:
         import torch_npu
 
@@ -171,7 +173,7 @@ def bind_fp4_moe_weights(
             gw = torch_npu.npu_format_cast(gw, 2)
         g_cached = (g_id, gw.contiguous())
         if cache_owner is not None:
-            cache_owner._tp8_gate_packed = g_cached
+            cache_for(cache_owner)["tp8_gate_packed"] = g_cached
 
     if image_mask is None:
         mask = hidden.new_zeros((hidden.shape[0],), dtype=torch.uint8)

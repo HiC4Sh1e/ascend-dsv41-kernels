@@ -1,4 +1,4 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+# Adapt from the upstream vLLM rejection_sampler_utils.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
@@ -20,107 +20,15 @@
 import torch
 
 from .._internal.checks import check_device, check_tensor
-from .._internal.programs import device_program
 from .._internal.sampling import index, launch, score
 from ..comm import UbMemWindowContext
-from ..comm.config import GREEDY_INBOX_OFFSET, WORLD_SIZE
+from ..comm.config import WORLD_SIZE
 
 
 def _compile_opt65():
     from .._internal import ascendc
 
-    aot = ascendc.program("opt65_ag")
-    if aot is not None:
-        return aot
-    return _compile_opt65_dsl()
-
-
-@device_program
-def _compile_opt65_dsl():
-    from ..comm.ubmem_dsl import (
-        CACHE_NOTALLOC_KEEP,
-        PIPE,
-        WINDOW_BYTES,
-        Buffer,
-        MemLoc,
-        Tensor,
-        _gm_view,
-        _sv_check,
-        _sv_pack,
-        copy_options,
-        dsl,
-        dtypes,
-        from_tensor,
-        get_block_idx,
-        host,
-        kernel,
-        make_layout,
-        mem_copy,
-        scalar,
-        vec_sync_notify,
-        vec_sync_pipe,
-        vec_sync_wait,
-    )
-
-    @kernel(schedmode=1)
-    def _opt65_exchange(source: Tensor, output: Tensor, inbox: Tensor, rank_id: dtypes.uint64):
-        rank = dtypes.int64(rank_id)
-        peer = (dtypes.int64(get_block_idx()) + rank) % WORLD_SIZE
-        buf = Buffer(MemLoc.UB, dtypes.uint16, make_layout((256,)))
-        src = from_tensor(source, dtypes.uint16, make_layout((192,)))
-        mem_copy(buf[:192], src)
-        # 6 rows, 8 peers, 8 pairs. Interleave ranks on the DMA write.
-        dst = from_tensor(output, dtypes.uint16, make_layout((6, 32), stride=(256, 1)), offset=peer * 64)
-        if peer == rank:
-            mem_copy(dst, from_tensor(buf, dtypes.uint16, make_layout((6, 32))))
-        else:
-            # Duplicate one aligned stripe for padding. Never transmit stale UB.
-            mem_copy(buf[192:256], src[:64])
-            cnt = from_tensor(inbox, dtypes.uint64, make_layout((1,)), offset=GREEDY_INBOX_OFFSET + peer * 64).ptr(0)
-            seq = scalar.load_bypass(cnt)
-            target = scalar.load_bypass(from_tensor(inbox, dtypes.uint64, make_layout((WORLD_SIZE,))).ptr(peer))
-            bank = GREEDY_INBOX_OFFSET + 4096 + dtypes.int64(seq & dtypes.uint64(1)) * 8192
-            local = bank + peer * 1024
-            remote = dtypes.int64(target) + bank + rank * 1024
-            tx = Buffer(MemLoc.UB, dtypes.uint16, make_layout((512,)))
-            rx = Buffer(MemLoc.UB, dtypes.uint16, make_layout((512,)))
-            recv = Buffer(MemLoc.UB, dtypes.uint16, make_layout((256,)))
-            status = Buffer(MemLoc.UB, dtypes.uint16, make_layout((16,)))
-            gen = dtypes.uint16((seq >> 1) + dtypes.uint64(1))
-            _sv_pack(buf, tx, gen, 2)
-            mem_copy(
-                _gm_view(remote, 256, dtypes.uint32),
-                from_tensor(tx, dtypes.uint32, make_layout((256,))),
-                options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-            )
-            pending = dtypes.int32(1)
-            while pending != 0:
-                mem_copy(
-                    from_tensor(rx, dtypes.uint32, make_layout((256,))),
-                    from_tensor(inbox, dtypes.uint32, make_layout((256,)), offset=local),
-                    options=copy_options(l2_cache_ctl=CACHE_NOTALLOC_KEEP),
-                )
-                _sv_check(rx, recv, status, gen, 2)
-                vec_sync_notify(PIPE.V, PIPE.S, 3)
-                vec_sync_wait(PIPE.V, PIPE.S, 3)
-                scalar.data_barrier(scope="ub")
-                pending = dtypes.int32(status[0])
-            mem_copy(dst, from_tensor(recv, dtypes.uint16, make_layout((6, 32))))
-            scalar.vec_store_bypass(cnt, seq + dtypes.uint64(1))
-            scalar.data_barrier(scope="gm")
-        vec_sync_pipe(PIPE.MTE3)
-
-    @host
-    def _opt65_ag(source: Tensor, output: Tensor, inbox: Tensor, rank: dtypes.uint64):
-        _opt65_exchange[WORLD_SIZE](source, output, inbox, rank)
-
-    return dsl.compile(
-        _opt65_ag,
-        dsl.TensorSpec((192,), dtypes.bfloat16),
-        dsl.TensorSpec((1536,), dtypes.bfloat16),
-        dsl.TensorSpec((WINDOW_BYTES,), dtypes.uint8),
-        dtypes.uint64,
-    )
+    return ascendc.program("opt65_ag")
 
 
 def run_rejection_prefix(

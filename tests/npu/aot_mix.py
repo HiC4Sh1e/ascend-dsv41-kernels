@@ -1,7 +1,6 @@
-"""Check installed MIX AOT against an independent 32/64 DSL reference on the same inputs."""
+"""Check installed MIX AOT against an independent 32/64 AOT reference on the same inputs."""
 
 import argparse
-import importlib.util
 import statistics
 import time
 from pathlib import Path
@@ -13,10 +12,20 @@ from dsv41_kernels.spec_decode import compile_mix_lmhead
 
 
 def reference(path):
-    spec = importlib.util.spec_from_file_location("dsv41_kernels.spec_decode.gold_mix", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.compile_mix_lmhead
+    import ctypes
+    from unittest.mock import patch
+
+    from dsv41_kernels import CoreGrid
+    from dsv41_kernels._internal import ascendc
+
+    library = ctypes.CDLL(str(path.resolve()))
+
+    def bind(rows, *, has_aux, greedy):
+        name = f"mix_t{rows}" + ("_aux" if has_aux else "") + ("_greedy" if greedy else "")
+        with patch.object(ascendc, "_library", return_value=library):
+            return ascendc.program.__wrapped__(name, CoreGrid(32, 64))
+
+    return bind
 
 
 def outputs(x, aux, greedy):
@@ -124,7 +133,7 @@ def run(opts):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--reference", required=True, type=Path, help="Original lmhead_mix.py (ebcaa04)")
+    parser.add_argument("--reference", required=True, type=Path, help="Frozen AscendC shared library")
     parser.add_argument("--cores", type=int, nargs="+", default=[28, 32])
     parser.add_argument("--repeats", type=int, default=100)
     run(parser.parse_args())

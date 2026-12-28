@@ -40,7 +40,7 @@ def generate(source, output):
     kernels = re.findall(r"__global__ __aicore__ void (\w+)\(([^)]*)\)", source.read_text())
     if not kernels:
         raise ValueError(f"No kernels found in {source}")
-    code = f'#include <{source.name}>\nusing namespace dsv41::vector::spec;\n'
+    code = f"#include <{source.name}>\nusing namespace dsv41::vector::spec;\n"
     output.write_text(code + "".join(export(*kernel) for kernel in kernels))
 
 

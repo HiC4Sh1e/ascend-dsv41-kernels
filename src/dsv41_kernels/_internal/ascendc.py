@@ -1,4 +1,4 @@
-"""Optional, package-local AscendC library. No driver or DSL import on package import."""
+"""Package-local AscendC library. Driver initialization is lazy."""
 
 import ctypes
 import json
@@ -20,8 +20,10 @@ _SCALARS = {
 
 @cache
 def _library():
-    # Missing library is an installation choice. Broken libraries must surface.
-    return ctypes.CDLL(str(_LIBRARY)) if _LIBRARY.is_file() else None
+    try:
+        return ctypes.CDLL(str(_LIBRARY))
+    except OSError as exc:
+        raise RuntimeError(f"Cannot load {_LIBRARY}: {exc}") from exc
 
 
 def _match(actual, pattern):
@@ -30,17 +32,17 @@ def _match(actual, pattern):
 
 @cache
 def program(name: str, grid: CoreGrid | None = None):
-    """Bind the exact flattened host signature emitted by ascendc/standalone.py."""
+    """Bind the exact flattened host signature declared by the AOT library."""
     lib = _library()
     if lib is None:
-        return None
+        raise RuntimeError(f"Missing {_LIBRARY}")
     import torch
 
     symbol = f"dsv41_{name}_aic{grid.num_aic}_v1" if grid is not None else f"dsv41_{name}_v1"
     abi = getattr(lib, symbol + "_abi", None)
     fn = getattr(lib, symbol, None)
     if abi is None or fn is None:
-        return None
+        raise RuntimeError(f"Missing AscendC entry or ABI for {symbol} in {_LIBRARY}")
     abi.argtypes, abi.restype = [], ctypes.c_char_p
     params = []
     layout = []

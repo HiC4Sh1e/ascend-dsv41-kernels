@@ -30,5 +30,5 @@ def device_program(factory: Callable[_P, _R]) -> Callable[_P, _R]:
         with lock:
             programs.clear()
 
-    setattr(get, "cache_clear", clear)
+    get.cache_clear = clear
     return get

@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from dsv41_kernels._internal.owners import cache_for
+
 
 def _is_internal_npu_format(tensor: torch.Tensor) -> bool:
     if tensor.device.type != "npu":
@@ -31,42 +33,9 @@ def try_tp8_lmhead_projection(
     ubmem_ctx: Any = None,
     cache_owner: Any = None,
 ) -> tuple[torch.Tensor, Any] | None:
-    """Validate LM-head tensors, lazily pack weight, and run TP8 LM-head projection."""
-    if (
-        hidden_states.shape not in ((5, 5120), (6, 5120))
-        or hidden_states.device.type != "npu"
-        or hidden_states.dtype != torch.bfloat16
-        or not hidden_states.is_contiguous()
-        or (greedy and (gather or hidden_states.shape[0] != 6))
-        or weight.shape != (16160, 5120)
-        or weight.dtype != torch.bfloat16
-        or weight.device != hidden_states.device
-        or not weight.is_contiguous()
-        or _is_internal_npu_format(weight)
-        or _is_internal_npu_format(hidden_states)
-    ):
-        return None
-    rows = hidden_states.shape[0]
-    from . import pack_lmhead, run_tp8_lmhead
-
-    identity = weight_identity(weight)
-    cached = getattr(cache_owner, "_dsv41_lmhead", None) if cache_owner is not None else None
-    capturing = torch.npu.is_current_stream_capturing()
-    if cached is None or cached[0] != identity:
-        if capturing:
-            return None
-        specializations: set[tuple[Any, ...]] = set()
-        cached = (identity, pack_lmhead(weight.detach()), specializations)
-        if cache_owner is not None:
-            cache_owner._dsv41_lmhead = cached
-    from .._internal.core_grid import stream_grid
-
-    key = (rows, gather, greedy, stream_grid(torch.npu.current_stream()))
-    if capturing and key not in cached[2]:
-        return None
-    result = run_tp8_lmhead(hidden_states, cached[1], ubmem_ctx=ubmem_ctx if gather else None, greedy=greedy)
-    cached[2].add(key)
-    return result
+    """Standalone BF16 LMHead has no AscendC AOT kernel; callers fall back to framework projection."""
+    del hidden_states, weight, gather, greedy, ubmem_ctx, cache_owner
+    return None
 
 
 def try_tp8_mix_lmhead_projection(
@@ -83,6 +52,7 @@ def try_tp8_mix_lmhead_projection(
     aux_outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[torch.Tensor] | None = None,
     greedy: bool = False,
     cache_owner: Any = None,
+    replay_cache: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor] | None] | None:
     """Validate MIX LM-head inputs, reuse cached packed LM-head weights, and launch fused MIX kernel."""
     from .._internal.core_grid import stream_grid
@@ -93,29 +63,11 @@ def try_tp8_mix_lmhead_projection(
     grid = stream_grid(torch.npu.current_stream())
 
     identity = weight_identity(weight)
-    cached = getattr(cache_owner, "_dsv41_lmhead", None) if cache_owner is not None else None
+    cached = cache_for(cache_owner).get("dsv41_lmhead")
     capturing = torch.npu.is_current_stream_capturing()
     if cached is not None and cached[0] == identity and not capturing:
-        fast_cache = getattr(cache_owner, "_dsv41_mix_fast", None)
-        if fast_cache is not None:
-            aux_ptrs = (
-                tuple(t.data_ptr() for t in aux_inputs) if aux_inputs is not None else (),
-                tuple(t.data_ptr() for t in aux_outputs) if aux_outputs is not None else (),
-            )
-            fkey = (
-                grid,
-                float(norm_eps),
-                x.shape[0],
-                x.data_ptr(),
-                residual.data_ptr(),
-                post.data_ptr(),
-                comb.data_ptr(),
-                pre.data_ptr(),
-                norm_weight.data_ptr(),
-                aux_ptrs,
-                greedy,
-            )
-            entry = fast_cache.get(fkey)
+        if replay_cache is not None:
+            entry = replay_cache.get((grid, greedy, identity, float(norm_eps)))
             if entry is not None:
                 fn, call_args, out_t, pairs_t, aux_outs = entry
                 fn(*call_args)
@@ -150,8 +102,7 @@ def try_tp8_mix_lmhead_projection(
         specializations: set[Any] = set()
         cached = (identity, pack_lmhead(weight.detach()), specializations)
         if cache_owner is not None:
-            cache_owner._dsv41_lmhead = cached
-            cache_owner._dsv41_mix_fast = {}
+            cache_for(cache_owner)["dsv41_lmhead"] = cached
     key = ("mix", rows, aux_inputs is not None, greedy, grid)
     if capturing and key not in cached[2]:
         return None
@@ -190,29 +141,8 @@ def try_tp8_mix_lmhead_projection(
         fn = compile_mix_lmhead(rows, has_aux=aux_inputs is not None, greedy=greedy)
         fn(*call_args)
         cached[2].add(key)
-        fast_cache = getattr(cache_owner, "_dsv41_mix_fast", None)
-        if fast_cache is None:
-            fast_cache = {}
-            cache_owner._dsv41_mix_fast = fast_cache
-        aux_ptrs = (
-            tuple(t.data_ptr() for t in aux_inputs) if aux_inputs is not None else (),
-            tuple(t.data_ptr() for t in aux_outputs) if aux_outputs is not None else (),
-        )
-        fkey = (
-            grid,
-            float(norm_eps),
-            rows,
-            x.data_ptr(),
-            residual.data_ptr(),
-            post.data_ptr(),
-            comb.data_ptr(),
-            pre.data_ptr(),
-            norm_weight.data_ptr(),
-            aux_ptrs,
-            greedy,
-        )
-        if len(fast_cache) < 16:
-            fast_cache[fkey] = (fn, tuple(call_args), out_t, pairs_t, aux_outs)
+        if replay_cache is not None:
+            replay_cache[grid, greedy, identity, float(norm_eps)] = (fn, tuple(call_args), out_t, pairs_t, aux_outs)
         return out_t, pairs_t, aux_outs
 
     result = run_tp8_mix_lmhead(
@@ -287,12 +217,12 @@ def try_project_draft_context(
         fc_layout = validate_mx_linear_tensors(fc_tensors[0], fc_tensors[1], aux, width=15360, rows=640)
         if fc_layout is not None:
             key = weight_identity(fc_tensors[0])
-            packed = getattr(fc_owner, "_dsv41_packed_fc", None) if fc_owner is not None else None
+            packed = cache_for(fc_owner).get("dsv41_packed_fc")
             if packed is None or packed[0] != key:
                 if not torch.npu.is_current_stream_capturing():
                     packed = (key, pack_draft_fc(fc_layout[0]))
                     if fc_owner is not None:
-                        fc_owner._dsv41_packed_fc = packed
+                        cache_for(fc_owner)["dsv41_packed_fc"] = packed
                 else:
                     packed = None
             if packed is not None:
@@ -379,7 +309,7 @@ def prepare_markov_weights_cached(
     ):
         return None
     key = (weight_identity(w2), rank)
-    packed = getattr(cache_owner, "_dsv41_markov", None) if cache_owner is not None else None
+    packed = cache_for(cache_owner).get("dsv41_markov")
     if packed is None or packed[0] != key:
         if torch.npu.is_current_stream_capturing():
             return None
@@ -390,7 +320,7 @@ def prepare_markov_weights_cached(
         weight = torch_npu.npu_format_cast(w2, 2) if _is_internal_npu_format(w2) else w2
         packed = (key, pack_markov_weight(weight, rank))
         if cache_owner is not None:
-            cache_owner._dsv41_markov = packed
+            cache_for(cache_owner)["dsv41_markov"] = packed
     return w1.detach(), packed[1]
 
 

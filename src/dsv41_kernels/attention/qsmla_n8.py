@@ -8,14 +8,10 @@
 
 """Native TP8 sparse MLA for the 12.16 A5 mixed-quant ABI.
 
-The same planner runs on AICPU and in CPU tests. Its workspace indices address
-physical 16-head slots. Q, O, sinks and optional LSE have eight heads in GM.
-The private compiler unit is imported only after argument validation, so fake
-execution and offline planning do not require CANNbotDSL.
+Whole-row plans use device tensors. The CPU reference also models split KV.
 """
 
 import math
-from functools import cache
 
 import torch
 
@@ -299,7 +295,7 @@ def _md_selective_fd_72(a):
 
 
 def _md_plan(a, fa_m_start, fa_s2_start, fa_m_end, fa_s2_end, fa_first_fd, fd_row, fd_ws, fd_num):
-    # The eight per-core scratch arrays are supplied by the AICPU entry.
+    # The CPU reference caller supplies eight per-core scratch arrays.
     if a.rows <= 0 or a.blocks <= 0 or a.blocks > AIC_CORE_MAX_NUM:
         return 1
     if a.support_fd == 2 or a.support_fd == 3:
@@ -544,14 +540,7 @@ def build_qsmla_n8_metadata(
     has_cmp_kv=True,
     split_kv: bool = True,
 ) -> torch.Tensor:
-    """Generate batch-relative FA/FD metadata on AICPU.
-
-    SELECTIVE_FD_72 selects the exact 72-row plan when eligible. Otherwise
-    SUPPORT_FD enables cost-based splitting, or False selects whole rows.
-    Set split_kv=False for a plan shared across layers with different sparse
-    lengths. That plan depends only on query spans; length values are not read.
-    fd_used_vec_num controls the attention kernel's reduction barrier.
-    """
+    """Build whole-row metadata for SWA or shared decode plans."""
     for name, value in (
         ("ori_topk_length", ori_topk_length),
         ("cmp_topk_length", cmp_topk_length),
@@ -592,32 +581,23 @@ def build_qsmla_n8_metadata(
         if not cu_q.is_contiguous():
             raise ValueError("Invalid input: cu_seqlens_q must be contiguous")
 
-    batch = cu_q.numel() - 1
-    from .qsmla_n8_dsl import _get_compiled_metadata, current_raw_stream
-
-    compiled = _get_compiled_metadata()
-    with torch.npu.device(device):
-        metadata = torch.empty(MQSMLA_METADATA_TOTAL_SIZE, dtype=torch.int32, device=device)
-        compiled.launch(
-            current_raw_stream(device.index),
-            metadata=metadata.data_ptr(),
-            cu_q=cu_q.data_ptr(),
-            rows=rows,
-            blocks=blocks,
-            batch=batch,
-            win_len=ori_topk_length.data_ptr(),
-            cmp_len=cmp_topk_length.data_ptr(),
-            has_cmp=int(has_cmp_kv),
-            support_fd=(
-                0
-                if not split_kv
-                else 2 + int(SUPPORT_FD)
-                if SELECTIVE_FD_72 and rows == 72 and blocks == 32 and has_cmp_kv
-                else 4
-                if SUPPORT_FD and rows <= 8
-                else int(SUPPORT_FD)
-            ),
-        )
+    if split_kv and has_cmp_kv:
+        raise RuntimeError("Split-KV metadata requires the six-row decode plan")
+    # Whole-row FA records use the rightmost cumulative boundary, including
+    # repeated offsets for empty requests. Keep all indices on the device.
+    metadata = torch.zeros(MQSMLA_METADATA_TOTAL_SIZE, dtype=torch.int32, device=device)
+    count = min(rows, blocks)
+    core = torch.arange(count + 1, device=device, dtype=torch.int32)
+    per, extra = divmod(rows, blocks)
+    edges = per * core + core.clamp(max=extra)
+    batch = (edges[:, None] >= cu_q[None, :]).sum(1).sub(1).clamp(min=0)
+    offsets = edges - cu_q.index_select(0, batch)
+    fa = metadata[: count * FA_METADATA_SIZE].view(count, FA_METADATA_SIZE)
+    fa[:, FA_CORE_ENABLE_INDEX] = 1
+    fa[:, FA_BN2_START_INDEX] = batch[:-1]
+    fa[:, FA_M_START_INDEX] = offsets[:-1]
+    fa[:, FA_BN2_END_INDEX] = batch[1:]
+    fa[:, FA_M_END_INDEX] = offsets[1:]
     return metadata
 
 
@@ -923,164 +903,8 @@ def run_qsmla_n8(
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be finite and positive")
 
-    from .qsmla_n8_dsl import _get_compiled_variant, _select_addr_mode
-
-    # An absent length tensor activates all sparse-index columns; the kernel
-    # reads K from the index shape without allocating a replacement tensor.
-    addr_bytes = 0
-    blocks = _get_cube_core_num(metadata.device)
-    addr_mode = _select_addr_mode(
-        ori_kv,
-        ori_block_table,
-        ori_sparse_indices,
-        cmp_kv,
-        cmp_block_table,
-        cmp_sparse_indices,
-    )
-    if (
-        addr_mode in ("local", "local32")
-        and (q.shape[0] == 6 or (q.shape[0] == 7 and addr_mode == "local32" and blocks == 32))
-        and not return_softmax_lse
-        and cmp_kv is not None
-        and cu_seqlens_q.numel() == 2
-        and ori_sparse_indices.shape[2] == 128
-        and cmp_sparse_indices is not None
-        and cmp_sparse_indices.shape[2] == 512
-        and ori_topk_length is not None
-        and cmp_topk_length is not None
-        and blocks >= 28
-    ):
-        addr_mode = "compact32" if addr_mode == "local32" else "decode"
-    elif (
-        addr_mode == "local32"
-        and cmp_kv is None
-        and q.shape[0] in (5, 6)
-        and cu_seqlens_q.numel() == 2
-        and ori_sparse_indices.shape[2] == (256 if q.shape[0] == 5 else 128)
-        and ori_topk_length is not None
-        and not return_softmax_lse
-    ):
-        addr_mode = "swa32"
-    if addr_mode != "off":
-        columns = _addr_tab_w(ori_sparse_indices.shape[2])
-        if cmp_sparse_indices is not None:
-            columns += _addr_tab_w(cmp_sparse_indices.shape[2])
-        addr_bytes = q.shape[0] * columns * 4
-        if addr_mode in ("local", "local32", "decode", "decode32", "compact32", "swa32"):
-            # The table base identifies the core-local copy. Each AIV writes disjoint columns of the full logical row.
-            addr_bytes = (q.shape[0] + blocks) * columns * 4
-    # Allocate FD staging and the address table together.
-    workspace, addr_ws = _allocate_mla_workspace(metadata, blocks, addr_bytes)
-    tensors = (
-        q,
-        ori_kv,
-        ori_sparse_indices,
-        ori_block_table,
-        ori_topk_length,
-        out,
-        sinks,
-        cu_seqlens_q,
-        metadata,
-        workspace,
-        cmp_kv,
-        cmp_sparse_indices,
-        cmp_block_table,
-        cmp_topk_length,
-        lse if return_softmax_lse else None,
-    )
-    compiled = _get_compiled_variant(
-        cmp_kv is not None,
-        ori_topk_length is not None,
-        cmp_topk_length is not None,
-        return_softmax_lse,
-        addr_mode,
-    )
-    # AOT fixes absent Tensor parameters at compile time and removes them from
-    # the runtime signature. Remaining Tensor arguments keep their order.
-    batch_consistency = int(config.batch_consistency)
-    compiled(
-        *(tensor for tensor in tensors if tensor is not None),
-        scale,
-        batch_consistency,
-        *([addr_ws] if addr_ws is not None else []),
-    )
-
-
-@cache
-def _compile_draft_mx():
-    import cannbotdsl as d
-    from cannbotdsl import PIPE, Buffer, MemLoc, Tensor, get_block_idx, get_ctrl, host, kernel, mem_copy, set_ctrl
-    from cannbotdsl import dtypes as dt
-    from cannbotdsl.lang import vf
-    from cannbotdsl.ops import reg
-    from cannbotdsl.ops.sync import vec_pipe_barrier
-    from cannbotdsl.tensor import from_tensor, make_layout
-
-    @kernel(schedmode=1)
-    def _draft_mx(x: Tensor, q: Tensor, scales: Tensor):
-        core = dt.int64(get_block_idx())
-        col = core * 128
-        saved = get_ctrl()
-        set_ctrl(saved & ~((1 << 60) | (1 << 48)))
-        src = Buffer(MemLoc.UB, dt.bfloat16, make_layout((5, 128)))
-        out = Buffer(MemLoc.UB, dt.float8_e4m3fn, make_layout((5, 128)))
-        sf = Buffer(MemLoc.UB, dt.uint8, make_layout((32,)))
-        mem_copy(src, x[0:5, col : col + 128])
-        vec_pipe_barrier(PIPE.ALL)
-        inp = src.reshape(640)
-        dest = out.reshape(640)
-        with vf(mode="simd"):
-            fm = reg.full_mask()
-            half, _ = reg.update_mask(32, elem_bits=32)
-            lane = reg.varange(dt.uint32(0), dt.uint32)
-            hi = reg.vadds(
-                reg.vbitwise_and(lane, reg.vdups(dt.uint32(31), dtype=dt.uint32), mask=fm), dt.uint32(32), mask=fm
-            )
-            z = reg.vdups(dt.uint32(0), dtype=dt.uint32)
-            e8 = reg.vdups(dt.uint32(8), dtype=dt.uint32)
-            e254 = reg.vdups(dt.uint32(254), dtype=dt.uint32)
-            e255 = reg.vdups(dt.uint32(255), dtype=dt.uint32)
-            for j in d.range(10, unroll=2):
-                val = reg.vcast(
-                    reg.vload_unpack(inp, j * 64, unpack_mode=reg.UnpackMode.B16_TO_B32), dt.float32, mask=fm
-                )
-                exp = reg.vbitwise_and(reg.vshr(reg.vreinterpret(val, dt.uint32), 23, mask=fm), e255, mask=fm)
-                lo_max = reg.vdup(reg.vreduce_max(exp, mask=half), mask=fm)
-                hi_max = reg.vdup(reg.vreduce_max(reg.vgather_reg(exp, hi), mask=half), mask=fm)
-                peak = reg.vselect(lo_max, hi_max, cond_mask=half)
-                code = reg.vsub(reg.vmax(peak, e8, mask=fm), e8, mask=fm)
-                special = reg.veqs(peak, dt.uint32(255), mask=fm)
-                code = reg.vselect(e255, code, cond_mask=special)
-                rev = reg.vsub(e254, code, mask=fm)
-                inv = reg.vshl(reg.vselect(z, rev, cond_mask=reg.veqs(code, dt.uint32(0), mask=fm)), 23, mask=fm)
-                scaled = reg.vmul(val, reg.vreinterpret(inv, dt.float32), mask=fm)
-                scaled = reg.vselect(reg.vreinterpret(z, dt.float32), scaled, cond_mask=special)
-                bits = reg.vcast(scaled, dt.float8_e4m3fn, mask=fm, saturate=True)
-                reg.vstore_pack(dest, j * 64, bits, fm, pack_mode=reg.PackMode.B32_TO_B8)
-                idx = (j % 2) * 10 + (j // 2) * 2
-                reg.vstore_first(sf, idx, reg.vreinterpret_lanes(code, dt.uint8))
-                reg.vstore_first(sf, idx + 1, reg.vreinterpret_lanes(reg.vgather_reg(code, hi), dt.uint8))
-            reg.vmem_bar(mode="vst_vld")
-        vec_pipe_barrier(PIPE.ALL)
-        mem_copy(q[0:5, col : col + 128], out)
-        mem_copy(from_tensor(scales, dt.uint8, make_layout((20,)), offset=core * 20), sf[:20])
-        vec_pipe_barrier(PIPE.MTE3)
-        set_ctrl(saved)
-
-    @host
-    def invoke(x, q, scales):
-        _draft_mx[40](x, q, scales)
-
-    return d.compile(
-        invoke,
-        d.TensorSpec((5, 5120), dt.bfloat16),
-        d.TensorSpec((5, 5120), dt.float8_e4m3fn),
-        d.TensorSpec((800,), dt.uint8),
-    )
+    raise RuntimeError("Standalone sparse MLA has no AscendC AOT entry")
 
 
 def draft_mx(x):
-    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    sf = torch.empty(800, dtype=torch.uint8, device=x.device)
-    _compile_draft_mx()(x, q, sf)
-    return q, sf.view(torch.int16).view(80, 5).T
+    raise RuntimeError("Standalone draft MX has no AscendC AOT entry")

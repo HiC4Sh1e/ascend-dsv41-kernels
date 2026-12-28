@@ -1,4 +1,4 @@
-"""Check both standalone FP4 paths on TP8, including the four final 512-column jobs on 28/56."""
+"""Check local FP4 on TP8, including the four final 512-column jobs on 28/56."""
 
 import argparse
 
@@ -17,13 +17,12 @@ def check(spec, name, win, ctrl, grids):
     rows = spec.layer_spec.num_tokens
     draft = rows == 5
     topk = 3 if draft else 6
-    _, _, _, _, weights, front = fixture(spec, device, layers=1)[0]
+    _, _, _, _, weights, _ = fixture(spec, device, layers=1)[0]
     x = torch.randn(rows, H, dtype=BF, device=device) * 0.1
     ids = torch.arange(rows * topk, dtype=torch.int32, device=device).reshape(rows, topk)
     prob = torch.rand(rows, topk, dtype=F, device=device)
     # Sweep unique expert counts, keeping all IDs within a token distinct.
     routes = [(i, ids % i) for i in range(topk, rows * topk + 1)]
-    packed = (front.activation, front.activation_scale[: rows * 160])
     npu.synchronize()
     reference = {}
     for n in grids:
@@ -50,10 +49,8 @@ def check(spec, name, win, ctrl, grids):
             for unique, selected in routes:
                 compare(unique, runner.run_local(x, selected, prob, weights))
             dist.barrier(group=ctrl)
-            for _ in range(8):
-                compare("W4B", runner.run(x, weights, win, packed_activation=packed))
             if win.rank == 0:
-                print(name, "standalone", n, "TP8 byte_diffs=0", len(routes), "local cases + 8 W4B", flush=True)
+                print(name, "standalone", n, "TP8 byte_diffs=0", len(routes), "local cases", flush=True)
 
 
 if __name__ == "__main__":

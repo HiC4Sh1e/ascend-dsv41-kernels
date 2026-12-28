@@ -24,7 +24,10 @@ def audit(path):
         "rolling_hash": ("columnsVF<32,", "engram::Hash"),
         "lookback": ("columnsVF<32,", "engram::Lookback"),
         "replay": ("columnsVF<32,", "engram::Replay"),
-        "residual_gate": ("gateVF(", "productsVF(",),
+        "residual_gate": (
+            "gateVF(",
+            "productsVF(",
+        ),
     }
     vector = {
         "combine": ("addRoute<2>", "addRoute<3>", "addRoute<4>", "finishTile("),

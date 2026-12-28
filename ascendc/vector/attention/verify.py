@@ -28,29 +28,26 @@ def rnd(*s, d=torch.float32):
     return torch.randn(s).to(d).npu()
 
 
-def meta_case(module, history_enabled):
+def meta_case(module, history_enabled, num_packed_rows=3, *, device="npu"):
     def ints(x, dtype=torch.int32):
-        return torch.tensor(x, dtype=dtype, device="npu")
+        return torch.tensor(x, dtype=dtype, device=device)
 
     def out(*shape, dtype=torch.int32):
-        return torch.full(shape, -13, device="npu", dtype=dtype)
+        return torch.full(shape, -13, device=device, dtype=dtype)
 
     seq, dst, half, rem = ints([135]), out(1), out(1), out(1)
     query, pos, block = ints([0, 5]), ints([129, 130, 131, 132, 133, 134], torch.int64), ints([[9]])
     ctrl, mask, previous = out(5, 1), out(6, dtype=torch.bool), out(6, dtype=torch.int64)
-    tables = [torch.randn(256, 1, 1, 64, device="npu", dtype=torch.float32) for _ in range(6)]
+    tables = [torch.randn(256, 1, 1, 64, device=device, dtype=torch.float32) for _ in range(6)]
     rows = [out(6, 1, 1, 64, dtype=torch.float32) for _ in tables]
     window, counts = out(6, 128), out(6)
     slots = ints([513, 514, -1, 516, 517, 518], torch.int64)
-    pairs = [(out(6, 2), out(6, dtype=torch.int64)) for _ in range(3)]
+    pairs = [(out(6, 2), out(6, dtype=torch.int64)) for _ in range(num_packed_rows)]
     desc = ints(
-        [
-            [slots.data_ptr(), a.data_ptr(), b.data_ptr(), control]
-            for (a, b), control in zip(pairs, (8, 11, 15), strict=True)
-        ],
+        [[slots.data_ptr(), a.data_ptr(), b.data_ptr(), (8, 11, 15)[i % 3]] for i, (a, b) in enumerate(pairs)],
         torch.int64,
     )
-    history = torch.arange(32, device="npu", dtype=torch.int32).view(2, 16)
+    history = torch.arange(32, device=device, dtype=torch.int32).view(2, 16)
     lookback, graph, valid = out(4, 3), out(5), out(1)
     args = (
         seq,
@@ -94,7 +91,7 @@ def meta_case(module, history_enabled):
     opts = dict(
         num_tokens=6,
         num_history_requests=4,
-        num_packed_rows=3,
+        num_packed_rows=num_packed_rows,
         HAS_C2_LENS=True,
         HAS_C2_RING=True,
         HAS_ROPE=True,
@@ -225,7 +222,44 @@ def case(tag, root):
     ), [dst, sizes, counts, blocks, live, lc]
 
 
+def verify_wide_meta(tag, stream):
+    # Never launch an oversized resident grid on the unpatched reference.
+    # Each descriptor reads the same slots and cycles through three controls.
+    rows = 20
+    history = "replay" not in tag
+    torch.manual_seed(725)
+    reference, small = meta_case(importlib.import_module("base.attention.opt41_meta"), history)
+    reference()
+    npu.synchronize()
+    expected = [x.cpu() for x in small]
+    expected = expected[:-6] + [expected[-6 + i % 6] for i in range(2 * rows)]
+
+    torch.manual_seed(725)
+    candidate = importlib.import_module("dsv41_kernels.attention.opt41_meta")
+    launch, outputs = meta_case(candidate, history, num_packed_rows=rows)
+
+    def check():
+        npu.synchronize()
+        for actual, golden in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(actual.cpu().view(u8), golden.view(u8))
+
+    launch()
+    check()
+    graph = npu.NPUGraph()
+    with npu.graph(graph, stream=stream):
+        launch()
+    for _ in range(2):
+        for tensor in outputs:
+            tensor.zero_()
+        graph.replay()
+        check()
+    print(tag, "eager and two replays passed", flush=True)
+    return dict(tag=tag, diff=[], replays=2)
+
+
 def run(tag, stream):
+    if tag in ("meta.wide", "meta.replay.wide"):
+        return verify_wide_meta(tag, stream)
     print("starting", tag, flush=True)
     graphs = []
     copies = []
@@ -305,6 +339,8 @@ CASES = [
     "full.short.pad",
     "cache.7.proj",
     "meta.replay",
+    "meta.wide",
+    "meta.replay.wide",
 ]
 
 
@@ -314,7 +350,7 @@ def main():
     with npu.stream(stream):
         results = [run(tag, stream) for tag in sys.argv[1:] or CASES]
     Path("paired.json").write_text(json.dumps(results, indent=2) + "\n")
-    if any(r["diff"] or r["median_delta_us"] > 0 for r in results):
+    if any(r["diff"] or ("replays" not in r and r["median_delta_us"] > 0) for r in results):
         raise SystemExit("A1 parity or latency regression")
 
 

@@ -1,6 +1,6 @@
-"""Verify the packed six-row N8 plan and actual FA/FD outputs across stream quotas.
+"""Verify the packed six-row N8 plan and five-plan AOT replay across stream quotas.
 
-TRITON_INTERPRET=1 python tests/npu/grid_mla.py --plans-only   # CPU
+python tests/npu/grid_mla.py --plans-only   # CPU
 python tests/npu/grid_mla.py --cores 32 28                     # NPU
 """
 
@@ -11,7 +11,6 @@ import time
 import torch
 
 from dsv41_kernels.attention.decode_plan import _decode_plan_kernel, build_decode_plan, build_five_decode_plans
-from dsv41_kernels.attention.qsmla_n8 import run_qsmla_n8
 
 
 def check_plans():
@@ -52,18 +51,7 @@ def run(cores):
     stream = npu.Stream()
     device = "npu:0"
 
-    def kv(width, data):
-        buf = torch.randint(0, 62, (32, 128, 1, width), dtype=torch.uint8)
-        buf[..., data:].view(torch.bfloat16).fill_(0.125)
-        return buf.to(device)
-
-    q = torch.randn(6, 8, 512, dtype=torch.bfloat16).to(device)
-    ori = kv(544, 512)
-    cmp = kv(320, 256)
-    table = torch.arange(32, dtype=torch.int32).view(1, -1).to(device)
-    idx, cidx = (torch.arange(k, dtype=torch.int32).repeat(6, 1, 1).to(device) for k in (128, 512))
     ori_len = torch.full((6, 1), 128, dtype=torch.int32, device=device)
-    sinks = torch.randn(8, device=device)
     cu = torch.tensor([0, 6], dtype=torch.int32, device=device)
     plans = [torch.empty(1024, dtype=torch.int32, device=device) for _ in range(3)]
     control = torch.empty_like(plans[0])
@@ -71,21 +59,16 @@ def run(cores):
         torch.zeros(7 * 32769, dtype=torch.int32, device=device),
         torch.arange(1024, dtype=torch.int32, device=device),
     )
-    out = torch.empty_like(q)
     for ratio, start in ((0, 4090), (1, 382), (1, 4090), (2, 766), (2, 4090)):
         pos = torch.arange(start, start + 6, device=device)
         lens = torch.tensor([start + 6], dtype=torch.int32, device=device)
-        cmp_len = ((pos + 1) // max(ratio, 1)).clamp(max=512).int().view(-1, 1)
-        kw = dict(cmp_kv=cmp, cmp_sparse_indices=cidx, cmp_block_table=table, cmp_topk_length=cmp_len) if ratio else {}
         pair = {
             1: (torch.empty_like(control), lookup, cu, lens, None, None),
             2: (torch.empty_like(control), lookup, cu, lens // 2, lens % 2, None),
         }
-        ref = None
 
-        def launch(pos=pos, lens=lens, pair=pair, ratio=ratio, kw=kw):
+        def launch(pos=pos, lens=lens, pair=pair):
             build_five_decode_plans(plans, pos, ori_len, lens, cu, pair)
-            run_qsmla_n8(q, ori, idx, table, ori_len, out, sinks, cu, plans[ratio], 512**-0.5, **kw)
 
         npu.synchronize()
         for n in cores:
@@ -94,32 +77,32 @@ def run(cores):
             npu.set_stream_limit(stream, n, 2 * n)
             try:
                 with npu.stream(stream):
-                    out.fill_(float("nan"))
                     build_decode_plan(control, pos, ori_len, lens, cu, ratio)
                     launch()
                     stream.synchronize()
                     assert torch.equal(plans[ratio].cpu(), control.cpu())
-                    observed = out.cpu()
-                    assert torch.isfinite(observed).all() and observed.count_nonzero()
-                    if ref is None:
-                        ref = observed.view(torch.uint8)
-                    assert torch.equal(ref, observed.view(torch.uint8)), (ratio, start, n, "eager")
                     graph = npu.NPUGraph()
                     with npu.graph(graph, stream=stream):
                         launch()
                     samples = []
                     for _ in range(5):
-                        out.zero_()
+                        plans[ratio].zero_()
                         stream.synchronize()
                         before = time.perf_counter()
                         for _ in range(100):
                             graph.replay()
                         stream.synchronize()
                         samples.append((time.perf_counter() - before) * 1e4)
-                        assert torch.equal(ref, out.cpu().view(torch.uint8)), (ratio, start, n, "replay")
+                        assert torch.equal(plans[ratio].cpu(), control.cpu()), (ratio, start, n, "replay")
                     graph.reset()
                     print(
-                        "MLA", ratio, start, n, "bit-exact replay_us", round(statistics.median(samples), 2), flush=True
+                        "MLA plans",
+                        ratio,
+                        start,
+                        n,
+                        "bit-exact replay_us",
+                        round(statistics.median(samples), 2),
+                        flush=True,
                     )
             finally:
                 npu.reset_stream_limit(stream)

@@ -97,7 +97,9 @@ def test_l20_c1_cp8_exact_match_cp1(size: int, mode: str) -> None:
 def test_partial_live_and_rows7(rows: int, live: int, ratio: int, cand: bool) -> None:
     size = 17021
     keys, pos, cu, used, res = _make_inputs(rows, live, size, ratio, residual=1, mode="clustered_ties")
-    ref_out, ref_len, ref_cand, ref_clen = reference_qli_cp1(keys, pos, cu, used, res, ratio=ratio, candidate_source=cand)
+    ref_out, ref_len, ref_cand, ref_clen = reference_qli_cp1(
+        keys, pos, cu, used, res, ratio=ratio, candidate_source=cand
+    )
     cp8_out, cp8_len, cp8_cand, cp8_clen = reference_qli_cp8_simulate(
         keys, pos, cu, used, res, ratio=ratio, candidate_source=cand, cp8_threshold=4096
     )

@@ -12,7 +12,7 @@ from ..comm import UbMemWindowContext
 from ..comm.config import DATA_OFFSET, SLOT_BYTES
 from .rejection_sampler import greedy_sample, local_winners
 from .step_staging import DraftStage
-from .verify_dsl import compile_fused_verify, compile_resolve
+from .verify_aot import compile_fused_verify, compile_resolve
 
 
 @dataclass(frozen=True, slots=True)

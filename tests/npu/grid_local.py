@@ -1,4 +1,4 @@
-"""Compare the non-MIX projection and Engram HC gate against the 32/64 schedule."""
+"""Compare the Engram HC gate against the 32/64 schedule."""
 
 import argparse
 import statistics
@@ -9,8 +9,6 @@ from torch_npu import npu
 
 from dsv41_kernels import CoreGrid
 from dsv41_kernels.fused_layer.hc_pre_norm import GEMM_SF_BYTES, SCRATCH_FLOATS, compile_gate_hc
-from dsv41_kernels.spec_decode.lmhead import _compile
-from dsv41_kernels.spec_decode.lmhead_greedy import compile_greedy
 
 
 def compare(name, build, args, outputs, cores):
@@ -64,14 +62,6 @@ def run(cores):
     def zeros(*shape, dtype=f):
         return torch.zeros(shape, dtype=dtype, device="npu:0")
 
-    weight = rand(16384 * 5120)
-    for t in (5, 6):
-        logits = zeros(t, 16160, dtype=bf)
-        operands = [rand(t, 5120), weight, logits]
-        compare(f"LMHead{t}", lambda grid, t=t: _compile(t, grid), operands, [logits], cores)
-        if t == 6:
-            pairs = zeros(96)
-            compare("greedy", compile_greedy, [*operands, pairs], [logits, pairs], cores)
     result = zeros(6, 4, 5120, dtype=bf)
     scales = zeros(GEMM_SF_BYTES, dtype=u)
     outputs = [

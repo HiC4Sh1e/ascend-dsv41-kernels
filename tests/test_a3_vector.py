@@ -10,11 +10,10 @@ VECTOR = ROOT / "ascendc/vector"
 
 def test_no_jit():
     pkg = ROOT / "src/dsv41_kernels"
-    paths = [*pkg.glob("engram/*_triton.py"), pkg / "moe/prefill.py", pkg / "moe/local_fp4.py"]
-    assert len(paths) == 6
-    for path in paths:
-        code = path.read_text()
-        assert "@triton.jit" not in code and "import triton" not in code
+    for path in pkg.rglob("*.py"):
+        code = path.read_text(encoding="utf-8")
+        for forbidden in ("cannbotdsl", "triton", "vllm", "vllm_ascend"):
+            assert forbidden not in code, path
 
 
 def test_exports(a3_library):
@@ -261,3 +260,88 @@ def test_silicon_guard(monkeypatch):
         check("\n".join(lines[:-1]))
     with pytest.raises(SystemExit):
         check("\n".join([*lines, "| 0 0 | 433 | python |"]))
+
+
+def test_resident_metadata_grid(tmp_path):
+    """Compile the device traversal with CPU counters in place of DMA and barriers."""
+    import os
+    import shlex
+    import subprocess
+
+    meta = (VECTOR / "attention/meta.asc").read_text()
+    assert "dsv41_opt41_attn_meta_kernel<<<grid," in meta
+    assert "residentGrid(workers)" in meta and "(args, workers, grid);" in meta
+    kernel = meta.split("void dsv41_opt41_attn_meta_kernel(", 1)[1].split("\n}", 1)[0]
+    source = tmp_path / "grid.cpp"
+    source.write_text(
+        """
+#include "resident.hpp"
+#include <cstdint>
+using namespace dsv41::vector;
+struct Replay { int *hits; bool *pending; };
+namespace dsv41::vector::meta {
+constexpr void execute(Replay a, int w) {
+    if (*a.pending) throw "UB reused before sync";
+    ++a.hits[w];
+    *a.pending = true;
+}
+}
+#define asc_init()
+#define asc_set_gm2ub_loop_size(a,b)
+#define asc_set_ub2gm_loop_size(a,b)
+#define asc_sync() (*args.pending = false)
+constexpr void kernel(int block_idx, """
+        + kernel
+        + """
+}
+constexpr bool check(int workers) {
+    int hits[256] = {};
+    bool pending = false;
+    const int grid = residentGrid(workers);
+    if (grid != (workers < 56 ? workers : 56)) return false;
+    for (int i = 0; i < grid; ++i) kernel(i, {hits, &pending}, workers, grid);
+    for (int w = 0; w < workers; ++w) if (hits[w] != 1) return false;
+    return !pending;
+}
+static_assert(check(45) && check(56) && check(57));
+static_assert(check(1 + 20 * 3 + 6 * 5));  // replay
+static_assert(check(1 + 20 * 3 + 4 + 1 + 6 * 5));  // with history
+static_assert(check(1 + 40 * 3 + 6 * 5));
+"""
+    )
+    compiler = shlex.split(os.getenv("CXX", "c++").replace("\\", "/"))
+    subprocess.run(
+        [*compiler, "-std=c++17", "-c", "-I", VECTOR, source, "-o", tmp_path / "grid.o"], check=True, timeout=60
+    )
+
+
+@pytest.mark.parametrize("history,workers", [(True, 96), (False, 91)])
+def test_wide_meta_launch_arguments(monkeypatch, history, workers):
+    import runpy
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+
+    from dsv41_kernels.attention import opt41_meta
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=None))
+    verify = runpy.run_path(str(VECTOR / "attention/verify.py"))
+    launch = Mock()
+    monkeypatch.setattr(opt41_meta, "_launch", launch)
+    call, outputs = verify["meta_case"](opt41_meta, history, num_packed_rows=20, device="cpu")
+    call()
+    launch.assert_called_once()
+    name, *args = launch.call_args.args
+    assert name == "opt41_attn_meta"
+    descriptors = args[24]
+    rows = args[-7]
+    assert descriptors.shape == (rows, 4) == (20, 4)
+    assert descriptors[:, 3].tolist() == ([8, 11, 15] * 7)[:20]
+    assert descriptors[:, 1:3].flatten().tolist() == [t.data_ptr() for t in outputs[-40:]]
+    requests, _, graph = args[32:35]
+    _, ring, rope, window = args[-6:-2]
+    planes = bool(window) + 3 * ring + bool(rope)
+    assert 1 + rows * 3 + requests + (requests // 8 + 1 if graph else 0) + 6 * planes == workers
+    assert descriptors.dtype == torch.int64

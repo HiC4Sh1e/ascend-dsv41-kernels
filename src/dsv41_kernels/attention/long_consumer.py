@@ -1,24 +1,14 @@
 """Project the 6-row consumer, then run folded QSLI over L20 candidates."""
-import torch
 
-from .._internal.programs import device_program
+import torch
 
 
 def compile_indexed(stride):
     if stride in (6, 32):
         from .._internal import ascendc
 
-        aot = ascendc.program(f"qkv_prelude_idx_s{stride}")
-        if aot is not None:
-            return aot
-    return _compile_indexed_dsl(stride)
-
-
-@device_program
-def _compile_indexed_dsl(stride):
-    from .qkv_prelude import compile_qkv_prelude
-
-    return compile_qkv_prelude(6, stride, False, indexed=True)
+        return ascendc.program(f"qkv_prelude_idx_s{stride}")
+    raise RuntimeError("Unsupported AscendC AOT specialization for compile_indexed")
 
 
 def project_indexed(args, stride, hidden, weights):

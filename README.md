@@ -15,7 +15,7 @@ python -m pip install build pytest ruff mypy
 python -m build --wheel
 python -m pip install --no-deps dist/ascend_dsv41_kernels-0.2.0-py3-none-any.whl
 python -I -c "import dsv41_kernels as k; print(k.check_compatibility())"
-python -m pytest tests
+python -m pytest tests --ignore=tests/npu
 ruff check src tests
 ruff format --check src tests
 ```
@@ -27,7 +27,7 @@ the unified shared library beside the package loader.
 
 ## Device setup
 
-Install the matching torch, torch-npu and CANNbotDSL distributions from
+Install the matching torch and torch-npu distributions from
 your Ascend environment. Probe with `check_compatibility(device)` before use.
 The host owns process groups, model parameters, sampling policy and graph lifetime.
 Use the same local eight-rank order and collective sequence on every rank. Create

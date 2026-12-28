@@ -1,6 +1,6 @@
 # Standalone AscendC kernels and stream quotas
 
-The [unified acceptance report](PURE_ASCENDC_UNIFIED_REPORT.md) covers the current
+The [unified acceptance report](PURE_ASCENDC_UNIFIED_REPORT.md) covers the earlier
 195 launch/ABI pairs, reproducibility, and TP8 smoke tests. Grid24 measurements
 below describe an earlier distribution.
 
@@ -35,16 +35,16 @@ The build consumes the checked-in `aot/*.asc` and `vector/*/*.asc` units. It use
 `bisheng -fPIC --npu-arch=dav-3510 -O3 -x asc` and a shared link. Python 3 emits the spec decode stream wrappers and audits device ELFs.
 Compilation needs no CannBotDSL headers or runtime. The NPU runtime is still
 required. `make check` checks dynamic symbols, ELF dependencies, device constant
-sections and JSON fingerprints for the original 156 entries in `abi.sha256`.
+sections and JSON fingerprints for the 173 entries in `abi.sha256`.
 
 | Operation | Compiled AIC counts | Specialization |
 | --- | --- | --- |
 | Draft MIX | 28, 32, 36 | T=5 |
 | Target MIX | 28, 32, 36 | T=6 plain, aux, greedy, aux + greedy |
-| Target Track F | 28, 32, 36 | Head and boundary tail, four prefetch chunks |
+| Target Track F | 28, 32, 36 | Head and boundary tail, five prefetch chunks |
 | Draft Track F | 28, 32, 36 | T=5, SWA, stride 32, boundary tail, including three layers |
 
-The 156 entries in [the C header](../ascendc/dsv41_ascendc_aot.h) each have
+The 173 entries in [the C header](../ascendc/dsv41_ascendc_aot.h) each have
 a `_v1` launch function and a `_v1_abi` function returning JSON with dtype,
 shape, stride and scalar types. A tensor passes its data pointer, followed by
 the dynamic sizes and dynamic element strides in axis order. The last
@@ -53,14 +53,19 @@ stream completion. Launches are asynchronous. C callers must check residency
 and argument layout themselves.
 
 [The Python binding](../src/dsv41_kernels/_internal/ascendc.py) checks dtype,
-rank, device, shape, stride and stream quota. Missing libraries select the
-original compiler. Missing symbols and incompatible arguments raise errors.
-Only exact matches in `track_f_variants()` use the 34-column group ABI.
-Other specializations and single-layer kernels can still require the DSL.
-Package dependencies and the full TP8 compatibility probe cover those paths.
+rank, device, shape, stride and stream quota. Missing libraries, missing symbols and
+unsupported specializations raise RuntimeError. The library has 215 launch/ABI
+pairs including the vector kernels. Track F accepts only exact matches in
+track_f_variants(). The six-row R21 single-layer path supports both SWA and
+compressed KV, strides 6 and 32, boundary and continuation.
 
-Edit native templates directly. The optional offline DSL exporter writes
-historical fixtures under `build/legacy` when run from `ascendc`.
+Edit native templates directly. Update the C header and ABI fingerprints
+together when adding an entry. TP8 initialization exchanges torch-npu IPC
+handles before capture and checks collective results before serving.
+The three vector entries in [decode setup](../ascendc/vector/setup/decode.asc)
+initialize the local TP8 window, compute the HC image mask and narrow source
+indices. Ordinary C1/C2 publication disables UB publication. Only the explicit
+short L20 specialization enables it.
 
 ```sh
 mkdir -p build
@@ -128,22 +133,17 @@ The default Makefile always builds the exact 24 checked-in units.
 
 Use isolated NPU devices, a free rendezvous port and a TP8 network interface
 configured for HCCL and Gloo. Set `ROUND1_SO` to the absolute path of the
-frozen Round 1 library. Omitting `--gold-library` selects a local 32-core
-DSL reference. Run the reference on hardware with at least
+frozen Round 1 library. Run the reference on hardware with at least
 32/64 cores. Add 36 to the quota list only on a verified 36/72 device.
 
 ```sh
 mkdir -p build
-git show ebcaa04:src/dsv41_kernels/spec_decode/lmhead_mix.py > build/lmhead_ref.py
-git show ebcaa04:src/dsv41_kernels/spec_decode/markov.py > build/markov_ref.py
-TRITON_INTERPRET=1 python3 tests/npu/grid_mla.py --plans-only
-python3 tests/npu/aot_mix.py --reference build/lmhead_ref.py --cores 28 32
+python3 tests/npu/grid_mla.py --plans-only
+python3 tests/npu/aot_mix.py --reference "$ROUND1_SO" --cores 28 32
 python3 tests/npu/grid_local.py --cores 32 28
-python3 tests/npu/grid_mla.py --cores 32 28
-python3 tests/npu/grid_consumer.py --cores 32 28
 torchrun --standalone --nproc_per_node=8 tests/npu/grid_collectives.py
 torchrun --standalone --nproc_per_node=8 tests/npu/grid_context.py
-torchrun --standalone --nproc_per_node=8 tests/npu/grid_markov.py --reference build/markov_ref.py
+torchrun --standalone --nproc_per_node=8 tests/npu/grid_markov.py
 torchrun --standalone --nproc_per_node=8 tests/npu/aot_track_f.py --grids 32 28 --gold-library "$ROUND1_SO"
 torchrun --standalone --nproc_per_node=8 tests/npu/grid_fp4.py --grids 32 28
 ```

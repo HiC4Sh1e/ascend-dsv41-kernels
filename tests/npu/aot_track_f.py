@@ -5,7 +5,6 @@ import ctypes
 import statistics
 import time
 from contextlib import contextmanager
-from dataclasses import replace
 from types import SimpleNamespace as Bundle
 from unittest.mock import patch
 
@@ -353,15 +352,12 @@ def run_case(spec, name, ctx, control, options, reference):
                     print("rank_max_us", name, n, timings, flush=True)
         return
 
-    if reference is None:
-        programs = [("DSL32", 32, group_compose._compile_group_dsl(spec))]
-    else:
+    programs = []
+    if reference is not None:
         with patch.object(ascendc, "_library", return_value=reference):
             original = ascendc.program.__wrapped__(name, CoreGrid(32, 64))
         programs = [("R1", 32, original)]
     programs.extend((f"AOT{n}", n, None) for n in options.grids)
-    if options.compare_prefetch and name == "track_f_head":
-        programs.append(("DSL5", 32, group_compose._compile_group_dsl(replace(spec, qkv_preload_chunks=5))))
     gold = {}
     for label, n, program in programs:
         with limited_stream(n) as stream:
@@ -435,11 +431,10 @@ def run_case(spec, name, ctx, control, options, reference):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--compare-prefetch", action="store_true")
     parser.add_argument(
         "--interleave", action="store_true", help="ABBA comparison with --gold-library on every requested grid"
     )
-    parser.add_argument("--gold-library", help="Frozen AOT library with matching grid variants")
+    parser.add_argument("--gold-library", required=True, help="Frozen AOT library with matching grid variants")
     parser.add_argument("--grids", type=int, nargs="+", choices=[28, 32, 36], default=[32, 28])
     parser.add_argument("--layers", type=int, choices=[1, 2, 3], default=3)
     parser.add_argument("--case", choices=["head", "tail", "draft", "m1_20l"])
@@ -458,7 +453,7 @@ if __name__ == "__main__":
         win = UbMemWindowContext.create(dist.group.WORLD, group, dist.get_rank())
         assert win is not None
         try:
-            reference = ctypes.CDLL(options.gold_library) if options.gold_library else None
+            reference = ctypes.CDLL(options.gold_library)
             for spec, name in group_compose.track_f_variants().items():
                 if name == "track_f_m1_20l" and not options.interleave:
                     continue

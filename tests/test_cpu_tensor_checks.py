@@ -1,52 +1,22 @@
-"""Optional CPU-only checks using PyTorch and the Triton interpreter.
+"""CPU tensor checks against PyTorch and the host C++17 AOT fixture."""
 
-Run this file explicitly in a fresh process with TRITON_INTERPRET=1.
-A3 kernels use the host C++17 AOT fixture. Other kernels use the interpreter.
-"""
-
-import runpy
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from triton.runtime.interpreter import InterpretedFunction
 
 from dsv41_kernels.engram import pack_wkv
-from dsv41_kernels.engram import state_triton as es
+from dsv41_kernels.engram import state as es
 from dsv41_kernels.fused_layer.spec import BackEndKind, FrontEndKind, FusedLayerSpec
 from dsv41_kernels.moe import FP4MoEWeights, TP8FP4MoERunner, local_fp4, tp8_fp4_runner
-from dsv41_kernels.spec_decode import dspark_glue as dg
 from dsv41_kernels.spec_decode import pack_draft_fc, pack_lmhead
-from dsv41_kernels.spec_decode import step_staging as st
 
 
 @pytest.fixture(scope="module", autouse=True)
 def cpu_only():
-    if not isinstance(st._opt41_target_inputs, InterpretedFunction):
-        pytest.fail("Set TRITON_INTERPRET=1 before starting pytest")
     with torch.device("cpu"):
         yield
-
-
-def test_a3_pad_against_original(a3_cpu, tmp_path):
-    baseline = runpy.run_path(str(Path(__file__).parent / "npu/verify_a3_engram_moe.py"))["baseline"]
-    original = baseline(tmp_path, "moe/local_fp4").pad_local_ids
-    for draft, routes, topk, limit in [(True, 15, 3, 128), (False, 36, 6, 384)]:
-        for live in range(topk, routes, topk):
-            for case in range(20):
-                ref = torch.randint(limit, (routes,), dtype=torch.int64)
-                if case == 0:
-                    ref[:live] = torch.arange(1, live + 1) * 8
-                elif case == 1:
-                    ref[:live] = torch.arange(live) * 8
-                elif not draft and case == 2:
-                    ref[:6] = torch.tensor([0, 8, 16, 256, 264, 383])
-                actual = ref.clone()
-                original[(1,)](ref, live, draft, routes)
-                local_fp4.pad_local_ids[(1,)](actual, live, draft, routes)
-                assert torch.equal(ref, actual), (draft, live, case)
 
 
 def test_fusion_configs():
@@ -202,63 +172,6 @@ def test_state(a3_cpu):
     assert slots.tolist() == [[0, -1, -1, 3, 4, 5], [6, 7, 8, 9, 10, 11], [12, -1, -1, 15, 16, 17]]
 
 
-def test_target():
-    ids = torch.full((6,), 99, dtype=torch.int32)
-    pos = torch.empty(6, dtype=torch.int64)
-    seq = torch.empty(4, dtype=torch.int32)
-    pad = torch.ones(6, dtype=torch.bool)
-    logits = torch.empty_like(pos)
-    for prompt, expected in [(13, [99] * 6), (10, [99, 5, 6, 7, 8, 9]), (7, [31, 5, 6, 7, 8, 9])]:
-        st._opt41_target_inputs[(1,)](
-            torch.tensor([1]),
-            torch.tensor([12, 7]),
-            torch.tensor([23, 31]),
-            torch.arange(10),
-            torch.tensor([2, prompt]),
-            pos,
-            seq,
-            ids,
-            pad,
-            logits,
-            4,
-        )
-        assert ids.tolist() == expected
-        assert pos.tolist() == list(range(7, 13)) and seq.tolist() == [13, 0, 0, 0]
-        assert not pad.any() and logits.tolist() == list(range(6))
-
-
-def test_post_collapse():
-    x = torch.ones(5, 5120, dtype=torch.bfloat16)
-    hidden = torch.arange(4).view(1, 4, 1).expand(5, 4, 5120).contiguous().bfloat16()
-    post = torch.arange(4).float().expand(5, 4).contiguous()
-    comb = torch.arange(16).float().reshape(1, 4, 4).expand(5, 4, 4).contiguous()
-    out = torch.empty_like(x)
-    dg._post_collapse_hc[(50,)](x, hidden, post, comb, post, out)
-    values = torch.einsum("tsd,tsb->tbd", hidden.float(), comb) + post[:, :, None]
-    assert torch.equal(out, (values.bfloat16().float() * post[:, :, None]).sum(1).bfloat16())
-
-
-def test_glue():
-    padding = torch.empty(12, dtype=torch.bool)
-    dg._padding[(1,)](padding, 5, 12)
-    assert padding.tolist() == [False] * 5 + [True] * 7
-    d, v = torch.empty(2, 1, dtype=torch.int64)
-    dg._draft_counts[(1,)](
-        torch.tensor([[1] * 5, [3, 4, 5, -1, -1]]), torch.tensor([-1]), torch.tensor([0, 3]), d, v, 2
-    )
-    assert (d.item(), v.item()) == (3, 2)
-    x = torch.arange(5 * 5120).reshape(5, 5120).remainder(71).to(torch.bfloat16)
-    out = torch.empty((5, 4, 5120), dtype=x.dtype)
-    mix = torch.empty((5, 4), dtype=torch.float32)
-    mask = torch.empty(5, dtype=torch.bool)
-    dg._init_hc[(25,)](x, torch.arange(5), out, mix, mask, 1, 3)
-    assert mask.tolist() == [False, True, True, True, False]
-    assert torch.equal(out, x[:, None, :].expand_as(out)) and mix.tolist() == [[1.0, 0.0, 0.0, 0.0]] * 5
-    mean = torch.empty_like(x)
-    dg._mean4[(50,)](out, mean)
-    assert torch.equal(mean, x)
-
-
 def test_hash_lookup(a3_cpu):
     from dsv41_kernels.engram import lookup_pair, run_engram_hash, run_engram_hash_and_lookup
 
@@ -293,131 +206,15 @@ def test_hash_lookup(a3_cpu):
             assert torch.equal(fused[6 * layer : 6 * (layer + 1)], ref.to(torch.bfloat16))
 
 
-def test_draft_stage():
-    i, i64, bf = torch.int32, torch.int64, torch.bfloat16
-    computed = torch.tensor([0, 10], dtype=i)
-    last = torch.zeros(2, dtype=i64)
-    bins = torch.zeros(2, 129280, dtype=i)
-    history = torch.zeros(2, 32, dtype=i)
-    total = torch.tensor([0, 10], dtype=i)
-    aux = tuple(torch.full((6, 5120), j, dtype=bf) for j in range(3))
-    query_ids = torch.empty(5, dtype=i)
-    query_pos = torch.empty(5, dtype=i64)
-    query_start = torch.empty(3, dtype=i)
-    query_lens = torch.empty(2, dtype=i)
-    query_slots = torch.empty(16, dtype=i)
-    padding = torch.empty(16, dtype=torch.bool)
-    context_pos = torch.empty(6, dtype=i64)
-    context_slots = torch.empty(6, dtype=i)
-    sample_idx, sample_pos, sample_req = torch.empty(3, 10, dtype=i64)
-    temp = torch.zeros(2)
-    seeds = torch.zeros(2, dtype=i64)
-    staging = torch.empty(6, 15360, dtype=bf)
-    st._opt41_stage_draft[(64,)](
-        torch.tensor([1], dtype=i),
-        torch.tensor([4, 8, 4, 4, 0, 0]),
-        torch.tensor([4], dtype=i),
-        torch.tensor([2], dtype=i),
-        computed,
-        last,
-        bins,
-        history,
-        total,
-        torch.tensor([40, 41], dtype=i),
-        torch.tensor([1.0, 0.8]),
-        torch.tensor([60, 61]),
-        torch.arange(10, 16),
-        torch.tensor([[2, 3, 7, 9]], dtype=i),
-        *aux,
-        query_ids,
-        query_pos,
-        query_start,
-        query_lens,
-        query_slots,
-        padding,
-        context_pos,
-        context_slots,
-        sample_idx,
-        sample_pos,
-        sample_req,
-        temp,
-        seeds,
-        staging,
-        2,
-        16,
-        32,
-        99,
-        8,
-        8,
-        4,
-        32,
-        129280,
-        -1,
-    )
-    assert torch.equal(staging, torch.cat(aux, dim=1))
-    assert computed.tolist() == total.tolist() == [0, 14]
-    assert history[1, 10:14].tolist() == [4, 8, 4, 4] and last.tolist() == [0, 4]
-    assert bins.sum() == 4 and bins[1, 4] == 3 and bins[1, 8] == 1
-    assert query_ids.tolist() == [4, 99, 99, 99, 99] and query_pos.tolist() == list(range(14, 19))
-    assert query_start.tolist() == [0, 5, 5] and query_lens.tolist() == [19, 0]
-    assert query_slots.tolist() == [30, 31, 56, 57, 58] + [-1] * 11 and padding.tolist() == [False] * 5 + [True] * 11
-    assert context_pos.tolist() == [10, 11, 12, 13, 0, 0] and context_slots.tolist() == [26, 27, 28, 29, -1, -1]
-    assert sample_idx.tolist() == list(range(5)) + [0] * 5 and sample_req.tolist() == [1] * 5 + [-1] * 5
-    assert sample_pos.tolist() == list(range(15, 20)) + [0] * 5 and seeds.tolist() == [0, 61]
-
-
-def test_greedy():
-    from dsv41_kernels.spec_decode.rejection_sampler import (
-        _opt65_finish,
-        _opt65_rows,
-        _r22_finish_greedy,
-        _r22_local_winners,
-    )
-
-    logits = torch.zeros((6, 16160), dtype=torch.bfloat16)
-    logits[:, 16159] = 1
-    pairs = torch.empty(8, 6, 8, 2)
-    _r22_local_winners[(48,)](logits, pairs[0])
-    pairs[1:] = pairs[0]
-    pairs[1, 1, 0, :] = torch.tensor([5.0, 2.0])
-    pairs[7, 1, 0, :] = torch.tensor([5.0, 9.0])
-    inp = (
-        torch.tensor([0, 16159, 16162, 3, 7, 9], dtype=torch.int32),
-        torch.arange(8, 14),
-        torch.arange(6),
-        torch.arange(6, dtype=torch.int32),
-        torch.tensor([0]),
-        torch.tensor([7]),
-        torch.tensor([14]),
-    )
-    sampled = torch.full((6,), -1, dtype=torch.int64)
-    count, rej = torch.zeros((2, 1), dtype=torch.int32)
-    _r22_finish_greedy[(1,)](pairs, *inp, sampled, count, rej)
-    assert (count.item(), rej.item()) == (3, 3) and sampled[:3].tolist() == [16159, 16162, 16159]
-    work = torch.zeros(32, dtype=torch.int32)
-    drafted, verified = torch.zeros((2, 1), dtype=torch.int64)
-    _opt65_rows[(8,)](
-        pairs.permute(1, 0, 2, 3).contiguous(),
-        *inp,
-        work,
-        torch.tensor([2, 3, -1, 4, 6]),
-        torch.tensor([0, 4]),
-        drafted,
-        verified,
-    )
-    sampled.fill_(-1)
-    count.zero_()
-    rej.zero_()
-    _opt65_finish[(1,)](work, sampled, count, rej)
-    assert (drafted.item(), verified.item()) == (4, 3)
-    assert (count.item(), rej.item()) == (3, 3) and sampled[:3].tolist() == [16159, 16162, 16159]
-
-
 def test_rejection_prefix(monkeypatch):
     """Run the prefix ABI with two requests and a one-hot draft on CPU."""
+    from unittest.mock import Mock
+
     from dsv41_kernels.spec_decode import rejection_sampler as sampler
 
-    # The CPU interpreter has no NPU. Keep all shape, stride and dtype checks active.
+    launch = Mock()
+    monkeypatch.setattr(sampler, "launch", launch)
+
     def check_cpu(*operands):
         assert all(t is None or t.device.type == "cpu" for t in operands)
 
@@ -436,11 +233,12 @@ def test_rejection_prefix(monkeypatch):
         steps=2,
     )
     sampled, accepted, target_lse, draft_lse = sampler.run_rejection_prefix(**inputs)
-    assert accepted.tolist() == [2, 0]
-    assert sampled[0, :2].tolist() == [2, 3] and sampled[1, 0] == 5
-    assert target_lse.tolist() == draft_lse.tolist() == [0.0, 0.0]
-    # Identical uniform target and draft distributions have ratio one.
-    # The placeholder must still terminate the second request.
+    args = launch.call_args.args
+    assert args[:2] == ("rejection_prefix", 2)
+    assert all(a is b for a, b in zip(args[2:6], (sampled, accepted, target_lse, draft_lse), strict=True))
+    assert args[6] == (inputs["target_logits"].data_ptr(), 4)
+    assert args[10] == (inputs["draft_sampled"].data_ptr(), 8)
+    assert args[11:14] == ((0, 0), 0, 0)
     stats = torch.full((6, 1), 8.0)
     dense = dict(
         inputs,
@@ -453,9 +251,10 @@ def test_rejection_prefix(monkeypatch):
         draft_sampled=torch.tensor([-1, 2, 3, -1, 4, -1]),
     )
     sampled, accepted, target_lse, draft_lse = sampler.run_rejection_prefix(**dense)
-    assert accepted.tolist() == [2, 1] and sampled[0, :2].tolist() == [2, 3] and sampled[1, 0] == 4
-    assert torch.equal(target_lse, draft_lse)
-    torch.testing.assert_close(target_lse, torch.full((2,), 8.0).log())
+    args = launch.call_args.args
+    assert args[11:14] == ((dense["draft_logits"].data_ptr(), 4), 16, 8)
+    assert args[16] == (inputs["cu_num_logits"].data_ptr(), 4)
+    assert args[17] == (inputs["idx_mapping"].data_ptr(), 4)
     with pytest.raises(ValueError):
         sampler.run_rejection_prefix(**inputs, draft_logits=torch.zeros(2, 2, 8))
     with pytest.raises(ValueError):

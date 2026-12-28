@@ -7,7 +7,7 @@ import torch
 from .._internal.checks import check_device, check_tensor
 from .._internal.vector import launch
 from ..comm import UbMemWindowContext
-from .hash_triton import _check_hash_inputs, _history
+from .hash import _check_hash_inputs, _history
 
 
 def _tables(ref, w0, s0, w1, s1, lo0, lo1, head):

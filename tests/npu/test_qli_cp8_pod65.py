@@ -4,14 +4,14 @@
 from __future__ import annotations
 
 import argparse
-from datetime import timedelta
 import os
 import statistics
 import time
+from datetime import timedelta
+from functools import partial
 
 import torch
 import torch.distributed as dist
-import torch_npu
 from torch_npu import npu
 
 from dsv41_kernels._internal.core_grid import CoreGrid
@@ -31,11 +31,14 @@ def _read_epoch(window: torch.Tensor) -> int:
     return int(window[EPOCH_OFFSET : EPOCH_OFFSET + 8].view(torch.uint64).cpu().item())
 
 
-def _try_cann_qli_reference(q, sf, w, key, scales, table, pos, cu, used, residual, *, ratio: int, candidate_source: bool):
+def _try_cann_qli_reference(
+    q, sf, w, key, scales, table, pos, cu, used, residual, *, ratio: int, candidate_source: bool
+):
     try:
         from vllm_ascend.ops import packaged_attention as ops
         from vllm_ascend.ops.triton.prepare_indexer_indices import prepare_indexer_indices
         from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
         init_device_properties_triton()
     except Exception:
         return None
@@ -96,14 +99,19 @@ def _try_cann_qli_reference(q, sf, w, key, scales, table, pos, cu, used, residua
         indices, _, cand_out, cand_len = launch_raw()
         out_len = torch.empty((rows, 1), dtype=torch.int32, device=q.device)
         sel = prepare_indexer_indices(indices.squeeze(1), pos, ratio, lengths_output=out_len)
-        return sel, out_len.view(rows), (cand_out.squeeze(1) if candidate_source else None), (
-            cand_len.view(rows) if candidate_source else None
+        return (
+            sel,
+            out_len.view(rows),
+            (cand_out.squeeze(1) if candidate_source else None),
+            (cand_len.view(rows) if candidate_source else None),
         )
 
     return launch_raw, launch_full
 
 
-def _bench_graph(stream, launch_fn, cpu_group, *, warmup: int = 20, iters: int = 200, repeats: int = 5) -> tuple[float, float]:
+def _bench_graph(
+    stream, launch_fn, cpu_group, *, warmup: int = 20, iters: int = 200, repeats: int = 5
+) -> tuple[float, float]:
     """Return (host_us, event_dev_us) per graph replay."""
     with npu.stream(stream):
         for _ in range(warmup):
@@ -207,7 +215,8 @@ def run_suite(args: argparse.Namespace) -> None:
             if rank == 0:
                 print(f"\n================ GRID {grid.num_aic} AIC / {grid.num_aiv} AIV ================", flush=True)
                 print(
-                    f"{'Len':>7} | {'Layer':<11} | {'CANN_raw':>8} | {'CANN+srt':>8} | {'CP8_dev':>8} | {'Spd(srt)':>8} | {'Parity':<22}",
+                    f"{'Len':>7} | {'Layer':<11} | {'CANN_raw':>8} | {'CANN+srt':>8} | "
+                    f"{'CP8_dev':>8} | {'Spd(srt)':>8} | {'Parity':<22}",
                     flush=True,
                 )
                 print("-" * 92, flush=True)
@@ -224,24 +233,6 @@ def run_suite(args: argparse.Namespace) -> None:
                             inputs = _make_npu_layer_inputs(rows, seq_len, ratio, device, seed=2026 + seq_len + ratio)
                             q, sf, w, key, scales, table, pos, cu, used, residual = inputs
                             cann_pair = _try_cann_qli_reference(
-                                q, sf, w, key, scales, table, pos, cu, used, residual, ratio=ratio, candidate_source=is_cand
-                            )
-                            with npu.stream(default_stream):
-                                ref_out, ref_len, ref_cand, ref_clen = cann_pair[1]()
-                                default_stream.synchronize()
-                            _, raw_dev = _bench_graph(default_stream, cann_pair[0], cpu_group, warmup=10, iters=args.iters)
-                            _, full_dev = _bench_graph(default_stream, cann_pair[1], cpu_group, warmup=10, iters=args.iters)
-                            golden_cache[cache_key] = (inputs, ref_out, ref_len, ref_cand, ref_clen, raw_dev, full_dev)
-
-                        inputs, ref_out, ref_len, ref_cand, ref_clen, raw_dev, full_dev = golden_cache[cache_key]
-                        q, sf, w, key, scales, table, pos, cu, used, residual = inputs
-                        out_cp8 = torch.full((rows, TOKEN_TOPK), -9, dtype=torch.int32, device=device)
-                        len_cp8 = torch.zeros((rows,), dtype=torch.int32, device=device)
-                        cand_cp8 = torch.full((rows, CANDIDATE_TOPK_BLOCKS), -9, dtype=torch.int32, device=device)
-                        clen_cp8 = torch.zeros((rows,), dtype=torch.int32, device=device)
-
-                        def launch_cp8():
-                            run_qli_cp8(
                                 q,
                                 sf,
                                 w,
@@ -252,19 +243,52 @@ def run_suite(args: argparse.Namespace) -> None:
                                 cu,
                                 used,
                                 residual,
-                                ws,
-                                out_cp8,
-                                len_cp8,
                                 ratio=ratio,
                                 candidate_source=is_cand,
-                                cand_out=cand_cp8 if is_cand else None,
-                                cand_lengths=clen_cp8 if is_cand else None,
-                                ubmem_window=runtime.window,
-                                rank=rank,
-                                cp8_enabled=True,
-                                cp8_threshold=thresh,
-                                grid=grid,
                             )
+                            with npu.stream(default_stream):
+                                ref_out, ref_len, ref_cand, ref_clen = cann_pair[1]()
+                                default_stream.synchronize()
+                            _, raw_dev = _bench_graph(
+                                default_stream, cann_pair[0], cpu_group, warmup=10, iters=args.iters
+                            )
+                            _, full_dev = _bench_graph(
+                                default_stream, cann_pair[1], cpu_group, warmup=10, iters=args.iters
+                            )
+                            golden_cache[cache_key] = (inputs, ref_out, ref_len, ref_cand, ref_clen, raw_dev, full_dev)
+
+                        inputs, ref_out, ref_len, ref_cand, ref_clen, raw_dev, full_dev = golden_cache[cache_key]
+                        q, sf, w, key, scales, table, pos, cu, used, residual = inputs
+                        out_cp8 = torch.full((rows, TOKEN_TOPK), -9, dtype=torch.int32, device=device)
+                        len_cp8 = torch.zeros((rows,), dtype=torch.int32, device=device)
+                        cand_cp8 = torch.full((rows, CANDIDATE_TOPK_BLOCKS), -9, dtype=torch.int32, device=device)
+                        clen_cp8 = torch.zeros((rows,), dtype=torch.int32, device=device)
+
+                        launch_cp8 = partial(
+                            run_qli_cp8,
+                            q,
+                            sf,
+                            w,
+                            key,
+                            scales,
+                            table,
+                            pos,
+                            cu,
+                            used,
+                            residual,
+                            ws,
+                            out_cp8,
+                            len_cp8,
+                            ratio=ratio,
+                            candidate_source=is_cand,
+                            cand_out=cand_cp8 if is_cand else None,
+                            cand_lengths=clen_cp8 if is_cand else None,
+                            ubmem_window=runtime.window,
+                            rank=rank,
+                            cp8_enabled=True,
+                            cp8_threshold=thresh,
+                            grid=grid,
+                        )
 
                         epoch_before = _read_epoch(runtime.window)
                         with npu.stream(stream):
@@ -301,7 +325,8 @@ def run_suite(args: argparse.Namespace) -> None:
                         layer_results[name] = (raw_dev, full_dev, cp8_dev)
                         if rank == 0:
                             print(
-                                f"{seq_len:>7} | {name:<11} | {raw_dev:>8.2f} | {full_dev:>8.2f} | {cp8_dev:>8.2f} | {sp:>7.2f}x | {parity_str:<22}",
+                                f"{seq_len:>7} | {name:<11} | {raw_dev:>8.2f} | {full_dev:>8.2f} | "
+                                f"{cp8_dev:>8.2f} | {sp:>7.2f}x | {parity_str:<22}",
                                 flush=True,
                             )
 
@@ -312,7 +337,8 @@ def run_suite(args: argparse.Namespace) -> None:
                         tot_full = 3.0 * c2_full + l20_full
                         tot_cp8 = 3.0 * c2_cp8 + l20_cp8
                         print(
-                            f"{seq_len:>7} | {'4L TOTAL':<11} | {tot_raw:>8.2f} | {tot_full:>8.2f} | {tot_cp8:>8.2f} | {tot_full/tot_cp8:>7.2f}x | saved={tot_full-tot_cp8:.1f} us",
+                            f"{seq_len:>7} | {'4L TOTAL':<11} | {tot_raw:>8.2f} | {tot_full:>8.2f} | "
+                            f"{tot_cp8:>8.2f} | {tot_full / tot_cp8:>7.2f}x | saved={tot_full - tot_cp8:.1f} us",
                             flush=True,
                         )
             finally:

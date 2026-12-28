@@ -10,8 +10,8 @@ from torch.nn import functional as F
 from .._internal.checks import check_device, check_tensor
 from .._internal.core_grid import stream_grid
 from .._internal.scratch import ScratchPool
-from ..comm import UbMemWindowContext, wait_for_ubmem_producer
-from ..fused_layer.spec import BackEndKind, FrontEndKind, FusedLayerSpec, MHCInputs, MHCOutputs
+from ..comm import UbMemWindowContext
+from ..fused_layer.spec import MHCInputs, MHCOutputs
 from .config import FP4MoEConfig
 from .fp4_moe import (
     DEDUP_META_I32,
@@ -152,8 +152,13 @@ class TP8FP4MoERunner:
 
         grid = stream_grid(npu.current_stream())
         compiling_graph = npu.is_current_stream_capturing()
-        if (tokens > TARGET_TOKENS and not self.draft and self.config.slices == 4
-                and not compiling_graph and (tokens > 256 or grid.num_aic < 32)):
+        if (
+            tokens > TARGET_TOKENS
+            and not self.draft
+            and self.config.slices == 4
+            and not compiling_graph
+            and (tokens > 256 or grid.num_aic < 32)
+        ):
             from .prefill import run_prefill
 
             return run_prefill(hidden_states, topk_ids, topk_weights, weights, routed_scaling_factor, grid.num_aic)
@@ -229,139 +234,5 @@ class TP8FP4MoERunner:
         capture: Hashable | None = None,
         packed_activation: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Run local packed experts and TP8 reduce, or the fused W4B mHC tail."""
-        t, experts, routes = (5, 128, 15) if self.draft else (6, 384, 36)
-        if (hidden_states.shape, hidden_states.dtype) != ((t, H), torch.bfloat16):
-            raise ValueError("FP4 expert input must be BF16 [T, 5120]")
-        if ubmem_ctx.world_size != 8:
-            raise ValueError("FP4 expert runner requires the TP8 Push-40 wire path")
-        if mhc_mode not in (-1, 0, 2) or (mhc_mode >= 0 and (mhc_inputs is None or mhc_outputs is None)):
-            raise ValueError("The selected mHC tail requires explicit input and output buffers")
-        if (
-            weights.shared_up is None
-            or weights.shared_up_scale is None
-            or weights.shared_down is None
-            or weights.shared_down_scale is None
-            or weights.gate is None
-            or weights.text_bias is None
-            or weights.visual_bias is None
-            or weights.image_mask is None
-        ):
-            raise ValueError("Fused FP4 decode requires shared expert planes, gate, biases and mask")
-        grid = stream_grid(torch.npu.current_stream())
-        if packed_activation is None:
-            import torch_npu
-
-            packed_activation = torch_npu.npu_dynamic_mx_quant(
-                hidden_states,
-                dst_type=torch.float8_e4m3fn,
-                scale_alg=0 if self.draft else 1,
-            )
-        x, scale = packed_activation
-        device = hidden_states.device
-        U, B, F = torch.uint8, torch.bfloat16, torch.float32
-        slices = self.config.slices
-
-        def scratch(name: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            return self.scratch.empty(name, shape, device=device, dtype=dtype, capture=capture)
-
-        output = torch.empty_like(hidden_states)
-        local_arguments = (
-            scratch("route_ids", (routes,), torch.int64),
-            x.view(U).view(t, H),
-            scale.view(U).view(t, H // 32),
-            scratch("fp4_activation", (t * slices, H // 2), U),
-            scratch("fp4_scale", (t * slices, H // 32), U),
-            weights.w13,
-            weights.s13,
-            scratch("up_partial", (routes * t * slices, N_UP), B),
-            scratch("down_activation", (routes * 16, KP // 2), U),
-            scratch("down_scale", (routes * 16, 32), U),
-            weights.w2,
-            weights.s2,
-            scratch("down_partial", (4 * t, H), B),
-            scratch("probability", (routes,), F),
-            weights.shared_up,
-            weights.shared_up_scale,
-            scratch("shared_partial", (4 * t, N_UP), F),
-            scratch("shared_down_activation", (t, KP), U),
-            scratch("shared_down_scale", (t, KP // 32), U),
-            weights.shared_down,
-            weights.shared_down_scale,
-            scratch("shared", (t, H), B),
-            scratch("dedup", (DEDUP_META_I32,), torch.int32),
-            output,
-            hidden_states,
-            weights.gate,
-            scratch("logits", (t, 8 * experts), F),
-            weights.text_bias,
-            weights.visual_bias,
-            weights.image_mask.view(U),
-            weights.multiplier,
-        )
-        wait_for_ubmem_producer()
-        from ..fused_layer.w4b import compile_w4b_standalone
-
-        if mhc_mode == -1:
-            residual = scratch("unused_residual", (t, 4, H), B)
-            mixes = scratch("unused_mixes", (t, 4), F)
-            comb = scratch("unused_comb", (t, 4, 4), F)
-            mhc_inputs = MHCInputs(
-                residual,
-                mixes,
-                mixes,
-                comb,
-                scratch("unused_projection", (24, 4 * H), F),
-                scratch("unused_scale", (3,), F),
-                scratch("unused_base", (24,), F),
-                scratch("unused_gamma", (H,), B),
-                0.0,
-                0.0,
-            )
-            mhc_outputs = MHCOutputs(
-                residual,
-                mixes,
-                mixes,
-                comb,
-                output,
-                scratch("unused_fp8", (t, H), torch.float8_e4m3fn),
-                scratch("unused_gsf", (80 * t * 2,), U),
-            )
-        assert mhc_inputs is not None and mhc_outputs is not None
-
-        scale_stride = mhc_outputs.fp8_scale.numel() // (H // 32) if mhc_mode == 2 else t
-        spec = FusedLayerSpec(
-            t,
-            FrontEndKind.NONE,
-            BackEndKind.W4A_N1_FULL,
-            self.draft,
-            quant_mode=0 if self.draft else 1,
-            projection_stride=t,
-            w4b_mhc_mode=mhc_mode,
-            w4b_gsf_stride=scale_stride,
-            fp4_moe=self.config,
-        )
-        compile_w4b_standalone(spec, grid)(
-            *local_arguments,
-            ubmem_ctx.window,
-            ubmem_ctx.rank,
-            mhc_inputs.residual,
-            mhc_inputs.pre,
-            mhc_inputs.post,
-            mhc_inputs.comb,
-            mhc_inputs.projection,
-            mhc_inputs.scale,
-            mhc_inputs.base,
-            mhc_inputs.gamma,
-            scratch("mhc", (8000,), F),
-            mhc_outputs.residual,
-            mhc_outputs.pre,
-            mhc_outputs.post,
-            mhc_outputs.comb,
-            mhc_outputs.hidden,
-            mhc_outputs.fp8,
-            mhc_outputs.fp8_scale,
-            mhc_inputs.norm_eps,
-            mhc_inputs.hc_eps,
-        )
-        return mhc_outputs.hidden
+        """Standalone Push-40 is unavailable outside the fused decoder."""
+        raise RuntimeError("No standalone AscendC AOT entry for TP8 W4B")

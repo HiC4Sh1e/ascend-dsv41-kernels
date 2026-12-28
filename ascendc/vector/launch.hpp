@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstdint>
+#include "resident.hpp"
 
 #ifdef DSV41_HOST_TEST
 #define __simt_callee__
@@ -87,18 +88,19 @@ __aicore__ __forceinline__ void columns(Op op, int row) {
 
 #ifndef DSV41_HOST_TEST
 template<class Op>
-__vector__ __global__ __aicore__ __schedmode__(1) void execute(Op op, int blocks) {
-    // Resident scheduling requires the grid to fit the 64 AIVs on 950DT.
-    for (int i = block_idx; i < blocks; i += 64) op.run(i);
+__vector__ __global__ __aicore__ __schedmode__(1) void execute(Op op, int blocks, int grid) {
+    for (int i = block_idx; i < blocks; i += grid) op.run(i);
 }
 #endif
 
 template<class Op>
 inline void launch(Op op, int blocks, void* stream) {
+    const int grid = residentGrid(blocks);
 #ifdef DSV41_HOST_TEST
-    for (int block = 0; block < blocks; ++block) op.run(block);
+    for (int block = 0; block < grid; ++block)
+        for (int i = block; i < blocks; i += grid) op.run(i);
 #else
-    execute<Op><<<(blocks < 64 ? blocks : 64), 0, static_cast<aclrtStream>(stream)>>>(op, blocks);
+    execute<Op><<<grid, 0, static_cast<aclrtStream>(stream)>>>(op, blocks, grid);
 #endif
 }
 } // namespace dsv41::vector

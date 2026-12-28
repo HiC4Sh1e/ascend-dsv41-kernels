@@ -1,4 +1,4 @@
-"""Six-layer TP8 regression. Run with torchrun --standalone --nproc-per-node=8."""
+"""Single-layer TP8 regression. Run with torchrun --standalone --nproc-per-node=8."""
 
 import argparse
 import ctypes
@@ -17,6 +17,11 @@ from dsv41_kernels.comm import UbMemWindowContext
 
 LAYERS = (
     "layer_l0_swa_bnd",
+    "layer_l0_swa_bnd_s32",
+    "layer_r21_mla_bnd_s6",
+    "layer_r21_mla_bnd_s32",
+    "layer_r21_mla_cont_s6",
+    "layer_r21_mla_cont_s32",
     "layer_l1_swa_s6",
     "layer_l1_swa_s32",
     "layer_mla_only_bnd",
@@ -166,7 +171,7 @@ def fixture(name, abi, win, layout):
         weights=a[41],
         shared=a[58],
     )
-    if name.endswith("_bnd"):
+    if "_bnd" in name:
         outputs["moe"] = a[59]
     else:
         outputs.update(
@@ -176,7 +181,7 @@ def fixture(name, abi, win, layout):
                 strict=True,
             )
         )
-    if swa or short:
+    if "mla_only" not in name:
         for start in (k, k + 2, k + 6):
             mx(a[start], a[start + 1])
         a[k + 4].fill_(1)

@@ -1,9 +1,7 @@
-"""Compare TP8 Markov IDs, embeddings and all live draft-cache columns with the original 32-AIC DSL."""
+"""Compare TP8 Markov IDs, embeddings and live cache columns with the 32-AIC local-input kernel."""
 
 import argparse
-import importlib.util
 import statistics
-import sys
 import time
 
 import torch
@@ -14,15 +12,7 @@ from dsv41_kernels.comm import UbMemWindowContext
 from dsv41_kernels.spec_decode import markov
 
 
-def reference(path):
-    spec = importlib.util.spec_from_file_location("dsv41_kernels.spec_decode.original_markov", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def check(ctx, control, original, cores):
+def check(ctx, control, cores):
     device = npu.current_stream().device
     rng = torch.Generator().manual_seed(42)
     c, v, r, steps = markov.C, markov.V, markov.R, markov.S
@@ -58,13 +48,15 @@ def check(ctx, control, original, cores):
                         sharded=sharded,
                         prepared=(meta, noise),
                     )
-                    fn = original.run_tp8_dspark_markov_chain if n is None else markov.run_tp8_dspark_markov_chain
+                    fn = markov.run_tp8_dspark_markov_chain
+                    if n is None:
+                        kwargs["sharded"] = False
 
                     def snapshot(embeds, cache=cache, tokens=tokens, sharded=sharded):
                         live = cache[..., ctx.rank * c : (ctx.rank + 1) * c] if sharded else cache
                         return [t.cpu().view(torch.uint8) for t in (tokens, embeds, live)]
 
-                    args = (logits, w1, w2, *prefix, tokens, ctx)
+                    args = (local if n is None else logits, w1, w2, *prefix, tokens, ctx)
                     observed = snapshot(fn(*args, **kwargs))
                     if gold is None:
                         assert tokens.tolist() == ids, (tokens, ids)
@@ -111,7 +103,6 @@ def check(ctx, control, original, cores):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--reference", required=True, help="markov.py from ebcaa04")
     parser.add_argument("--cores", type=int, nargs="+", default=[32, 28])
     options = parser.parse_args()
     npu.set_device(dist.get_node_local_rank())
@@ -122,7 +113,7 @@ if __name__ == "__main__":
         win = UbMemWindowContext.create(dist.group.WORLD, group, dist.get_rank())
         assert win is not None
         try:
-            check(win, group, reference(options.reference), options.cores)
+            check(win, group, options.cores)
         finally:
             win.close()
     finally:

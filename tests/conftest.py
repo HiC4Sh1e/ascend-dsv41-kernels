@@ -21,6 +21,7 @@ def a3_library(tmp_path_factory):
     directory = tmp_path_factory.mktemp("a3")
     units = [VECTOR / f for f in (VECTOR / "engram_moe.sources").read_text().splitlines()]
     assert len(units) == 9
+    units.append(VECTOR / "setup/decode.asc")
     source = directory / "a3.cpp"
     code = "\n".join(p.read_text() for p in units)
     if sys.platform == "win32":
@@ -54,15 +55,16 @@ def a3_library(tmp_path_factory):
 @pytest.fixture
 def a3_cpu(a3_library, monkeypatch):
     torch = pytest.importorskip("torch")
-    from dsv41_kernels.engram import embedding_triton, gate_triton, hash_triton, state_triton
+    from dsv41_kernels.engram import embedding, gate, hash, state
 
-    for mod in (embedding_triton, gate_triton, hash_triton, state_triton):
+    for mod in (embedding, gate, hash, state):
         monkeypatch.setattr(mod, "check_device", lambda *args: None)
     stream = SimpleNamespace(device=torch.device("cpu"), npu_stream=0)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
     monkeypatch.setattr(ascendc, "_library", lambda: a3_library)
-    ascendc.program.cache_clear()
+    clear_programs = ascendc.program.cache_clear
+    clear_programs()
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(451)
         yield torch
-    ascendc.program.cache_clear()
+    clear_programs()

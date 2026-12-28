@@ -20,8 +20,8 @@ class CapabilityReport:
 
     abi_version: str
     package_version: str
-    cannbotdsl_available: bool
-    triton_available: bool
+    aot_available: bool
+    torch_npu_available: bool
     cube_cores: int
     vector_cores: int
     eligible_950dt_tp8: bool
