@@ -16,7 +16,9 @@ template<int Tokens> struct Push40 {
     // rank exchange. The three Sinkhorn workers use the weight tile as scratch.
     struct Workspace {
         uint64_t peer[Ranks];
-        Bf shared[Stripe], routed[4 * Stripe], rows[Ranks][Stripe], sum[Stripe];
+        Bf shared[Stripe], routed[4 * Stripe], sum[Stripe];
+        // All peer rows retire at fold<7>. Keep fn2 live for the deferred projection.
+        union { Bf rows[Ranks][Stripe]; float totals[Workers * 8]; };
         Bf residual[4 * Stripe], next[4 * Stripe], gamma[Width], hidden[Stripe];
         float comb[Tokens * 16];
         // Both four-way arrays must occupy whole DMA blocks, including the five-row variant.
@@ -152,11 +154,11 @@ template<int Tokens> struct Push40 {
         asc_arange((vector_int32_t&)lane, 0);
         // Match the five 8-stripe blocks and the subsequent 4/2/1 reduction.
         Vec a, b, c, d, e, one;
-        asc_loadalign(a, u->weight);
-        asc_loadalign(b, u->weight + 64);
-        asc_loadalign(c, u->weight + 128);
-        asc_loadalign(d, u->weight + 192);
-        asc_loadalign(e, u->weight + 256);
+        asc_loadalign(a, u->totals);
+        asc_loadalign(b, u->totals + 64);
+        asc_loadalign(c, u->totals + 128);
+        asc_loadalign(d, u->totals + 192);
+        asc_loadalign(e, u->totals + 256);
         asc_add(a, a, b, all);
         asc_add(c, c, d, all);
         asc_add(a, a, c, all);
@@ -249,6 +251,10 @@ template<int Tokens> struct Push40 {
         fence<PIPE_V, PIPE_MTE3>();
         write(a.next_res + worker * Width, u->next, Width * 2, 0, 4 * Tokens, Hidden * 2, Width * 2);
         write(a.mhc_scr + RmsBase + worker * 8, u->rms, 32);
+    }
+
+    template<class Args>
+    __aicore__ static inline void emitPartial(const Args& a, __ubuf__ Workspace* u, int worker) {
         project(u);
         fence<PIPE_V, PIPE_MTE3>();
         write(a.mhc_scr + worker * Partial, u->partial, Partial * 4, 0, Tokens, Workers * Partial * 4, Partial * 4);
@@ -257,7 +263,7 @@ template<int Tokens> struct Push40 {
     template<class Args>
     __aicore__ static inline void finish(const Args& a, __ubuf__ Workspace* u, int worker) {
         if (worker < Workers) {
-            read(u->weight, a.mhc_scr + RmsBase, Workers * 32);
+            read(u->totals, a.mhc_scr + RmsBase, Workers * 32);
             fence<PIPE_MTE2, PIPE_V>();
             normalize(u, a.neps2);
             output::quantize<Stripe>(u->hidden, u->quant, u->exponent);
@@ -267,7 +273,12 @@ template<int Tokens> struct Push40 {
             write(a.next_fp8 + worker * Width, u->quant, Width, 0, Tokens, Hidden, Width);
             constexpr int pitch = Tokens == 5 ? 64 : 2 * Tokens;
             write(a.next_gsf + worker * 2 * pitch, u->packed, 2 * Tokens, 0, 2, pitch, 32);
-        } else if (worker >= SinkStart && worker < PeerStart) {
+        }
+    }
+
+    template<class Args>
+    __aicore__ static inline void sink(const Args& a, __ubuf__ Workspace* u, int worker) {
+        if (worker >= SinkStart && worker < PeerStart) {
             int pair = worker - SinkStart;
             read(u->weight, a.mhc_scr + pair * Pair, Pair * 4);
             read(u->scales, a.sc2, 12);
@@ -281,7 +292,7 @@ template<int Tokens> struct Push40 {
             write(a.next_comb + pair * 32, u->comb, bytes * 4);
         }
     }
-    template<bool Boundary, class Args>
+    template<bool Boundary, bool Early = false, class Args>
     __aicore__ static inline void post(const Args& a, int core, int lane) {
         auto u = (__ubuf__ Workspace*)0;
         int worker = 2 * core + lane;
@@ -337,13 +348,24 @@ template<int Tokens> struct Push40 {
                 write(a.moe_out + worker * Width, u->sum, Width * 2, 0, Tokens, Hidden * 2, Width * 2);
             } else {
                 phaseOne(a, u, worker);
+                if constexpr (!Early) emitPartial(a, u, worker);
             }
         }
         ffts_cross_core_sync(PIPE_MTE3, ffts(5));
         asc_sync_block_wait(PIPE_MTE2, 5);
         if (control) send(u->peer[peer] + Done + slot * 512 + a.rank * 64, epoch);
         if (worker == EpochOwner) send((uint64_t)counter, epoch + 1);
-        if constexpr (!Boundary) finish(a, u, worker);
+        if constexpr (!Boundary) {
+            finish(a, u, worker);
+            if constexpr (Early) {
+                // Pair with the existing cube wait. QKV only reads the published activations.
+                qkv::publish<PIPE_MTE3, 1>();
+                if (worker < Workers) emitPartial(a, u, worker);
+                ffts_cross_core_sync(PIPE_MTE3, ffts(8));
+                asc_sync_block_wait(PIPE_MTE2, 8);
+            }
+            sink(a, u, worker);
+        }
         asc_sync();
         asc_set_ctrl(ctrl);
     }
