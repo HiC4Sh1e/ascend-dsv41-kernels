@@ -806,10 +806,10 @@ def _allocate_mla_workspace(
 
 def fused_mla_workspace_bytes(num_tokens: int, swa_only: bool, grid: CoreGrid = TRACK_F_GRID) -> tuple[int, int]:
     """Return both byte counts for the R21/WO_A and Track F launch layout."""
-    if num_tokens not in (5, 6) or (num_tokens == 5 and not swa_only):
-        raise ValueError("Fused MLA requires five SWA-only rows or six rows")
+    if num_tokens not in (5, 6, 7) or (num_tokens in (5, 7) and not swa_only):
+        raise ValueError("Fused MLA requires five SWA-only rows or six rows (or seven draft SWA-only rows)")
     blocks = grid.num_aic
-    columns = _addr_tab_w(256 if num_tokens == 5 else 128)
+    columns = _addr_tab_w(256 if num_tokens in (5, 7) else 128)
     if not swa_only:
         columns += _addr_tab_w(512)
     return blocks * WS_BYTES_PER_CORE, (num_tokens + blocks) * columns * 4

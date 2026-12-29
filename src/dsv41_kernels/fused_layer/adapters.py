@@ -224,8 +224,12 @@ def try_hc_boot(
     image_count: int = 0,
 ):
     """Validate shapes/dtypes and run fused initial embedding/HC boot."""
+    from .hc_pre_norm import SUPPORTED_TOKENS
+
     if (
-        input_ids is None
+        num_tokens not in SUPPORTED_TOKENS
+        or not isinstance(source, torch.Tensor)
+        or not isinstance(input_ids, torch.Tensor)
         or input_ids.shape != (num_tokens,)
         or input_ids.dtype not in (torch.int32, torch.int64)
         or not input_ids.is_contiguous()
@@ -242,7 +246,7 @@ def try_hc_boot(
         or weights[3].dtype != torch.bfloat16
     ):
         return None
-    from .hc_pre_norm import run_hc_boot
+    from .hc_pre_norm import run_hc_boot, scratch_floats
 
     return run_hc_boot(
         source.detach(),
@@ -253,7 +257,7 @@ def try_hc_boot(
         num_tokens=num_tokens,
         emit_qkv=emit_qkv,
         initial_mode=initial_mode,
-        scratch=source.new_empty((8064,), dtype=torch.float32),
+        scratch=source.new_empty((scratch_floats(num_tokens),), dtype=torch.float32),
         supplied=supplied,
         use_table=use_table,
         image_base=image_base,
@@ -380,7 +384,7 @@ def prepare_fused_layer_launch(
     fuse_boundary_moe: bool = False,
 ) -> tuple[FusedLayerSpec, MLATensors, MHCInputs, MHCInputs | None, Any] | None:
     """Validate fused-layer tensors/caches and construct kernel spec and operand bundles."""
-    ori_width = 256 if rows == 5 else 128
+    ori_width = 256 if rows in (5, 7) else 128
     if (
         ori_sparse_indices is None
         or ori_sparse_indices.shape != (rows, 1, ori_width)
@@ -476,7 +480,7 @@ def prepare_fused_layer_launch(
         FrontEndKind(kind),
         BackEndKind.W4A_N1_FULL if (not w4a_only or boundary_n1) else BackEndKind.W4A_ONLY,
         not ratio,
-        quant_mode=0 if rows == 5 else 1,
+        quant_mode=0 if rows in (5, 7) else 1,
         projection_stride=stride,
         w4b_mhc_mode=-1 if w4a_only else 2,
         w4b_gsf_stride=rows,
@@ -517,14 +521,14 @@ def launch_fused_layer(
 ) -> tuple[MHCOutputs, MHCOutputs | None] | tuple[MHCOutputs, MHCOutputs | None, torch.Tensor | None]:
     """Allocate fused-layer scratch, warm-compile on first non-capturing call, and launch."""
     y = make_mhc_outputs(x, next_layer=False)
-    mhc = FusedMHCBundle(current_mhc, y, x.new_empty((37120,), dtype=torch.float32))
+    mhc = FusedMHCBundle(current_mhc, y, x.new_empty((44288 if spec.num_tokens == 7 else 37120,), dtype=torch.float32))
     moe = None
     next_out = None
     if spec.back_end is not BackEndKind.W4A_ONLY:
         assert next_mhc is not None
         rows = spec.num_tokens
-        experts = 128 if rows == 5 else 384
-        routes = 15 if rows == 5 else 36
+        experts = 128 if rows in (5, 7) else 384
+        routes = rows * 3 if rows in (5, 7) else 36
         slices = spec.fp4_moe.slices
         next_out = make_mhc_outputs(x, next_layer=True)
         resolved_next_mhc = MHCInputs(
@@ -758,10 +762,10 @@ def launch_fused_decode_group(
     ws_bytes, address_bytes = fused_mla_workspace_bytes(rows, not has_cmp, grid)
     if head_mla.workspace.numel() != ws_bytes or head_mla.address_workspace.numel() < address_bytes:
         raise ValueError("Track F requires the resident grid's MLA workspace and address table")
-    experts = 128 if rows == 5 else 384
-    routes = 15 if rows == 5 else 36
+    experts = 128 if rows in (5, 7) else 384
+    routes = rows * 3 if rows in (5, 7) else 36
     slices = group_spec.layer_spec.fp4_moe.slices
-    mhc_scr = x.new_empty((37120,), dtype=torch.float32)
+    mhc_scr = x.new_empty((44288 if rows == 7 else 37120,), dtype=torch.float32)
     nres = x.new_empty((rows, 4, 5120))
     npre = x.new_empty((rows, 4), dtype=torch.float32)
     npost = x.new_empty((rows, 4), dtype=torch.float32)

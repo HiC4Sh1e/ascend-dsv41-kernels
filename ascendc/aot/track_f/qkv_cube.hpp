@@ -206,7 +206,7 @@ __aicore__ inline void prefetch(__gm__ void* weights, __gm__ void* scales) {
 template<int Tokens, int Grid, bool Indexed>
 __aicore__ inline void cube(const Qkv& q) {
     static_assert(!Indexed || (Grid == Cores && Tokens == Rows));
-    constexpr int stride = Tokens == 5 ? 32 : Tokens;
+    constexpr int stride = (Tokens == 5 || Tokens == 7) ? 32 : Tokens;
     const int core = block_idx;
     for (int part = core; part < Cores; part += Grid) {
         if (part != core) {

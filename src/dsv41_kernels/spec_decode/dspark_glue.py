@@ -18,7 +18,7 @@ def init_hc(
     if torch.compiler.is_compiling() or x.device.type != "npu" or x.ndim != 2:
         return None
     t = x.shape[0]
-    if t not in (5, 6) or not _supported(x, (t, 5120), torch.bfloat16, x.device):
+    if t not in (5, 6, 7, 8) or not _supported(x, (t, 5120), torch.bfloat16, x.device):
         return None
     if base is not None and (
         ids is None or ids.dtype not in (torch.int32, torch.int64) or not _supported(ids, (t,), ids.dtype, x.device)
@@ -36,7 +36,7 @@ def collapse_hc(x: torch.Tensor, mix: torch.Tensor) -> torch.Tensor | None:
     if torch.compiler.is_compiling() or x.device.type != "npu" or x.ndim != 3:
         return None
     t = x.shape[0]
-    if t not in (5, 6) or not _supported(x, (t, 4, 5120), torch.bfloat16, x.device):
+    if t not in (5, 6, 7, 8) or not _supported(x, (t, 4, 5120), torch.bfloat16, x.device):
         return None
     if not _supported(mix, (t, 4), torch.float32, x.device):
         return None
@@ -65,7 +65,7 @@ def post_collapse_hc(
     if torch.compiler.is_compiling() or x.device.type != "npu" or x.ndim != 2:
         return None
     t = x.shape[0]
-    if t not in (5, 6) or not _supported(x, (t, 5120), torch.bfloat16, x.device):
+    if t not in (5, 6, 7, 8) or not _supported(x, (t, 5120), torch.bfloat16, x.device):
         return None
     if not all(
         (
@@ -86,10 +86,10 @@ def post_collapse_hc(
 
 def aux_mean(x: torch.Tensor) -> torch.Tensor:
     """Compute the FP32 mean of four BF16 HC branches and round back to BF16."""
-    if x.device.type != "npu" or not _supported(x, (6, 4, 5120), torch.bfloat16, x.device):
+    if x.device.type != "npu" or x.shape[0] not in (6, 8) or not _supported(x, (x.shape[0], 4, 5120), torch.bfloat16, x.device):
         return x.mean(dim=1)
-    out = x.new_empty((6, 5120))
-    launch("collapse_hc", 60, None, x, None, None, None, out)
+    out = x.new_empty((x.shape[0], 5120))
+    launch("collapse_hc", x.shape[0] * 10, None, x, None, None, None, out)
     return out
 
 
@@ -107,7 +107,10 @@ def run_dspark_glue(
     Negative positions wrap once. Each replay reads the current six positions.
     """
     check_device(positions, cosine, sine, k0, k1, k2)
-    check_tensor(positions, (6,))
+    rows = positions.numel()
+    if rows not in (6, 8):
+        raise ValueError("Expected six or eight positions")
+    check_tensor(positions, (rows,))
     if positions.dtype not in (torch.int32, torch.int64):
         raise TypeError("Expected integer positions")
     n = cosine.shape[0]
@@ -116,14 +119,14 @@ def run_dspark_glue(
     check_tensor(cosine, dtype=torch.float32)
     check_tensor(sine, tuple(cosine.shape), torch.float32)
     for key in (k0, k1, k2):
-        check_tensor(key, (6, 512), torch.bfloat16)
-    launch("context_rope", 18, index(positions), cosine, sine, k0, k1, k2, n)
+        check_tensor(key, (rows, 512), torch.bfloat16)
+    launch("context_rope", 3 * rows, index(positions), cosine, sine, k0, k1, k2, n)
 
 
 def write_padding(mask: torch.Tensor, valid: int) -> bool:
     """Mark inactive entries in a contiguous bool vector of at most 128 tokens."""
     if (
-        valid not in (5, 6)
+        valid not in (5, 6, 7, 8)
         or not valid <= mask.numel() <= 128
         or mask.device.type != "npu"
         or mask.dtype != torch.bool
@@ -143,7 +146,7 @@ def draft_counts(
         table.device.type != "npu"
         or table.dtype not in (torch.int64, torch.int32)
         or table.ndim != 2
-        or table.shape[1] != 5
+        or table.shape[1] not in (5, 7)
         or not table.is_contiguous()
         or mapping.dtype not in (torch.int32, torch.int64)
         or cu.dtype not in (torch.int32, torch.int64)
@@ -153,7 +156,7 @@ def draft_counts(
         return None
     drafted = torch.empty((1,), dtype=torch.int64, device=table.device)
     verified = torch.empty_like(drafted)
-    launch("draft_counts", 1, index(table), index(mapping), index(cu), drafted, verified, table.shape[0])
+    launch("draft_counts_t7" if table.shape[1] == 7 else "draft_counts", 1, index(table), index(mapping), index(cu), drafted, verified, table.shape[0])
     return drafted, verified
 
 
@@ -175,17 +178,18 @@ def collapse_with_aux(
     vector_cores: int,
 ) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
     """Collapse six HC rows and average three [6,4,5120] BF16 sources on 64 AIVs."""
-    if x.device.type != "npu" or len(sources) != 3 or vector_cores != 64:
+    rows = x.shape[0]
+    if rows not in (6, 8) or x.device.type != "npu" or len(sources) != 3 or vector_cores != 64:
         return None
     if not (
-        _supported(x, (6, 5120), torch.bfloat16, x.device)
-        and all(_supported(t, (6, 4, 5120), torch.bfloat16, x.device) for t in (residual, *sources))
-        and _supported(post, (6, 4), torch.float32, x.device)
-        and _supported(comb, (6, 4, 4), torch.float32, x.device)
-        and _supported(mix, (6, 4), torch.float32, x.device)
+        _supported(x, (rows, 5120), torch.bfloat16, x.device)
+        and all(_supported(t, (rows, 4, 5120), torch.bfloat16, x.device) for t in (residual, *sources))
+        and _supported(post, (rows, 4), torch.float32, x.device)
+        and _supported(comb, (rows, 4, 4), torch.float32, x.device)
+        and _supported(mix, (rows, 4), torch.float32, x.device)
     ):
         return None
     out = torch.empty_like(x)
     means = [torch.empty_like(x) for _ in range(3)]
-    _compile_m9_tail(6)(x, residual, post, comb, mix, out, *sources, *means)
+    _compile_m9_tail(rows)(x, residual, post, comb, mix, out, *sources, *means)
     return out, means

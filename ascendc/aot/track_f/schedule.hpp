@@ -3,7 +3,7 @@
 #include <cstdint>
 
 namespace dsv41::aot::track_f {
-enum class Variant { Head, Tail, Draft, M1 };
+enum class Variant { Head, Tail, Draft, Draft7, M1, DraftW4A8, Draft7W4A8 };
 enum class Front : int64_t { Project, Consumer, ExternalQuery };
 
 // The descriptor is populated by build_fused_group_descriptor. The first
@@ -40,12 +40,13 @@ struct Step {
 
 template<Variant Mode, int Cubes>
 struct Schedule {
-    static constexpr bool draft = Mode == Variant::Draft;
+    static constexpr bool w4a8 = Mode == Variant::DraftW4A8 || Mode == Variant::Draft7W4A8;
+    static constexpr bool draft = Mode == Variant::Draft || Mode == Variant::Draft7 || w4a8;
     static constexpr bool consumer = Mode == Variant::M1;
     static constexpr bool boundary = Mode != Variant::Head;
-    static constexpr int rows = draft ? 5 : 6;
+    static constexpr int rows = (Mode == Variant::Draft || Mode == Variant::DraftW4A8) ? 5 : (Mode == Variant::Draft7 || Mode == Variant::Draft7W4A8) ? 7 : 6;
     static constexpr int experts = draft ? 128 : 384;
-    static constexpr int routes = draft ? 15 : 36;
+    static constexpr int routes = draft ? rows * 3 : 36;
     static constexpr int cubes = Cubes;
     static constexpr int vectors = Cubes * 2;
     static_assert(Cubes == 28 || Cubes == 32 || Cubes == 36);

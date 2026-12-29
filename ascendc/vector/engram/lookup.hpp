@@ -3,10 +3,12 @@
 #include "../launch.hpp"
 
 namespace dsv41::vector::engram {
-constexpr int Tokens = 6, Heads = 24, LocalHeads = 3, Width = 256;
-constexpr int LayerRows = Tokens * LocalHeads;
+constexpr int Heads = 24, LocalHeads = 3, Width = 256;
 
+
+template<int Tokens>
 struct History {
+    static constexpr int LayerRows = Tokens * LocalHeads;
     Address ids, positions, query, valid, prior;
     Index map, mult, prime, offset;
     Address active;
@@ -103,8 +105,10 @@ struct History {
     }
 };
 
+template<int Tokens>
 struct Hash {
-    History inputs;
+    static constexpr int LayerRows = Tokens * LocalHeads;
+    History<Tokens> inputs;
     Address dst;
     bool invert;
 
@@ -163,7 +167,9 @@ struct Table {
     int64_t lower, upper;
 };
 
+template<int Tokens>
 struct Pair {
+    static constexpr int LayerRows = Tokens * LocalHeads;
     Table first, second;
     Address dst;
     int32_t head;
@@ -178,8 +184,10 @@ struct Pair {
     }
 };
 
+template<int Tokens>
 struct Lookup {
-    Pair pair;
+    static constexpr int LayerRows = Tokens * LocalHeads;
+    Pair<Tokens> pair;
     Address hashes;
 
     __aicore__ __forceinline__ void run(int block) const {
@@ -189,9 +197,11 @@ struct Lookup {
     }
 };
 
+template<int Tokens>
 struct HashLookup {
-    History inputs;
-    Pair pair;
+    static constexpr int LayerRows = Tokens * LocalHeads;
+    History<Tokens> inputs;
+    Pair<Tokens> pair;
 
     __aicore__ __forceinline__ void run(int block) const {
         if (block == 2 * LayerRows) {

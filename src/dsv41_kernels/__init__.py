@@ -26,7 +26,7 @@ def __getattr__(name: str) -> ModuleType:
     return import_module(f".{name}", __name__)
 
 
-def verify_runtime_contract(min_abi: str = "1.0", framework_contract: int = 1) -> CapabilityReport:
+def verify_runtime_contract(min_abi: str = "1.0", framework_contract: int = 2) -> CapabilityReport:
     """Validate device support and resolve the complete decode runtime before packing."""
     runtime = import_module(".runtime", __name__)
     if framework_contract != runtime.contracts.FRAMEWORK_CONTRACT:

@@ -42,8 +42,9 @@ def inventory():
             for mode in ("head", "tail", "draft"):
                 symbol = f"dsv41_track_f_{mode}_aic{grid[1]}_v1"
                 yield "AOT", exports.relative_to(ROOT).as_posix(), line, f"{symbol}[{grid[1]}]"
-        if body.startswith("TRACK_F_EXPORT(dsv41_track_f_m1_20l_"):
-            yield "AOT", exports.relative_to(ROOT).as_posix(), line, "dsv41_track_f_m1_20l_aic32_v1[32]"
+        direct = re.match(r"TRACK_F_EXPORT[(](dsv41_track_f_\w+_v1), \w+, (\d+),", body)
+        if direct:
+            yield "AOT", exports.relative_to(ROOT).as_posix(), line, f"{direct[1]}[{direct[2]}]"
     for tree in (native, native.parent / "vector"):
         for path in sorted(tree.rglob("*")):
             if path.suffix not in {".asc", ".hpp"}:

@@ -3,19 +3,20 @@
 import torch
 
 
-def compile_indexed(stride):
-    if stride in (6, 32):
+def compile_indexed(stride, rows=6):
+    if rows in (6, 8) and stride in (rows, 32):
         from .._internal import ascendc
 
-        return ascendc.program(f"qkv_prelude_idx_s{stride}")
+        return ascendc.program(f"qkv_prelude_idx_s{stride}" + ("_t8" if rows == 8 else ""))
     raise RuntimeError("Unsupported AscendC AOT specialization for compile_indexed")
 
 
 def project_indexed(args, stride, hidden, weights):
-    query = hidden.new_empty((6, 2048), dtype=torch.uint8)
-    scales = hidden.new_empty((6, 128), dtype=torch.uint8)
-    head = hidden.new_empty((6, 32), dtype=torch.float32)
-    compile_indexed(stride)(
-        *args, hidden, *weights, hidden.new_empty((96, 32), dtype=torch.float32), query, scales, head
+    rows = hidden.shape[0]
+    query = hidden.new_empty((rows, 2048), dtype=torch.uint8)
+    scales = hidden.new_empty((rows, 128), dtype=torch.uint8)
+    head = hidden.new_empty((rows, 32), dtype=torch.float32)
+    compile_indexed(stride, rows)(
+        *args, hidden, *weights, hidden.new_empty((16 * rows, 32), dtype=torch.float32), query, scales, head
     )
-    return args[17].view(6, 8, 512), query.view(6, 32, 64), scales.view(6, 32, 2, 2), head
+    return args[17].view(rows, 8, 512), query.view(rows, 32, 64), scales.view(rows, 32, 2, 2), head

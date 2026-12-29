@@ -450,6 +450,7 @@ __simd_vf__ inline void sumHeads(__ubuf__ float *partial, __ubuf__ float *out) {
     asc_mul_scalar(scaled, rounded, 0.015625f, lanes);
     asc_storealign(out, scaled, lanes);
 }
+template<int Tokens>
 __simd_vf__ inline void indexKeys(__ubuf__ bfloat16_t *values, __ubuf__ float *sine, __ubuf__ float *cosine,
                                   __ubuf__ uint8_t *payload, __ubuf__ uint8_t *scratch, __ubuf__ uint8_t *scales) {
     float minusOne = -1.0f;
@@ -477,8 +478,8 @@ __simd_vf__ inline void indexKeys(__ubuf__ bfloat16_t *values, __ubuf__ float *s
     asc_ne(odd, parity, zero, lanes);
     vector_float signs;
     asc_select(signs, positive, negative, odd);
-#pragma unroll 6
-    for (int row = 0; row < 6; row += 1) {
+#pragma unroll
+    for (int row = 0; row < Tokens; row += 1) {
         int32_t base = row * 128;
         int32_t start = base + 64;
         int32_t offset = start;
@@ -650,11 +651,12 @@ __simd_vf__ inline void indexKeys(__ubuf__ bfloat16_t *values, __ubuf__ float *s
     }
 }
 
+template<int Tokens>
 __simd_vf__ inline void rotateQuery(__ubuf__ bfloat16_t *values, __ubuf__ float *cosine, __ubuf__ float *sine) {
     vector_bool lanes = asc_create_mask_b32(PAT_ALL);
     vector_bool words = asc_create_mask_b16(PAT_ALL);
-#pragma unroll 6
-    for (int row = 0; row < 6; row += 1) {
+#pragma unroll
+    for (int row = 0; row < Tokens; row += 1) {
         int32_t base = row * 128;
         int32_t start = base + 64;
         int32_t offset = start;

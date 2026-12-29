@@ -149,7 +149,7 @@ __aicore__ inline void vector(const Args& a, int core, int lane) {
         read(sin, a.sin_gm + (worker / 4) * 64, 256, 2);
         fence<PIPE_MTE2, PIPE_V>();
         unrotate(src, cos, sin);
-        quantize<1024>(src, data, sf);
+        quantize<1024, Args::w4a8>(src, data, sf);
         fence<PIPE_V, PIPE_MTE3>();
         write(a.xf + worker * 1024, data, 1024);
         write(a.xs + worker * Group, sf, Group);
@@ -159,7 +159,7 @@ __aicore__ inline void vector(const Args& a, int core, int lane) {
         auto data = (__ubuf__ uint8_t*)5120;
         auto sf = (__ubuf__ uint32_t*)(data + 256);
         asc_sync_intra_wait(PIPE_V, FirstBridge);
-        quantize<6 * Group>((__ubuf__ Bf*)0, data, sf);
+        quantize<(Rows > 6 ? 8 : 6) * Group, Args::w4a8>((__ubuf__ Bf*)0, data, sf);
         asc_sync_intra_arrive(PIPE_V, FirstBridge);
         fence<PIPE_V, PIPE_MTE3>();
         write(a.mf + tile * Group, data, Group, 0, Rows, 1024, Group);

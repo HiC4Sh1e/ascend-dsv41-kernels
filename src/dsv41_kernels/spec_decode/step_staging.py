@@ -65,9 +65,13 @@ class DraftStage:
     pad_slot_id: int = -1
 
     def _operands(self, ref: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        rows = ref.shape[-1] if ref.ndim == 2 and ref.shape[0] == 1 else ref.shape[0]
+        if rows not in (6, 8):
+            raise ValueError("Expected six or eight verify rows")
+        steps = rows - 1
         n = self.max_reqs
         t = self.max_tokens
-        if not 1 <= n <= 7 or not 6 <= t <= 2048 or min(self.max_len, self.page_size, self.block_stride) <= 0:
+        if not 1 <= n <= 7 or not rows <= t <= 2048 or min(self.max_len, self.page_size, self.block_stride) <= 0:
             raise ValueError("Invalid fixed decode capacities")
         if (
             self.history.shape != (n, self.max_len)
@@ -115,23 +119,23 @@ class DraftStage:
             n,
             n,
             1,
-            30720,
-            30720,
-            30720,
-            5,
-            5,
+            rows * 5120,
+            rows * 5120,
+            rows * 5120,
+            steps,
+            steps,
             n + 1,
             n,
             t,
             t,
-            6,
-            6,
-            n * 5,
-            n * 5,
-            n * 5,
+            rows,
+            rows,
+            n * steps,
+            n * steps,
+            n * steps,
             n,
             n,
-            92160,
+            rows * 15360,
         )
         check_device(ref, *tensors)
         for tensor, dtype, size in zip(tensors, types, sizes, strict=True):
@@ -170,7 +174,7 @@ def run_opt41_target_staging(
     ids: torch.Tensor,
     padding: torch.Tensor,
 ) -> torch.Tensor | None:
-    """Stage 1+5 tokens into caller buffers and return six int64 logits indices.
+    """Stage one token plus five or seven drafts and return int64 logits indices.
 
     Unsupported layouts return None before any write, allowing the host's
     general preparation path to handle the request.
@@ -180,18 +184,18 @@ def run_opt41_target_staging(
         or not 1 <= seq_lens.numel() <= 8
         or mapping.numel() != 1
         or drafts.ndim != 2
-        or drafts.shape[1] != 5
+        or drafts.shape[1] not in (5, 7)
         or last.shape != (drafts.shape[0], 1)
-        or min(positions.numel(), ids.numel(), padding.numel()) < 6
+        or min(positions.numel(), ids.numel(), padding.numel()) < drafts.shape[1] + 1
         or min(computed.numel(), prefill.numel()) < drafts.shape[0]
     ):
         return None
     for tensor in (mapping, computed, last, drafts, prefill, positions, seq_lens, ids, padding):
         if not tensor.is_contiguous() or tensor.device != positions.device:
             return None
-    logits = torch.empty(6, device=positions.device, dtype=torch.int64)
+    logits = torch.empty(drafts.shape[1] + 1, device=positions.device, dtype=torch.int64)
     launch(
-        "stage_target",
+        "stage_target_t7" if drafts.shape[1] == 7 else "stage_target",
         1,
         *(index(t) for t in (mapping, computed, last, drafts, prefill, positions, seq_lens, ids)),
         padding,
@@ -217,19 +221,22 @@ def run_opt41_draft_staging(
     has not already staged this step. All integer counts stay on device.
     """
     check_device(sampled, mapping, num_sampled, num_rejected, seeds, positions)
-    check_tensor(sampled, (1, 6), torch.int64)
+    rows = sampled.numel()
+    if rows not in (6, 8):
+        raise ValueError("Expected six or eight sampled rows")
+    check_tensor(sampled, (1, rows), torch.int64)
     if mapping.dtype not in (torch.int32, torch.int64) or mapping.shape != (1,):
         raise ValueError("Expected one request mapping")
     check_tensor(num_sampled, (1,), torch.int32)
     check_tensor(num_rejected, (1,), torch.int32)
     check_tensor(positions, dtype=torch.int64)
     check_tensor(seeds, dtype=torch.int64)
-    if positions.numel() < 6 or seeds.numel() < stage.max_reqs:
+    if positions.numel() < rows or seeds.numel() < stage.max_reqs:
         raise ValueError("Insufficient positions or request seeds")
     args = stage._operands(sampled)
     launch(
-        "stage_draft",
-        54 + 5,  # Three tiles per row per plane, then five metadata tasks.
+        "stage_draft_t7" if rows == 8 else "stage_draft",
+        rows * 9 + 5,  # Three tiles per row per plane, then five metadata tasks.
         index(mapping),
         sampled,
         num_sampled,

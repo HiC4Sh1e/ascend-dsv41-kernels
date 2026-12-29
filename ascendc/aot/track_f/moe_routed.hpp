@@ -14,7 +14,7 @@ constexpr int OutputPlane = 16 * Packed;
 constexpr uint64_t VectorControl = (1ULL << 60) | (1ULL << 48);
 
 template<int Tokens> __aicore__ inline int splitWave(int unique) {
-    if constexpr (Tokens == 5) return unique >= 10 ? 5 : unique / 2;
+    if constexpr (Tokens == 5 || Tokens == 7) return unique >= 10 ? 5 : unique / 2;
     int split = unique >= 28 ? 16 : unique >= 22 ? 10 : unique >= 11 ? unique * 6 / 32 * 32 / 6 : unique / 2;
     return split < unique ? split : unique / 2;
 }
@@ -22,11 +22,12 @@ template<int Tokens> __aicore__ inline int splitWave(int unique) {
 // At most 16 rows per expert. For five routes allocate 4+3+3+3+3,
 // for six allocate 3+3+3+3+2+2. The consumer uses the identical rule.
 __aicore__ inline int planes(int count, int rank) {
-    return count == 5 ? (rank == 0 ? 4 : 3) : count >= 6 ? (rank < 4 ? 3 : 2) : 4;
+    return count == 5 ? (rank == 0 ? 4 : 3) : count == 6 ? (rank < 4 ? 3 : 2) : count >= 7 ? (rank < 2 ? 3 : 2) : 4;
 }
 __aicore__ inline int rowOffset(int count, int rank) {
     return count == 5   ? (rank == 0 ? 0 : rank * 3 + 1)
-           : count >= 6 ? (rank < 4 ? rank * 3 : rank * 2 + 4)
+           : count == 6 ? (rank < 4 ? rank * 3 : rank * 2 + 4)
+           : count >= 7 ? (rank < 2 ? rank * 3 : rank * 2 + 2)
                         : rank * 4;
 }
 
@@ -93,7 +94,7 @@ __aicore__ inline void upTile(int work, int sub, int &weightSlot, int &scaleSlot
                               __gm__ uint8_t *weights, __gm__ uint8_t *scales, __gm__ bfloat16_t *output) {
     const int expertIndex = work / 6, column = work % 6;
     const int desc = asc_load_dev(meta + Descriptor + expertIndex);
-    const int mask = (desc >> 10) & LaneMask;
+    const int mask = (desc >> 10) & 127;
     const int panel = (desc & UniqueMask) * 6 + column;
     auto src = weights + panel * 4 * UpChunk + sub * Width * 32;
     auto sw = (__cbuf__ Scale *)(uintptr_t)(UpScale + scaleSlot * 96 * 160);
@@ -125,7 +126,7 @@ __aicore__ inline void upTile(int work, int sub, int &weightSlot, int &scaleSlot
                 upStep<Width, 0>(step, aSlot, phase, b);
                 aSlot ^= 1;
             }
-            if (mask & 48) {
+            if (mask & 112) {
                 upStep<Width, 1>(step, aSlot, phase, b);
                 aSlot ^= 1;
             }
@@ -136,7 +137,7 @@ __aicore__ inline void upTile(int work, int sub, int &weightSlot, int &scaleSlot
     }
     auto dst = output + expertIndex * Tokens * 4 * GateWidth + column * 96 + sub * Width;
     if (mask & 15) storeTile(dst, (__cc__ float *)0, Width, 16, GateWidth);
-    if (mask & 48) storeTile(dst + 16 * GateWidth, (__cc__ float *)(16 * 96 * sizeof(float)), Width, (Tokens - 4) * 4, GateWidth);
+    if (mask & 112) storeTile(dst + 16 * GateWidth, (__cc__ float *)(16 * 96 * sizeof(float)), Width, (Tokens - 4) * 4, GateWidth);
     scaleSlot ^= 1;
 }
 

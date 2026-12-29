@@ -31,7 +31,7 @@ __aicore__ inline void gridBarrier() {
 
 namespace consumer {
 using namespace index_score;
-constexpr int Rows = 6;
+constexpr int Rows = ProjectionRows;
 constexpr int Workers = 32;
 constexpr int Top = 512;
 constexpr int Candidates = 2048;

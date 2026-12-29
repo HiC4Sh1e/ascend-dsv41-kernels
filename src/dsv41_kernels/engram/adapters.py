@@ -50,7 +50,7 @@ def validate_six_token_hash_tensors(
         and valid is not None
         and active is not None
         and ids.device.type == "npu"
-        and ids.shape == positions.shape == active.shape == (6,)
+        and ids.shape == positions.shape == active.shape in ((6,), (8,))
         and query.ndim == 1
         and 2 <= query.numel() <= 17
         and history.shape == (query.numel() - 1, 3)
@@ -70,7 +70,7 @@ def validate_engram_wkv_weights(
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Validate [6, 6144] BF16 Engram rows and MXFP8 WKV shard weights."""
     if (
-        rows.shape != (6, 6144)
+        rows.shape not in ((6, 6144), (8, 6144))
         or rows.dtype != torch.bfloat16
         or not rows.is_contiguous()
         or rows.device.type != "npu"

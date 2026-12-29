@@ -36,10 +36,13 @@ def lookup_pair(
     head: int,
 ) -> torch.Tensor:
     """Map [6,2,24] int32 hashes to contiguous local BF16 [12,3,256] in layer order."""
-    check_tensor(hashes, (6, 2, 24), torch.int32)
+    tokens = hashes.shape[0]
+    if tokens not in (6, 8):
+        raise ValueError("Expected six or eight Engram rows")
+    check_tensor(hashes, (tokens, 2, 24), torch.int32)
     args, mx = _tables(hashes, w0, s0, w1, s1, start0, start1, head)
-    dst = torch.empty((12, 3, 256), device=hashes.device, dtype=torch.bfloat16)
-    launch("engram_lookup", *args, dst, head, mx, hashes)
+    dst = torch.empty((2 * tokens, 3, 256), device=hashes.device, dtype=torch.bfloat16)
+    launch("engram_lookup_t8" if tokens == 8 else "engram_lookup", *args, dst, head, mx, hashes)
     return dst
 
 
@@ -76,7 +79,8 @@ def run_engram_hash_and_lookup(
     if rows != 4:
         raise ValueError("Fused dual-table lookup requires four padded request slots")
     args, mx = _tables(ids, w0, s0, w1, s1, start0, start1, head)
-    local = torch.empty((12, 3, 256), device=ids.device, dtype=torch.bfloat16)
+    tokens = ids.numel()
+    local = torch.empty((2 * tokens, 3, 256), device=ids.device, dtype=torch.bfloat16)
     inputs = _history(
         ids,
         positions,
@@ -93,6 +97,6 @@ def run_engram_hash_and_lookup(
         image_pad_id,
         rows,
     )
-    launch("engram_hash_lookup", *inputs, *args, local, head, mx)
+    launch("engram_hash_lookup_t8" if tokens == 8 else "engram_hash_lookup", *inputs, *args, local, head, mx)
     output = ubmem_ctx.all_gather_dim(local, dim=1) if ubmem_ctx is not None else local
-    return output[:6], output[6:]
+    return output[:tokens], output[tokens:]

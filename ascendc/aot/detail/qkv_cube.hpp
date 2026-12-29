@@ -16,7 +16,7 @@ namespace qkv {
 using Bf = bfloat16_t;
 using Fp = fp8_e4m3fn_t;
 using Scale = fp8_e8m0_t;
-constexpr int Rows = 6;
+constexpr int Rows = ProjectionRows;
 constexpr int Cores = 32;
 constexpr int Hidden = 5120;
 constexpr int Query = 1280;

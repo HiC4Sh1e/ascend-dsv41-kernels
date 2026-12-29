@@ -161,7 +161,7 @@ class TP8DeviceEngramRuntime:
                 ubmem_ctx=None if use_shard else ctx,
             )
             if use_shard:
-                return {1: pair[0].view(6, 768), 14: pair[1].view(6, 768)}, mask
+                return {1: pair[0].view(self.shape.target_rows, 768), 14: pair[1].view(self.shape.target_rows, 768)}, mask
             if ctx is not None:
                 return {
                     1: pair[0].view(self.shape.target_rows, 6144),
@@ -187,9 +187,9 @@ class TP8DeviceEngramRuntime:
             )
             local = lookup_pair(hashes, *storage, **shard)
         if use_shard:
-            rows = local.view(12, 768)
+            rows = local.view(2 * self.shape.target_rows, 768)
         else:
-            rows = self.gather(local, dim=1).view(12, 6144)
+            rows = self.gather(local, dim=1).view(2 * self.shape.target_rows, 6144)
         return {1: rows[: self.shape.target_rows], 14: rows[self.shape.target_rows :]}, mask
 
     def _project_pair(self, model: TargetModelView, lookups: dict[int, torch.Tensor]) -> dict[int, torch.Event] | None:

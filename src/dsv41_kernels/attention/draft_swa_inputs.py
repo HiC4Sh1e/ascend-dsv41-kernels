@@ -32,7 +32,7 @@ def run_draft_swa_inputs5(
     two entries, and SWA output has 256 index slots per row. RoPE tables
     contain 64 FP32 elements per position, and outputs are [5, 64].
     """
-    if page_size <= 0 or slots.shape != (5,) or positions.shape != (5,):
+    if page_size <= 0 or slots.shape not in ((5,), (7,)) or positions.shape != slots.shape:
         raise ValueError("DSpark SWA input publication requires five rows and a positive page size")
     if cos0.ndim != 2 or cos0.shape[1] != 64 or not (cos0.shape == sin0.shape == cos1.shape == sin1.shape):
         raise ValueError("The two RoPE pairs must share the [positions, 64] layout")
@@ -46,7 +46,7 @@ def run_draft_swa_inputs5(
     if any(x.dtype != torch.float32 for x in (cos0, sin0, cos1, sin1, out_cos0, out_sin0, out_cos1, out_sin1)):
         raise ValueError("Expected float32 RoPE tables and rows")
     _launch(
-        "draft_swa_inputs5",
+        "draft_swa_inputs7" if slots.numel() == 7 else "draft_swa_inputs5",
         slots,
         cu,
         positions,

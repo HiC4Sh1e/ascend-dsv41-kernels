@@ -9,11 +9,14 @@ from .._internal.vector import index, launch
 
 
 def _check_hash_inputs(ids, positions, qsl, valid, history, token_map, mult, primes, offsets, active):
+    tokens = ids.numel()
+    if tokens not in (6, 8):
+        raise ValueError("Expected six or eight token IDs")
     rows = qsl.numel() - 1
-    if rows < 1 or valid.numel() != 1 or active.numel() < 6 or primes.numel() != 48 or offsets.numel() != 48:
+    if rows < 1 or valid.numel() != 1 or active.numel() < tokens or primes.numel() != 48 or offsets.numel() != 48:
         raise ValueError("Expected at least one request, 48 hash heads and six mask entries")
-    check_tensor(ids, (6,), torch.int32)
-    check_tensor(positions, (6,), torch.int64)
+    check_tensor(ids, (tokens,), torch.int32)
+    check_tensor(positions, (tokens,), torch.int64)
     check_tensor(qsl, (rows + 1,), torch.int32)
     check_tensor(history, (rows, 3), torch.int32)
     check_tensor(valid, dtype=torch.int32)
@@ -69,7 +72,7 @@ def run_engram_hash(
     request boundaries and the valid token count stay on device during replay.
     """
     rows = _check_hash_inputs(ids, positions, qsl, valid, history, token_map, multipliers, primes, offsets, active)
-    output = torch.empty((6, 2, 24), device=ids.device, dtype=torch.int32)
+    output = torch.empty((ids.numel(), 2, 24), device=ids.device, dtype=torch.int32)
     args = _history(
         ids,
         positions,
@@ -86,5 +89,5 @@ def run_engram_hash(
         image_pad_id,
         rows,
     )
-    launch("engram_rolling_hash", *args, output, bool(blocked_mask))
+    launch("engram_rolling_hash_t8" if ids.numel() == 8 else "engram_rolling_hash", *args, output, bool(blocked_mask))
     return output

@@ -104,14 +104,15 @@ def copy_qli_plan_pair(c1, c2):
 def build_draft_table(
     device: torch.device,
     metadata_builder: Callable[..., torch.Tensor],
+    steps: int = 5,
 ) -> torch.Tensor:
-    """Build six SWA plans for DSpark row counts zero through five."""
+    """Build one SWA plan for each possible live prefix."""
 
     # One FA partition per row for 0..133 visible entries. The row's
     # request-relative offset still depends on the live prefix.
-    lengths = torch.full((5, 1), 133, dtype=torch.int32, device=device)
+    lengths = torch.full((steps, 1), 128 + steps, dtype=torch.int32, device=device)
     empty = torch.zeros_like(lengths)
-    cu = torch.tensor([[0, i] for i in range(6)], dtype=torch.int32, device=device)
+    cu = torch.tensor([[0, i] for i in range(steps + 1)], dtype=torch.int32, device=device)
     return torch.stack(
         [
             metadata_builder(
@@ -134,7 +135,7 @@ def build_draft_table(
 
 def copy_draft_plan(out: torch.Tensor, table: torch.Tensor, cu: torch.Tensor) -> None:
     """Copy the live DSpark SWA plan from `build_draft_table` into `out`."""
-    _launch("draft_swa_plan", out, table, cu)
+    _launch("draft_swa_plan_t7" if table.shape[0] == 8 else "draft_swa_plan", out, table, cu)
 
 
 def _cpu_plan(out, positions, lengths, seq_lens, query_start, ratio, packed):

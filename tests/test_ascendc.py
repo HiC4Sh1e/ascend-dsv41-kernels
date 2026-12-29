@@ -23,7 +23,7 @@ def test_standalone_units():
     baseline = {name: digest for digest, name in map(str.split, (ROOT / "abi.sha256").read_text().splitlines())}
     track = (ROOT / "aot/track_f/abi.hpp").read_text(encoding="utf-8")
     schemas = {}
-    for name in ("TargetAbi", "DraftAbi", "ConsumerAbi"):
+    for name in ("TargetAbi", "DraftAbi", "Draft7Abi", "ConsumerAbi"):
         declaration = track.split(f"{name}[] =", 1)[1].split(";", 1)[0]
         schemas[name] = "".join(re.findall(r'R"\((.*?)\)"', declaration))
     assert not list((ROOT / "generated").glob("*.asc"))
@@ -44,17 +44,21 @@ def test_standalone_units():
         assert not re.search(r"#include .*cannbot", code, re.IGNORECASE)
         if path.name in ("decoder_layer.asc", "exports.hpp"):
             # Expand the two wrapper macro sets without pulling in device headers.
-            code = subprocess.check_output(
-                [os.getenv("CXX", "c++"), "-E", "-P", "-x", "c++", "-"],
-                input=re.sub(r"^#(?:include|pragma).*", "", code, flags=re.M),
-                text=True,
+            modes = ([], ["-DDSV41_TRACK_F_DRAFT_W4A8"]) if path.name == "exports.hpp" else ([],)
+            code = "\n".join(
+                subprocess.check_output(
+                    [os.getenv("CXX", "c++"), *flags, "-E", "-P", "-x", "c++", "-"],
+                    input=re.sub(r"^#(?:include|pragma).*", "", code, flags=re.M),
+                    text=True,
+                )
+                for flags in modes
             )
         launches = signatures(code)
         constants = dict(re.findall(r'constexpr (?:const )?char\s*\*?(\w+)(?:\[\])?\s*=\s*R"\((.+)\)";', code))
         abis = re.findall(r"const char\s*\*\s*(dsv41_\w+_v1)_abi\((?:void)?\)\s+noexcept\s*{\s*return ([^;]+);", code)
         assert sorted(launches) == sorted(name for name, _ in abis), path
         if path.name == "exports.hpp":
-            assert len(launches) == 10
+            assert len(launches) == 15
             constants.update(schemas)
         for name, value in abis:
             raw = value[3:-2] if value.startswith('R"(') else constants[value.split("::")[-1]]
@@ -73,7 +77,7 @@ def test_standalone_units():
         sources.append(code)
     declared = (ROOT / "dsv41_ascendc_aot.h").read_text(encoding="utf-8")
     actual = signatures("\n".join(sources))
-    assert len(actual) == 188
+    assert len(actual) == 308
     assert actual.keys() == baseline.keys()
     assert actual == signatures(declared)
     assert sorted(re.findall(r"const char\* (dsv41_\w+_v1)_abi\(", declared)) == sorted(actual)
@@ -131,8 +135,9 @@ def test_track_f_only_dispatches_exact_spec(monkeypatch, n):
     monkeypatch.setattr(torch, "npu", NS(current_stream=lambda: None), raising=False)
     monkeypatch.setattr(group, "stream_grid", lambda stream, requested: requested or CoreGrid(n, n * 2))
     monkeypatch.setattr(group, "program", lambda name, grid: (name, grid))
-    for spec, name in group.track_f_variants().items():
-        if spec.inline_c1_consumer and n != 32:
+    variants = group.track_f_variants() | group.track_f_variants(w4a8=True)
+    for spec, name in variants.items():
+        if (spec.inline_c1_consumer or spec.w4a8) and n != 32:
             with pytest.raises(RuntimeError):
                 group.compile_fused_decode_group(spec)
             continue
@@ -149,7 +154,7 @@ def test_native_launch_inventory():
 
     sites = [(path, body) for kind, path, _, body in inventory() if kind == "AOT"]
     assert sum(path.endswith("/decoder_layer.asc") for path, _ in sites) == 11
-    assert sum(body.startswith("dsv41_track_f_") for _, body in sites) == 10
+    assert sum(body.startswith("dsv41_track_f_") for _, body in sites) == 12
     assert any(path.startswith("ascendc/vector/") for path, _ in sites)
 
 
@@ -354,7 +359,8 @@ def test_hc_boot_image_mask(monkeypatch, rows, mode, wide, a3_cpu):
 
 
 @pytest.mark.parametrize("ratio,short,tag", [(1, False, "c1_folded"), (2, False, "c2_plain"), (1, True, "l20_short")])
-def test_source_publish_routes(monkeypatch, ratio, short, tag):
+@pytest.mark.parametrize("tokens", [6, 8])
+def test_source_publish_routes(monkeypatch, ratio, short, tag, tokens):
     import torch
 
     from dsv41_kernels.attention import source_cache as source
@@ -366,9 +372,10 @@ def test_source_publish_routes(monkeypatch, ratio, short, tag):
     bind = Mock(return_value=Mock())
     monkeypatch.setattr(ascendc, "program", bind)
     source.run_source_cache_publish(
-        projection_stride=6, cache_page_rows=128 // ratio, folded=ratio == 1, ratio=ratio, ring_pages=4, short_l20=short
+        torch.empty((tokens, 5120), device="meta"),
+        projection_stride=tokens, cache_page_rows=128 // ratio, folded=ratio == 1, ratio=ratio, ring_pages=4, short_l20=short
     )
-    bind.assert_called_once_with(f"src_{'' if short else 'cache_'}{tag}_s6")
+    bind.assert_called_once_with(f"src_{'' if short else 'cache_'}{tag}_s{tokens}" + ("_t8" if tokens == 8 else ""))
 
 
 @pytest.mark.parametrize("cu", [[0, 0], [0, 5], [0, 1, 1, 5], [0, 0, 2, 5, 5]])

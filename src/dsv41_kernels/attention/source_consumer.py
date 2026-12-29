@@ -14,7 +14,7 @@ def _publishable(q, common, dst, counts, positions, out, lengths):
     m = q.shape[0]
     cu, used = common["cu_seqlens_q"], common["seqused_k"]
     return (
-        m in (6, 7)
+        m in (6, 7, 8)
         and q.shape == (m, 32, 64)
         and q.dtype == torch.uint8
         and all(
@@ -75,15 +75,15 @@ def compile_source_consumer(
     """Keep stock MXFP4 dot and ordered BF16 accumulation. Fuse only candidate selection."""
     if (
         not body_only
-        and rows == 6
+        and rows in (6, 8)
         and ratio == 1
         and pdtype == torch.int64
-        and prefix_stride in (6, 32)
+        and prefix_stride in (rows, 32)
         and score_ring_depth == 4
     ):
         from .._internal import ascendc
 
-        return ascendc.program(f"src_consumer_c1_s{prefix_stride}", grid)
+        return ascendc.program(f"src_consumer_c1_s{prefix_stride}" + ("_t8" if rows == 8 else ""), grid)
     raise RuntimeError("Unsupported AscendC AOT specialization for compile_source_consumer")
 
 
@@ -148,9 +148,9 @@ def run_qkv_source_consumer(
 
     Return the BF16 [6, 8, 512] view of `q_out`.
     """
-    rows = 6
-    if x_fp8.shape[0] != rows or positions.shape != (rows,) or scale_stride not in (rows, 32):
-        raise ValueError("C1 QKV consumer requires six rows and scale stride 6 or 32")
+    rows = x_fp8.shape[0]
+    if rows not in (6, 8) or positions.shape != (rows,) or scale_stride not in (rows, 32):
+        raise ValueError("C1 QKV consumer requires M=6 or 8 and scale stride M or 32")
     query = q_out.view(rows, 8, 512)
     stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     program = compile_source_consumer(

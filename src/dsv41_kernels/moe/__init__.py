@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .config import FP4MoEConfig as FP4MoEConfig
+    from .local_w4a8 import pack_local_w4a8 as pack_local_w4a8
+    from .local_w4a8 import run_local_w4a8 as run_local_w4a8
     from .mxfp8_linear import run_mxfp8_odd_k_linear as run_mxfp8_odd_k_linear
     from .packing import TP8MoEShard as TP8MoEShard
     from .packing import bind_fp4_moe_weights as bind_fp4_moe_weights
@@ -23,6 +25,8 @@ _EXPORTS = {
     "pack_w2_fp4": "tp8_fp4_runner",
     "TP8FP4MoERunner": "tp8_fp4_runner",
     "FP4MoEWeights": "tp8_fp4_runner",
+    "pack_local_w4a8": "local_w4a8",
+    "run_local_w4a8": "local_w4a8",
     "run_mxfp8_odd_k_linear": "mxfp8_linear",
     "TP8MoEShard": "packing",
     "pack_routed_fp4_inplace": "packing",

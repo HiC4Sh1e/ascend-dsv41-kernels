@@ -89,14 +89,14 @@ __aicore__ inline void quantize(__gm__ bfloat16_t *x, __gm__ Data *q, __gm__ uin
 
 __aicore__ inline void nz(int stride) { set_mte2_nz_para((uint64_t(stride) << 32) | (1ULL << 16) | 1); }
 
-template <int K>
+template <int K, int Rows = 6>
 __aicore__ inline void loadInput(__gm__ Data *q, __gm__ uint8_t *sf, __cbuf__ Data *a, __cbuf__ Scale *scales,
                                  int lock) {
     nz(16);
-    asc_copy_gm2l1_nd2nz((__cbuf__ int8_t *)a, (__gm__ int8_t *)q, K, 0, 6, K, 0, false);
+    asc_copy_gm2l1_nd2nz((__cbuf__ int8_t *)a, (__gm__ int8_t *)q, K, 0, Rows, K, 0, false);
     asc_lock(PIPE_MTE2, lock);
     nz(K / 64);
-    asc_copy_gm2l1_dn2nz((__cbuf__ int16_t *)scales, (__gm__ int16_t *)sf, K / 32, 0, K / 64, 6, 0, false);
+    asc_copy_gm2l1_dn2nz((__cbuf__ int16_t *)scales, (__gm__ int16_t *)sf, K / 32, 0, K / 64, Rows, 0, false);
     asc_unlock(PIPE_MTE2, lock);
 }
 
@@ -139,9 +139,9 @@ __aicore__ inline void multiply(__cbuf__ Data *a, __cbuf__ Scale *sa, __cbuf__ D
     asc_unlock(PIPE_M, lockA);
 }
 
-template <int N, int Width> __aicore__ inline void store(__gm__ bfloat16_t *out) {
+template <int N, int Width, int Rows = 6> __aicore__ inline void store(__gm__ bfloat16_t *out) {
     asc_set_l0c2gm_nz2nd(1, 0, 0);
-    dsv41::aot::asc_copy_l0c2gm(out + block_idx * N, (__cc__ float *)0, N, 6, Width, 16, 0, 0, 3,
+    dsv41::aot::asc_copy_l0c2gm(out + block_idx * N, (__cc__ float *)0, N, Rows, Width, 16, 0, 0, 3,
                                QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
 }
 } // namespace dsv41::aot::mx

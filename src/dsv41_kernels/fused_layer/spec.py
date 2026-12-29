@@ -52,8 +52,8 @@ class FusedLayerSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.front_end, FrontEndKind) or not isinstance(self.back_end, BackEndKind):
             raise TypeError("Use FrontEndKind and BackEndKind")
-        if self.num_tokens not in (5, 6) or self.quant_mode not in (0, 1):
-            raise ValueError("Expected five or six rows and quantization mode 0 or 1")
+        if self.num_tokens not in (5, 6, 7) or self.quant_mode not in (0, 1):
+            raise ValueError("Expected five, six, or seven rows and quantization mode 0 or 1")
         if not self.w4a_plinear or self.w4b_zb_ll:
             raise ValueError("Delivery W4A requires PLINEAR and delivery W4B requires the Push-40 barrier")
         if self.front_end in (FrontEndKind.R21_MLA, FrontEndKind.SOURCE_CONSUMER_SHORT):
@@ -61,13 +61,13 @@ class FusedLayerSpec:
                 raise ValueError("Projection scale stride must match the row count or be 32")
         if self.front_end is not FrontEndKind.NONE and not self.w4a_front_prefetch:
             raise ValueError("MLA fusion requires retained WO_A prefetch")
-        if self.num_tokens == 5 and self.front_end is not FrontEndKind.NONE and not self.swa_only:
-            raise ValueError("The five-row draft fusion only supports SWA")
+        if self.num_tokens in (5, 7) and self.front_end is not FrontEndKind.NONE and not self.swa_only:
+            raise ValueError("Draft fusion only supports SWA")
         if self.back_end is BackEndKind.W4A_N1_HEAD and (self.num_tokens, self.quant_mode) != (6, 1):
             raise ValueError("N1 head requires six rows and quantized output")
         if self.back_end is BackEndKind.W4A_N1_FULL:
-            if (self.num_tokens, self.quant_mode) not in ((6, 1), (5, 0)):
-                raise ValueError("N1 full requires six quantized target rows or five draft rows")
+            if (self.num_tokens, self.quant_mode) not in ((6, 1), (5, 0), (7, 0)):
+                raise ValueError("N1 full requires six quantized target rows or five/seven draft rows")
             if self.w4b_mhc_mode not in (-1, 0, 2) or self.w4b_gsf_stride not in (self.num_tokens, 32):
                 raise ValueError("Invalid W4B mHC mode or scale stride")
         if self.front_end is FrontEndKind.SOURCE_CONSUMER_SHORT:

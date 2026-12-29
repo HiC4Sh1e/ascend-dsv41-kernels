@@ -6,6 +6,11 @@
 #include <cstdint>
 
 namespace dsv41::attention::detail {
+#ifdef DSV41_VERIFY_EIGHT_ROWS
+constexpr int ProjectionRows = 8;
+#else
+constexpr int ProjectionRows = 6;
+#endif
 __aicore__ inline void init() {
     asc_init();
     if ASCEND_IS_AIV {

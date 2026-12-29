@@ -22,10 +22,10 @@ def run_swa_kv_write(
 
 
 @functools.lru_cache(maxsize=2)
-def _compiled_ctx3_write(int_slot):
+def _compiled_ctx3_write(int_slot, rows=6):
     from .._internal import ascendc
 
-    return ascendc.program("swa_ctx3_i32" if int_slot else "swa_ctx3_i64")
+    return ascendc.program(("swa_ctx3_i32" if int_slot else "swa_ctx3_i64") + ("_t8" if rows == 8 else ""))
 
 
 def run_ctx3_kv_write(
@@ -45,11 +45,12 @@ def run_ctx3_kv_write(
     """
     from .qkv_prelude import swa_cache_view_and_gap
 
-    if kv.shape != (6, 3, 512) or kv.dtype != torch.bfloat16 or not kv.is_contiguous():
+    rows = positions.numel()
+    if rows not in (6, 8) or kv.shape != (rows, 3, 512) or kv.dtype != torch.bfloat16 or not kv.is_contiguous():
         raise ValueError("CTX3 input must be contiguous BF16 [6, 3, 512]")
-    if eps != 1e-20 or positions.shape != (6,) or positions.dtype != torch.int64:
+    if eps != 1e-20 or positions.shape != (rows,) or positions.dtype != torch.int64:
         raise ValueError("CTX3 requires six INT64 positions and epsilon 1e-20")
-    if any(s.shape != (6,) or s.dtype != slots[0].dtype for s in slots) or slots[0].dtype not in (
+    if any(s.shape != (rows,) or s.dtype != slots[0].dtype for s in slots) or slots[0].dtype not in (
         torch.int32,
         torch.int64,
     ):
@@ -60,8 +61,8 @@ def run_ctx3_kv_write(
     if any(x.device != kv.device or not x.is_contiguous() for x in (positions, cos, sin, *gammas, *slots)):
         raise ValueError("CTX3 tensor arguments must be contiguous on the KV device")
     pages, gaps = zip(*(view for view in views if view is not None), strict=True)
-    _compiled_ctx3_write(slots[0].dtype == torch.int32)(
-        kv.view(18, 512),
+    _compiled_ctx3_write(slots[0].dtype == torch.int32, rows)(
+        kv.view(3 * rows, 512),
         *gammas,
         cos.view(-1, 64),
         sin.view(-1, 64),

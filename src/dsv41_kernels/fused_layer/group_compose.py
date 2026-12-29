@@ -64,6 +64,7 @@ class FusedGroupSpec:
     consumer_pitch: int = 0
     consumer_capacity: int = 0
     consumer_dtype: object = None
+    w4a8: bool = False
 
     def __post_init__(self) -> None:
         s = self.layer_spec
@@ -71,7 +72,7 @@ class FusedGroupSpec:
             raise ValueError(f"Unsupported qkv_preload_chunks={self.qkv_preload_chunks}")
         valid_target = s.num_tokens == 6 and not s.swa_only and s.projection_stride == 6 and s.w4b_gsf_stride == 6
         valid_draft = (
-            s.num_tokens == 5
+            s.num_tokens in (5, 7)
             and s.swa_only
             and not self.head_mla_only
             and s.projection_stride in (5, 32)
@@ -79,6 +80,7 @@ class FusedGroupSpec:
         )
         if (
             not (valid_target or valid_draft)
+            or (self.w4a8 and not (valid_draft and self.tail_boundary_moe))
             or s.front_end is not FrontEndKind.R21_MLA
             or s.back_end is not BackEndKind.W4A_N1_FULL
             or s.w4b_mhc_mode != 2
@@ -96,7 +98,7 @@ class FusedGroupSpec:
 
 
 @cache
-def track_f_variants() -> dict[FusedGroupSpec, str]:
+def track_f_variants(*, w4a8: bool = False) -> dict[FusedGroupSpec, str]:
     target = FusedLayerSpec(6, FrontEndKind.R21_MLA, BackEndKind.W4A_N1_FULL, swa_only=False)
     draft = FusedLayerSpec(
         5,
@@ -107,12 +109,26 @@ def track_f_variants() -> dict[FusedGroupSpec, str]:
         projection_stride=32,
         w4b_gsf_stride=32,
     )
+    draft7 = FusedLayerSpec(
+        7,
+        FrontEndKind.R21_MLA,
+        BackEndKind.W4A_N1_FULL,
+        swa_only=True,
+        quant_mode=0,
+        projection_stride=32,
+        w4b_gsf_stride=32,
+    )
+    if w4a8:
+        return {
+            FusedGroupSpec(draft, head_mla_only=False, tail_boundary_moe=True, w4a8=True): "track_f_draft_w4a8",
+            FusedGroupSpec(draft7, head_mla_only=False, tail_boundary_moe=True, w4a8=True): "track_f_draft7_w4a8",
+        }
     import torch
-
     return {
         FusedGroupSpec(target): "track_f_head",
         FusedGroupSpec(target, tail_boundary_moe=True): "track_f_tail",
         FusedGroupSpec(draft, head_mla_only=False, tail_boundary_moe=True): "track_f_draft",
+        FusedGroupSpec(draft7, head_mla_only=False, tail_boundary_moe=True): "track_f_draft7",
         FusedGroupSpec(
             target,
             tail_boundary_moe=True,
@@ -130,9 +146,9 @@ def compile_fused_decode_group(group_spec: FusedGroupSpec, grid: CoreGrid | None
     import torch
 
     active_grid = stream_grid(torch.npu.current_stream(), grid)
-    if group_spec.inline_c1_consumer and active_grid != TRACK_F_GRID:
-        raise RuntimeError("inline_c1_consumer requires the 32/64 Track F grid")
-    name = track_f_variants().get(group_spec)
+    if (group_spec.inline_c1_consumer or group_spec.w4a8) and active_grid != TRACK_F_GRID:
+        raise RuntimeError("Inline C1 and W4A8 draft require the 32/64 Track F grid")
+    name = track_f_variants(w4a8=group_spec.w4a8).get(group_spec)
     if name is None:
         raise RuntimeError(f"Unsupported AscendC Track F specialization {group_spec}")
     return program(name, active_grid)

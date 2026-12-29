@@ -110,7 +110,7 @@ __aicore__ inline void vector(const Qkv& q) {
 namespace dsv41::attention::detail {
 template<int Stride, bool Indexed>
 __aicore__ inline void project(const Qkv& args) {
-    static_assert(Stride == 6 || Stride == 32);
+    static_assert(Stride == ProjectionRows || Stride == 32);
     constexpr uint64_t defaultControl = (1ULL << 60) | (1ULL << 3);
     asc_set_ctrl(defaultControl | (asc_get_ctrl() & (1ULL << 48)));
     if ASCEND_IS_AIC { qkv::cube<Stride, Indexed>(args); }

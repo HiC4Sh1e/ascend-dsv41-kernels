@@ -30,15 +30,18 @@ class VerifyOutput:
 def restore_draft_cache(cache: torch.Tensor, slots: torch.Tensor, ubmem_ctx: UbMemWindowContext) -> None:
     """Gather sharded BF16 [requests,5,129280] cache rows for a dense consumer in place."""
     check_device(cache, slots)
-    check_tensor(cache, (cache.size(0), 5, 129280), torch.bfloat16)
+    steps = cache.shape[1]
+    if steps not in (5, 7):
+        raise ValueError("Expected five or seven draft logits")
+    check_tensor(cache, (cache.size(0), steps, 129280), torch.bfloat16)
     check_tensor(slots, (slots.numel(),))
     if slots.dtype not in (torch.int32, torch.int64):
         raise TypeError("Request slots must be integers")
-    local = cache.new_empty((5, 16160))
+    local = cache.new_empty((steps, 16160))
     for i in range(slots.numel()):
-        launch("restore_rows", 40, cache, index(slots), local, i, ubmem_ctx.rank, cache.size(0), False)
+        launch("restore_rows", steps * 8, cache, index(slots), local, i, ubmem_ctx.rank, cache.size(0), False)
         dense = ubmem_ctx.all_gather_last_dim_2d(local)
-        launch("restore_rows", 40, cache, index(slots), dense, i, ubmem_ctx.rank, cache.size(0), True)
+        launch("restore_rows", steps * 8, cache, index(slots), dense, i, ubmem_ctx.rank, cache.size(0), True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,17 +114,17 @@ def run_tp8_verify_and_sample(
 ) -> VerifyOutput:
     """Verify a single request using greedy pairs or unbiased temperature-one ratio sampling.
 
-    Supply BF16 local logits [M,16160], M=6 (or 7 for the split ratio
+    Supply BF16 local logits [M,16160], M=6 or 8 (or 7 for the split ratio
     kernel), device indices, raw BF16 draft cache [requests,M-1,129280]
     and int64 request seeds. The optional [requests,M-1] draft table and
     [2] prefix counts must describe the same request as the device mapping.
-    Only the contiguous six-row counted path supports fused post-stage.
+    Contiguous six- and eight-row counted paths support fused post-stage.
     """
     ctx = ubmem_ctx
     x = logits
     m = x.shape[0]
-    if m not in (6, 7) or (greedy and m != 6):
-        raise ValueError("Expected six greedy or six/seven ratio rows")
+    if m not in (6, 7, 8) or (greedy and m == 7):
+        raise ValueError("Expected six or eight greedy rows or six to eight ratio rows")
     check_device(
         x,
         idx_mapping,
@@ -191,9 +194,11 @@ def run_tp8_verify_and_sample(
     check_tensor(seeds, (seeds.numel(),), torch.int64)
     if not seeds.numel():
         raise ValueError("Expected at least one request seed")
-    fused = m == 6 and table is not None and cu is not None and table.dtype == torch.int64 and cu.dtype == torch.int32
+    fused = m in (6, 8) and table is not None and cu is not None and table.dtype == torch.int64 and cu.dtype == torch.int32
+    if m == 8 and not fused:
+        raise ValueError("Eight-row ratio verification requires an int64 table and int32 prefix counts")
     if stage is not None and not fused:
-        raise ValueError("Fused staging requires the six-row int64 table and int32 prefix counts")
+        raise ValueError("Fused staging requires an int64 table and int32 prefix counts")
     config, extra = stage.fused_arguments(x) if stage is not None else (None, ())
     if config is not None:
         extra = (*extra, *config)
@@ -201,7 +206,7 @@ def run_tp8_verify_and_sample(
     w = ctx.private_window() if fused and tagged else ctx.window
     if fused:
         grid = stream_grid(torch.npu.current_stream())
-        resolve = compile_fused_verify(idx_mapping.dtype == torch.int64, config is not None, tagged, pause, grid)
+        resolve = compile_fused_verify(idx_mapping.dtype == torch.int64, config is not None, tagged, pause, grid, m)
     else:
         resolve = compile_resolve(m, pause)
     scratch = x.new_empty(72, dtype=torch.int32)

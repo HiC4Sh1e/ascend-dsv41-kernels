@@ -25,12 +25,13 @@ def test_exports(a3_library):
 
 @pytest.mark.parametrize("mx", [True, False])
 @pytest.mark.parametrize("head", [0, 6, 15, 21])
-def test_lookup(a3_cpu, mx, head):
+@pytest.mark.parametrize("tokens", [6, 8])
+def test_lookup(a3_cpu, mx, head, tokens):
     from dsv41_kernels.engram import lookup_pair, run_engram_hash, run_engram_hash_and_lookup
 
     t = a3_cpu
-    ids = t.tensor([2, 3, 8, 4, 9, 1], dtype=t.int32)
-    positions = t.tensor([0, 1, 2, 7, 8, 9])
+    ids = t.tensor([2, 3, 8, 4, 9, 1, 2, 3][:tokens], dtype=t.int32)
+    positions = t.tensor([0, 1, 2, 7, 8, 9, 10, 11][:tokens])
     query = t.tensor([0, 3, 3, 5, 5], dtype=t.int32)
     prior = t.full((4, 3), -1, dtype=t.int32)
     prior[2] = t.tensor([6, -1, 2])
@@ -39,12 +40,12 @@ def test_lookup(a3_cpu, mx, head):
     mult = t.arange(1, 9).reshape(2, 4)
     primes = t.full((2, 3, 8), 13)
     offsets = t.arange(48, dtype=t.int32) % 3
-    active = t.empty(6, dtype=t.bool)
+    active = t.empty(tokens, dtype=t.bool)
     args = (ids, positions, query, t.tensor([5], dtype=t.int32), prior, mapping, mult, primes, offsets, active)
     options = dict(pad_id=11, image_id=8, image_pad_id=9)
-    expected = t.empty((6, 2, 24), dtype=t.int32)
+    expected = t.empty((tokens, 2, 24), dtype=t.int32)
     # Explicit compressed contexts include map rejection, image stops and a missing middle predecessor.
-    for i, context in enumerate([[3], [], [], [5, 7, 11, 3], [], []]):
+    for i, context in enumerate([[3], [], [], [5, 7, 11, 3], [], [], [], []][:tokens]):
         for layer in range(2):
             r = 0
             for j, value in enumerate(context + [11] * (4 - len(context))):
@@ -52,7 +53,7 @@ def test_lookup(a3_cpu, mx, head):
                 if j:
                     a = (j - 1) * 8
                     expected[i, layer, a : a + 8] = r % 13 + offsets[layer * 24 + a : layer * 24 + a + 8]
-    mask = t.tensor([True, True, False, True, False, False])
+    mask = t.tensor([True, True, False, True, False, False, False, False][:tokens])
     for invert in (True, None):
         hashes = run_engram_hash(*args, **options, blocked_mask=invert)
         assert t.equal(hashes, expected) and t.equal(active, ~mask if invert else mask)

@@ -84,10 +84,16 @@ inline Address addr(void* pointer) { return reinterpret_cast<uintptr_t>(pointer)
 #define TRACK_F_GRID(Grid) \
     TRACK_F_EXPORT(dsv41_track_f_head_aic##Grid##_v1, Head, Grid, TargetAbi, TRACK_F_TARGET_ARGS, TRACK_F_KV, {}) \
     TRACK_F_EXPORT(dsv41_track_f_tail_aic##Grid##_v1, Tail, Grid, TargetAbi, TRACK_F_TARGET_ARGS, TRACK_F_KV, {}) \
-    TRACK_F_EXPORT(dsv41_track_f_draft_aic##Grid##_v1, Draft, Grid, DraftAbi, TRACK_F_DRAFT_ARGS, {}, {})
+    TRACK_F_EXPORT(dsv41_track_f_draft_aic##Grid##_v1, Draft, Grid, DraftAbi, TRACK_F_DRAFT_ARGS, {}, {}) \
+    TRACK_F_EXPORT(dsv41_track_f_draft7_aic##Grid##_v1, Draft7, Grid, Draft7Abi, TRACK_F_DRAFT_ARGS, {}, {})
 
+#ifdef DSV41_TRACK_F_DRAFT_W4A8
+TRACK_F_EXPORT(dsv41_track_f_draft_w4a8_aic32_v1, DraftW4A8, 32, DraftAbi, TRACK_F_DRAFT_ARGS, {}, {})
+TRACK_F_EXPORT(dsv41_track_f_draft7_w4a8_aic32_v1, Draft7W4A8, 32, Draft7Abi, TRACK_F_DRAFT_ARGS, {}, {})
+#else
 TRACK_F_GRID(28)
 TRACK_F_GRID(32)
 TRACK_F_GRID(36)
 TRACK_F_EXPORT(dsv41_track_f_m1_20l_aic32_v1, M1, 32, ConsumerAbi, TRACK_F_M1_ARGS, TRACK_F_KV, TRACK_F_C1)
+#endif
 } // namespace dsv41::aot::track_f

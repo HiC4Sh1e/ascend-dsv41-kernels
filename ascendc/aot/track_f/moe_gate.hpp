@@ -102,13 +102,13 @@ __simd_vf__ inline void topK(__ubuf__ float *logits, __ubuf__ float *bias, __ubu
     asc_mem_bar(VST_VLD);
 }
 
-template<class Args> __aicore__ inline void route(const Args &a, int worker) {
+template<bool W4A8 = false, class Args> __aicore__ inline void route(const Args &a, int worker) {
     auto stripe = (__ubuf__ bfloat16_t *)69760;
     auto scratch = (__ubuf__ float *)62592;
     constexpr int Tokens = Args::rows, Routes = Args::routes, Experts = Args::experts;
     constexpr int Top = Routes / Tokens;
     int token = worker - Tokens * 5;
-    if (worker < Tokens * 5) {
+    if (!W4A8 && worker < Tokens * 5) {
         auto payload = (__ubuf__ uint8_t *)80000;
         auto scales = payload + 2048;
         quantizeStripe(stripe, (__ubuf__ bfloat16_t *)scratch, payload, scales);
@@ -116,13 +116,13 @@ template<class Args> __aicore__ inline void route(const Args &a, int worker) {
         int stripeIndex = worker / 5 * 20 + worker % 5;
         write(a.n1_xfp4 + stripeIndex * 512, payload, 512, 0, 4, 2560, 512);
         write(a.n1_sxfp4 + stripeIndex * 32, scales, 32, 0, 4, 160, 32);
-    } else if (token < Tokens) {
+    } else if (token >= 0 && token < Tokens) {
         read(scratch + 1536, asc_load_dev(a.n1_img + token) ? a.n1_visual : a.n1_text, Experts * 4);
     }
-    releaseVector<4>();
+    if constexpr (!W4A8) releaseVector<4>();
     asc_sync_block_wait(PIPE_S, 1);
     if (token >= 0 && token < Tokens) {
-        read(scratch, a.n1_logits + token * Experts * 8, Tokens == 5 ? 4096 : 6144);
+        read(scratch, a.n1_logits + token * Experts * 8, Experts == 128 ? 4096 : 6144);
         asc_sync();
         auto ids = (__ubuf__ int32_t *)(scratch + 2688);
         auto weights = scratch + 2816;
@@ -130,6 +130,10 @@ template<class Args> __aicore__ inline void route(const Args &a, int worker) {
         asc_sync();
         write(a.n1_prob + token * Top, weights, Top * 4);
         write(a.n1_ids + token * Top, ids, Top * 8);
+    }
+    if constexpr (W4A8) {
+        releaseVector<6>();
+        return;
     }
     ffts_cross_core_sync(PIPE_MTE3, ffts(9));
     asc_sync_block_wait(PIPE_S, 9);

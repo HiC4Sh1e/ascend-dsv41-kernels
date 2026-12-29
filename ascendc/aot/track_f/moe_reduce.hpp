@@ -86,7 +86,7 @@ __simd_vf__ inline void deduplicate(__ubuf__ int32_t *ids, __ubuf__ float *prob,
     asc_sub(unique, prefix, one, all);
     asc_reduce_max(total, prefix, valid);
     asc_storealign_1st(meta, total);
-    asc_duplicate_scalar(factor, Tokens == 5 ? 86 : 43);
+    asc_duplicate_scalar(factor, (Routes / Tokens == 3) ? 86 : 43);
     asc_mul(token, route, factor, all);
     asc_shiftright_scalar(token, token, 8, all);
     tokenMask = zero;
@@ -119,8 +119,8 @@ __simd_vf__ inline void deduplicate(__ubuf__ int32_t *ids, __ubuf__ float *prob,
     Int desc, begin, index, packed;
     asc_shiftleft_scalar(tokenMask, tokenMask, 10, all);
     asc_or(desc, expert, tokenMask, all);
-    asc_shiftleft_scalar(begin, lane, 16, all);
-    asc_shiftleft_scalar(count, count, 22, all);
+    asc_shiftleft_scalar(begin, lane, 17, all);
+    asc_shiftleft_scalar(count, count, 23, all);
     asc_or(begin, begin, count, all);
     asc_or(desc, desc, begin, all);
     asc_scatter(meta, desc, (Bits &)prefix, first);
@@ -195,8 +195,8 @@ __aicore__ inline void activate(__gm__ int32_t *meta, __gm__ bfloat16_t *gate, _
             if (wave == 0 ? expert >= split : expert < split || expert >= unique)
                 continue;
             int desc = table[Descriptor + expert];
-            int count = (desc >> 22) & LaneMask;
-            int rank = route - ((desc >> 16) & LaneMask);
+            int count = (desc >> 23) & 15;
+            int rank = route - ((desc >> 17) & LaneMask);
             int slices = planes(count, rank);
             int row = expert * 16 + rowOffset(count, rank);
             read(src, gate + (expert * Tokens + token) * 4 * GateWidth, 4608);
@@ -229,7 +229,7 @@ __aicore__ inline void consume(__gm__ int32_t *meta, __gm__ bfloat16_t *partial)
         clearTile<Tokens>(accum);
         for (int expert = job % 4; expert < unique; expert += 4) {
             int desc = table[Descriptor + expert];
-            int begin = (desc >> 16) & LaneMask, count = (desc >> 22) & LaneMask;
+            int begin = (desc >> 17) & LaneMask, count = (desc >> 23) & 15;
             for (int side = 0; side < 2; ++side) {
                 if (count > 0) asc_sync_intra_wait(PIPE_V, 13 + side);
                 int row = 0;

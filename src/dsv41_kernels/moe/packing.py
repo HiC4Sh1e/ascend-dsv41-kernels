@@ -28,10 +28,16 @@ class TP8MoEShard:
     start: int
     length: int
     width: int
+    quant_mode: str = "W4A4_MXFP4"
+
+    @property
+    def pack_for_local_aot(self) -> bool:
+        return self.quant_mode == "W4A4_MXFP4"
 
     def __post_init__(self) -> None:
         if (
-            self.start < 0
+            self.quant_mode not in ("W4A4_MXFP4", "W4A8_MXFP")
+            or self.start < 0
             or not 0 < self.length <= self.width
             or self.start + self.length > INTERMEDIATE_SIZE
             or self.start % MX_GROUP
@@ -41,15 +47,15 @@ class TP8MoEShard:
             raise ValueError(f"Invalid MXFP intermediate shard {self}")
 
     @classmethod
-    def for_rank(cls, mode: str, rank: int, layer_idx: int) -> TP8MoEShard:
+    def for_rank(cls, mode: str, rank: int, layer_idx: int, *, quant_mode: str = "W4A4_MXFP4") -> TP8MoEShard:
         if not 0 <= rank < TP_SIZE:
             raise ValueError(f"Invalid TP8 rank {rank}")
         if mode == "padded":
-            return cls(288 * rank, 288, 320)
+            return cls(288 * rank, 288, 320, quant_mode)
         if mode == "rotating":
             slot = (rank & 1) ^ (layer_idx & 1)
             width = 320 - 64 * slot
-            return cls(576 * (rank // 2) + 320 * slot, width, width)
+            return cls(576 * (rank // 2) + 320 * slot, width, width, quant_mode)
         raise ValueError(f"Unknown TP8 layout {mode!r}")
 
     def copy_slice(
@@ -130,6 +136,7 @@ def bind_fp4_moe_weights(
     image_mask: torch.Tensor | None,
     *,
     cache_owner: Any = None,
+    w4a8: bool = False,
 ) -> FP4MoEWeights | None:
     """Validate, cache-pack shared/gate tensors, and return FP4MoEWeights."""
     if (
@@ -190,6 +197,7 @@ def bind_fp4_moe_weights(
         visual.detach(),
         mask,
         multiplier,
+        w4a8=w4a8,
     )
 
 
@@ -233,10 +241,10 @@ def _is_internal_npu_format(tensor: torch.Tensor) -> bool:
 def try_mxfp8_odd_k_linear(
     x: torch.Tensor, weight: Any = None, scale: Any = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
-    """Validate 6-row draft MXFP8 linear inputs and dispatch run_mxfp8_odd_k_linear."""
+    """Validate 6- or 8-row draft MXFP8 linear inputs and dispatch run_mxfp8_odd_k_linear."""
     if (
         x.ndim != 2
-        or x.shape[0] != 6
+        or x.shape[0] not in (6, 8)
         or x.dtype != torch.bfloat16
         or x.device.type != "npu"
         or not x.is_contiguous()

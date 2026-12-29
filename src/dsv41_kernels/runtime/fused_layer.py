@@ -11,6 +11,7 @@ from typing import Any, NamedTuple, cast
 import torch
 
 from dsv41_kernels import attention
+from dsv41_kernels._internal.core_grid import TRACK_F_GRID, stream_grid
 from dsv41_kernels._internal.owners import cache_for
 from dsv41_kernels.fused_layer import (
     BackEndKind,
@@ -291,7 +292,9 @@ class FusedDecodeLayerStrategy:
         state.attention_qkv = fp8, scale.view(torch.int16).view(80, 32).T[: self.hooks.consts.shape.target_rows]
         return residual
 
-    def bind_layer_operands(self, layer, following, x, residual, mixes, packed, state, context, metadata, rows):
+    def bind_layer_operands(
+        self, layer, following, x, residual, mixes, packed, state, context, metadata, rows, *, grouped=False
+    ):
         attn, impl, swa = layer.self_attn, layer.self_attn.v41_impl, metadata.swa
         kind = "r21_mla" if self.draft else select_layer_front(impl.role)
         ratio = impl.role.compress_ratio if impl.role.has_long_context else 0
@@ -307,7 +310,20 @@ class FusedDecodeLayerStrategy:
             if w4a is not None and window is not None
             else None
         )
-        qkv_plan = try_prepare_qkv(self.hooks, attn, x, swa, cos, sin, packed) if weights is not None else None
+        # Standalone draft accepts W4A4 only. Decline before preparing an
+        # unpacked QKV input, which has no standalone draft MX entry.
+        if weights is None or (weights.w4a8 and not grouped):
+            return None
+        if weights.w4a8:
+            # The HC boot pack uses ceil scales. Match the standalone W4A8
+            # max-exponent quantizer and the 32-row Track F scale pitch.
+            import torch_npu
+
+            q, sf = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
+            scales = x.new_empty((80, 32), dtype=torch.int16).T[:rows]
+            scales.copy_(sf.view(torch.int16).reshape(rows, 80))
+            packed = q, scales
+        qkv_plan = try_prepare_qkv(self.hooks, attn, x, swa, cos, sin, packed)
         if qkv_plan is None:
             return None
         plan = plans[ratio]
@@ -362,6 +378,9 @@ class FusedDecodeLayerStrategy:
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         shape = self.hooks.consts.shape
         rows = shape.draft_rows if self.draft else shape.target_rows
+        # The combined layer has its own fixed HC wire and scratch layout.
+        if rows != (5 if self.draft else 6):
+            return None
         boundary = (next_layer is None) if self.draft else (layer.layer_idx in _STANDALONE_MOE_LAYERS)
         following = None if boundary else next_layer
         if (
@@ -644,6 +663,7 @@ def _launch_fused_group(
         context,
         metadata,
         rows,
+        grouped=True,
     )
     if head_bound is None:
         return None
@@ -651,6 +671,13 @@ def _launch_fused_group(
     if head_next_mhc is None or (strategy.draft and head_qkv_plan.scale_stride not in (rows, 32)):
         return None
 
+    if head_moe.w4a8 and (
+        not strategy.draft
+        or len(group_layers) != 3
+        or head_qkv_plan.scale_stride != 32
+        or stream_grid(torch.npu.current_stream(x.device)) != TRACK_F_GRID
+    ):
+        return None
     head_front = R21FrontBundle(*head_qkv_plan.args)
     head_entry = (
         head_w4a,
@@ -673,6 +700,8 @@ def _launch_fused_group(
         head_entry,
     )
     if built is None:
+        return None
+    if any(entry[4].w4a8 != head_moe.w4a8 for entry in built[1:]):
         return None
     descriptor = _group_descriptor(model, desc_key, built, group_layers, metadata, stage1_kinds, head_mla.cu)
     if descriptor is None:
@@ -703,6 +732,7 @@ def _launch_fused_group(
     group_spec = FusedGroupSpec(
         layer_spec,
         head_mla_only=(not strategy.draft),
+        w4a8=head_moe.w4a8,
         tail_boundary_moe=tail_boundary_moe,
         inline_c1_consumer=stage1_kinds is not None,
         consumer_pages=1 if c1_ctx is not None else 0,
@@ -745,6 +775,8 @@ def try_forward_target_group(
     if mhc_state is None or start_idx + 1 >= fusion_end:
         return None
     rows = strategy.hooks.consts.shape.target_rows
+    if rows != 6:
+        return None
     head_layer = model.layers[start_idx]
     if head_layer.layer_idx in _STANDALONE_MOE_LAYERS or head_layer.mlp.tp8_decode_shard is None:
         return None
@@ -895,9 +927,10 @@ def try_forward_draft_group(
     hidden_states,
     mhc_state,
 ):
-    """Execute all 3 DSpark draft layers (L0..L2, T=5 SWA) in a single superkernel."""
+    """Execute all 3 DSpark draft layers (L0..L2, T in {5, 7} SWA) in a single superkernel."""
     if (
-        len(layers) < 2
+        strategy.hooks.consts.shape.draft_rows not in (5, 7)
+        or len(layers) < 2
         or mhc_state is None
         or mhc_state.attention_inputs is None
         or mhc_state.attention_qkv is None

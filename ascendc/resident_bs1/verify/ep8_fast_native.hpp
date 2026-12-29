@@ -21,15 +21,39 @@ __aicore__ __forceinline__ void ep8_load_stripes(
                              8u, 16u * bytes / 32u, pitch);
 }
 
-static constexpr uint64_t kW7SlotXBf16      = 28ull * 65536ull; // [6, 5120] BF16 (61,440 B)
-static constexpr uint64_t kW7SlotGateTp8    = 29ull * 65536ull; // 2x 16KiB ping-pong [8, 6, 48] FP32
+#ifndef RESIDENT_VERIFY_KRESM_DEFINED
+#define RESIDENT_VERIFY_KRESM_DEFINED
+#ifndef RESIDENT_VERIFY_M
+#define RESIDENT_VERIFY_M 6
+#endif
+static constexpr int32_t kResM = RESIDENT_VERIFY_M;
+static_assert(kResM == 6 || kResM == 8, "Resident Verify supports M in {6, 8}");
+#endif
+
+// Direct-UB dedicated slots (verified disjoint from Slots 0..27 & 41..45):
+//   M=6: 28=XBf16 (64 KiB, 61,440 B), 29=GateTp8, 30=XFp8, 31=MoeMid8, 32..33=W8WoCrossData, 34..35=W8WoCrossFlags
+//   M=8: 28..29=XBf16 (128 KiB, 81,920 B), 30=GateTp8, 31=XFp8, 32=MoeMid8, 33..36=W8WoCrossData, 37..38=W8WoCrossFlags
+static constexpr uint64_t kW7SlotXBf16      = 28ull * 65536ull;
+static constexpr uint64_t kW7SlotGateTp8    = ((kResM > 6) ? 30ull : 29ull) * 65536ull;
 static constexpr uint64_t kW7GatePeerFlags  = kW7SlotGateTp8 + 32768ull; // 8 x 64B Intra8 peer flags
-static constexpr uint64_t kW7GateLocalFlags = kW7SlotGateTp8 + 33280ull; // 3 x 64B local AIC bid 0..2 flags
+static constexpr uint64_t kW7GateLocalFlags = kW7SlotGateTp8 + 33280ull; // up to 4 x 64B local AIC flags
 static constexpr uint64_t kW7GateSeq        = kW7SlotGateTp8 + 33536ull; // persistent monotonic int32
-static constexpr uint64_t kW7SlotXFp8       = 30ull * 65536ull; // +0: [6,5120] FP8, +32768: [80,16] i16, +36864: sh_mid_q, +38912: sh_mid_sf
-static constexpr uint64_t kW7SlotMoeMid8    = 31ull * 65536ull; // +0: [6,2304] FP8 (13,824 B), +16384: [36,16] i16 (1,152 B)
-static constexpr uint64_t kW8WoCrossData    = 32ull * 65536ull; // Slots 32/33: Stage-3 cross-node WO data ping-pong (61,440 B BF16 or 32,000 B FP8)
-static constexpr uint64_t kW8WoCrossFlags   = 34ull * 65536ull; // Slots 34/35: Stage-3 cross-node WO readiness flags ping-pong (40 * 512 B = 20,480 B)
+static constexpr uint64_t kW7SlotXFp8       = ((kResM > 6) ? 31ull : 30ull) * 65536ull;
+static constexpr uint64_t kW7XFp8SfOff      = (kResM > 6) ? 40960ull : 32768ull; // [M,5120] FP8 = 30720 / 40960 B
+static constexpr uint64_t kW7ShMidQOff      = (kResM > 6) ? 49152ull : 36864ull; // [M,320] FP8 = 1920 / 2560 B
+static constexpr uint64_t kW7ShMidSfOff     = (kResM > 6) ? 53248ull : 38912ull; // [5,16] i16 = 160 B
+static constexpr uint64_t kW7SlotMoeMid8    = ((kResM > 6) ? 32ull : 31ull) * 65536ull; // M=6: 1 slot (31); M=8: 2 slots (32..33, 128 KiB)
+static constexpr uint64_t kW7MoeMid8SfOff   = (kResM > 6) ? 20480ull : 16384ull; // [M,2304] FP8 = 13824 / 18432 B
+static constexpr uint64_t kW8WoCrossData    = ((kResM > 6) ? 34ull : 32ull) * 65536ull; // 2x (64 or 128 KiB) ping-pong
+static constexpr uint64_t kW8WoCrossFlags   = ((kResM > 6) ? 38ull : 34ull) * 65536ull; // 2x 64 KiB readiness flags
+static_assert(kW8WoCrossFlags + 2ull * 65536ull <= 41ull * 65536ull, "W7/W8 slots must stay below kTp8RouteMail (slot 41)");
+static_assert(kW7XFp8SfOff >= static_cast<uint64_t>(kResM) * 5120ull);
+static_assert(kW7ShMidSfOff + 256ull <= 65536ull);
+static_assert(kW7MoeMid8SfOff >= static_cast<uint64_t>(kResM) * 2304ull && kW7MoeMid8SfOff + 1152ull <= 65536ull);
+
+static constexpr uint32_t kUbNormWOff       = (kResM > 6) ? 31744u : 30720u; // ub_y_f32 [M,128] f32 ends at 27648 + M*512
+static constexpr uint32_t kUbQ8Off          = (kResM > 6) ? 44032u : 43520u; // ub_bf [M,128] bf16 ends at 41984 + M*256
+static constexpr uint32_t kUbSf8Off         = (kResM > 6) ? 45056u : 44544u; // ub_q8 [M,128] u8 ends at kUbQ8Off + M*128
 
 static constexpr uint32_t kW7SF8Offset   = 0x03E00001u;
 static constexpr uint32_t kW7SF8MinPlus  = 0x00800000u + kW7SF8Offset;
@@ -40,12 +64,12 @@ static constexpr uint32_t kW7SF8MinPlus  = 0x00800000u + kW7SF8Offset;
 //   - MXFP8 -> ub_q8  (43520u) + ub_sf8    (44544u)
 __simd_vf__ __forceinline__ void vf_w7_rmsnorm_fp4_and_fp8_128(int32_t M) {
     __ubuf__ float* ub_y_f32     = reinterpret_cast<__ubuf__ float*>(27648u);
-    __ubuf__ bfloat16_t* ub_nw   = reinterpret_cast<__ubuf__ bfloat16_t*>(30720u);
+    __ubuf__ bfloat16_t* ub_nw   = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbNormWOff);
     __ubuf__ uint8_t* ub_y_q     = reinterpret_cast<__ubuf__ uint8_t*>(32768u);
     __ubuf__ uint16_t* ub_sf_out = reinterpret_cast<__ubuf__ uint16_t*>(40448u);
     __ubuf__ bfloat16_t* ub_bf   = reinterpret_cast<__ubuf__ bfloat16_t*>(41984u);
-    __ubuf__ uint8_t* ub_q8      = reinterpret_cast<__ubuf__ uint8_t*>(43520u);
-    __ubuf__ uint16_t* ub_sf8    = reinterpret_cast<__ubuf__ uint16_t*>(44544u);
+    __ubuf__ uint8_t* ub_q8      = reinterpret_cast<__ubuf__ uint8_t*>(kUbQ8Off);
+    __ubuf__ uint16_t* ub_sf8    = reinterpret_cast<__ubuf__ uint16_t*>(kUbSf8Off);
 
     vector_bool m32 = asc_create_mask_b32(PAT_ALL);
     vector_bool m16 = asc_create_mask_b16(PAT_ALL);
@@ -85,7 +109,7 @@ __simd_vf__ __forceinline__ void vf_w7_rmsnorm_fp4_and_fp8_128(int32_t M) {
     constexpr uint32_t kSF4Off = 0x00C00001u, kSF4Min = 0x00800000u + kSF4Off;
 
     #pragma unroll
-    for (int32_t m = 0; m < 6; ++m) {
+    for (int32_t m = 0; m < kResM; ++m) {
         if (m < M) {
             vector_float v_inv, y0, y1;
             vector_uint32_t row;
@@ -233,10 +257,10 @@ __simd_callee__ __forceinline__ void ep8_bf16_b32_scales_from_b32(
 // MXFP4 quantization & GM store (x_q, x_sf) runs AFTER bar 10 completely hidden behind Gate + Top-6 + Shared W13!
 __simd_vf__ __forceinline__ void vf_ep8_rmsnorm_bf16_fp8_128(int32_t M) {
     __ubuf__ float* ub_y_f32     = reinterpret_cast<__ubuf__ float*>(27648u);
-    __ubuf__ bfloat16_t* ub_nw   = reinterpret_cast<__ubuf__ bfloat16_t*>(30720u);
+    __ubuf__ bfloat16_t* ub_nw   = reinterpret_cast<__ubuf__ bfloat16_t*>(kUbNormWOff);
     __ubuf__ bfloat16_t* ub_bf   = reinterpret_cast<__ubuf__ bfloat16_t*>(41984u);
-    __ubuf__ uint8_t* ub_q8      = reinterpret_cast<__ubuf__ uint8_t*>(43520u);
-    __ubuf__ uint16_t* ub_sf8    = reinterpret_cast<__ubuf__ uint16_t*>(44544u);
+    __ubuf__ uint8_t* ub_q8      = reinterpret_cast<__ubuf__ uint8_t*>(kUbQ8Off);
+    __ubuf__ uint16_t* ub_sf8    = reinterpret_cast<__ubuf__ uint16_t*>(kUbSf8Off);
     __ubuf__ float* sq_src       = reinterpret_cast<__ubuf__ float*>(37632u);
 
     vector_bool m32 = asc_create_mask_b32(PAT_ALL);
@@ -280,7 +304,7 @@ __simd_vf__ __forceinline__ void vf_ep8_rmsnorm_bf16_fp8_128(int32_t M) {
     vector_bool m32_b16 = asc_create_mask_b16(PAT_VL32);
 
     #pragma unroll
-    for (int32_t m = 0; m < 6; ++m) {
+    for (int32_t m = 0; m < kResM; ++m) {
         if (m < M) {
             vector_float v_inv, y0, y1;
             vector_uint32_t row;
@@ -298,7 +322,12 @@ __simd_vf__ __forceinline__ void vf_ep8_rmsnorm_bf16_fp8_128(int32_t M) {
 
             vector_uint16_t p16, p16_brc;
             vector_float iu0, iu1;
+#ifdef DSV41_ROUTED_W4A8
+            // CANN dynamic MX uses floor(log2(amax)) - 8 for E4M3.
+            ep8_bf16_b32_scales<0x0400u, 0x0400u>(rb0, z_bf, v_7fff, v254_16, idx_b32, m16, p16, iu0, iu1);
+#else
             ep8_bf16_b32_scales<0x03E1u, 0x0461u>(rb0, z_bf, v_7fff, v254_16, idx_b32, m16, p16, iu0, iu1);
+#endif
             asc_gather(p16_brc, p16, idx_01);
             vector_bool ms;
             asc_eq_scalar(ms, lane_mod16, static_cast<uint16_t>(m), m16);
@@ -306,6 +335,12 @@ __simd_vf__ __forceinline__ void vf_ep8_rmsnorm_bf16_fp8_128(int32_t M) {
             asc_select(v_sf8_16, p16_brc, v_sf8_16, ms);
             asc_mul(y0, y0, iu0, m32);
             asc_mul(y1, y1, iu1, m32);
+#ifdef DSV41_ROUTED_W4A8
+            asc_min_scalar(y0, y0, 448.0f, m32);
+            asc_max_scalar(y0, y0, -448.0f, m32);
+            asc_min_scalar(y1, y1, 448.0f, m32);
+            asc_max_scalar(y1, y1, -448.0f, m32);
+#endif
             vector_fp8_e4m3fn_t f0 = asc_float2e4m3_rn_sat(y0, m32, ASC_DISPERSE_FIRST_QUARTER);
             vector_fp8_e4m3fn_t f1 = asc_float2e4m3_rn_sat(y1, m32, ASC_DISPERSE_FIRST_QUARTER);
             vector_uint8_t e01, out8, tmp8;
@@ -342,7 +377,7 @@ __simd_vf__ __forceinline__ void vf_ep8_quant_fp4_only_128(int32_t M) {
     vector_bool m32_b16 = asc_create_mask_b16(PAT_VL32);
 
     #pragma unroll
-    for (int32_t m = 0; m < 6; ++m) {
+    for (int32_t m = 0; m < kResM; ++m) {
         if (m < M) {
             vector_bfloat16_t rb0;
             asc_loadalign(rb0, ub_bf + m * 128);
@@ -401,9 +436,14 @@ __simd_vf__ __forceinline__ void vf_w7_unpack_fp4_to_fp8(
     }
 }
 
-__simd_vf__ __forceinline__ void vf_w7_swiglu_quant_fp8_mx64(
+template <bool Routed, int Rows>
+__simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
     __ubuf__ float* ub_w13, __ubuf__ float* ub_w,
     __ubuf__ uint8_t* ub_q, __ubuf__ int16_t* ub_sf, int32_t M) {
+    // Shared experts use the original paired-row stride and exponent policy.
+    // Routed experts match BF16 QuantMatmul + default DynamicMxQuant (E4M3).
+    constexpr uint32_t offset = Routed ? (8u << 23) : kW7SF8Offset;
+    constexpr uint32_t minimum = Routed ? offset : (1u << 23) + offset;
     vector_bool m_all = asc_create_mask_b32(PAT_ALL);
     vector_bool m_b16 = asc_create_mask_b16(PAT_ALL);
     vector_bool m_b8  = asc_create_mask_b8(PAT_ALL);
@@ -418,19 +458,39 @@ __simd_vf__ __forceinline__ void vf_w7_swiglu_quant_fp8_mx64(
     asc_duplicate_scalar(z_u32, 0u, m_all); asc_duplicate_scalar(v_254, 254u, m_all);
     asc_duplicate_scalar(v_32, 32u, m_all); asc_duplicate_scalar(v_sf_u32, 0u, m_all);
     #pragma unroll
-    for (int32_t m = 0; m < 6; m += 2) {
+    for (int32_t m = 0; m < Rows; m += 2) {
         if (m >= M) continue;
         int32_t m1 = (m + 1 < M) ? (m + 1) : m;
         vector_float g0, u0, e0, y0, w0, g1, u1, e1, y1, w1;
         asc_loadalign(g0, ub_w13 + m * 128); asc_loadalign(u0, ub_w13 + m * 128 + 64);
+        if constexpr (Routed) {
+            vector_bfloat16_t bg0;
+            asc_float2bfloat16_rn(bg0, g0, m_all, ASC_POSITION_EVEN);
+            asc_bfloat162float(g0, bg0, m_b16, ASC_POSITION_EVEN);
+        }
         asc_min(g0, g0, v_cmax, m_all);
+        if constexpr (Routed) {
+            vector_bfloat16_t bu0;
+            asc_float2bfloat16_rn(bu0, u0, m_all, ASC_POSITION_EVEN);
+            asc_bfloat162float(u0, bu0, m_b16, ASC_POSITION_EVEN);
+        }
         asc_min(u0, u0, v_cmax, m_all); asc_max(u0, u0, v_cmin, m_all);
         asc_exp_sub(e0, v_zero, g0, m_all); asc_add(e0, e0, v_one, m_all);
         asc_div(y0, g0, e0, m_all); asc_mul(y0, y0, u0, m_all);
         asc_loadalign_brc_elem(w0, ub_w + m); asc_mul(y0, y0, w0, m_all);
 
         asc_loadalign(g1, ub_w13 + m1 * 128); asc_loadalign(u1, ub_w13 + m1 * 128 + 64);
+        if constexpr (Routed) {
+            vector_bfloat16_t bg1;
+            asc_float2bfloat16_rn(bg1, g1, m_all, ASC_POSITION_EVEN);
+            asc_bfloat162float(g1, bg1, m_b16, ASC_POSITION_EVEN);
+        }
         asc_min(g1, g1, v_cmax, m_all);
+        if constexpr (Routed) {
+            vector_bfloat16_t bu1;
+            asc_float2bfloat16_rn(bu1, u1, m_all, ASC_POSITION_EVEN);
+            asc_bfloat162float(u1, bu1, m_b16, ASC_POSITION_EVEN);
+        }
         asc_min(u1, u1, v_cmax, m_all); asc_max(u1, u1, v_cmin, m_all);
         asc_exp_sub(e1, v_zero, g1, m_all); asc_add(e1, e1, v_one, m_all);
         asc_div(y1, g1, e1, m_all); asc_mul(y1, y1, u1, m_all);
@@ -451,9 +511,9 @@ __simd_vf__ __forceinline__ void vf_w7_swiglu_quant_fp8_mx64(
         asc_select(am0, r0, r1, m_lo); asc_select(am1, r2, r3, m_lo);
         vector_uint32_t eu0 = reinterpret_cast<vector_uint32_t&>(am0);
         vector_uint32_t eu1 = reinterpret_cast<vector_uint32_t&>(am1);
-        asc_max_scalar(eu0, eu0, kW7SF8MinPlus, m_all); asc_max_scalar(eu1, eu1, kW7SF8MinPlus, m_all);
-        asc_add_scalar(eu0, eu0, static_cast<uint32_t>(-kW7SF8Offset), m_all);
-        asc_add_scalar(eu1, eu1, static_cast<uint32_t>(-kW7SF8Offset), m_all);
+        asc_max_scalar(eu0, eu0, minimum, m_all); asc_max_scalar(eu1, eu1, minimum, m_all);
+        asc_add_scalar(eu0, eu0, static_cast<uint32_t>(-offset), m_all);
+        asc_add_scalar(eu1, eu1, static_cast<uint32_t>(-offset), m_all);
         asc_shiftright_scalar(eu0, eu0, 23u, m_all); asc_shiftright_scalar(eu1, eu1, 23u, m_all);
         asc_min(eu0, eu0, v_254, m_all); asc_min(eu1, eu1, v_254, m_all);
         vector_uint32_t l0, h0, l1, h1, p0, p1;
@@ -469,16 +529,40 @@ __simd_vf__ __forceinline__ void vf_w7_swiglu_quant_fp8_mx64(
         asc_sub(iu1, v_254, eu1, m_all); asc_shiftleft_scalar(iu1, iu1, 23u, m_all);
         asc_mul(y0, y0, reinterpret_cast<vector_float&>(iu0), m_all);
         asc_mul(y1, y1, reinterpret_cast<vector_float&>(iu1), m_all);
+        if constexpr (Routed) {
+            // Saturate before conversion. Values above 448 otherwise produced NaNs on P036.
+            asc_min_scalar(y0, y0, 448.0f, m_all);
+            asc_max_scalar(y0, y0, -448.0f, m_all);
+            asc_min_scalar(y1, y1, 448.0f, m_all);
+            asc_max_scalar(y1, y1, -448.0f, m_all);
+        }
         vector_fp8_e4m3fn_t f0 = asc_float2e4m3_rn_sat(y0, m_all, ASC_DISPERSE_FIRST_QUARTER);
         vector_fp8_e4m3fn_t f1 = asc_float2e4m3_rn_sat(y1, m_all, ASC_DISPERSE_FIRST_QUARTER);
         vector_uint8_t e01, out_u8, tmp;
         asc_deintlv(e01, tmp, reinterpret_cast<vector_uint8_t&>(f0), reinterpret_cast<vector_uint8_t&>(f1));
         asc_deintlv(out_u8, tmp, e01, e01);
-        asc_storealign(ub_q + (m >> 1) * 256, out_u8, m_b8);
+        if constexpr (Routed)
+            asc_storealign(ub_q + m * 64, out_u8, asc_create_mask_b8(PAT_VL128));
+        else
+            asc_storealign(ub_q + (m >> 1) * 256, out_u8, m_b8);
     }
     vector_uint16_t sf_ev, sf_od;
     asc_deintlv(sf_ev, sf_od, reinterpret_cast<vector_uint16_t&>(v_sf_u32), reinterpret_cast<vector_uint16_t&>(v_sf_u32));
     asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(ub_sf), sf_ev, m_b16);
+}
+
+__simd_vf__ __forceinline__ void vf_w7_swiglu_quant_fp8_mx64(
+    __ubuf__ float* ub_w13, __ubuf__ float* ub_w,
+    __ubuf__ uint8_t* ub_q, __ubuf__ int16_t* ub_sf, int32_t M) {
+    w7_swiglu_quant_impl<false, kResM>(ub_w13, ub_w, ub_q, ub_sf, M);
+}
+
+template <int Rows>
+__simd_vf__ __forceinline__ void vf_w7_routed_swiglu(
+    __ubuf__ float* ub_w13, __ubuf__ float* ub_w,
+    __ubuf__ uint8_t* ub_q, __ubuf__ int16_t* ub_sf, int32_t M) {
+    static_assert(Rows == 6 || Rows == 8 || Rows == 16);
+    w7_swiglu_quant_impl<true, Rows>(ub_w13, ub_w, ub_q, ub_sf, M);
 }
 
 // Dual-AIV streaming producer: GM (packed FP4) -> UB (80..112 KiB) -> Vector unpack (112..176 KiB) -> L1
@@ -663,7 +747,7 @@ __aicore__ __forceinline__ void w7_run_bf16_gate_tp8_aic(
     }
     const uint32_t lr = static_cast<uint32_t>(my_rank & 7);
     const uint64_t page_off = static_cast<uint64_t>(g_gen & 1) * 16384ull;
-    auto* dst = reinterpret_cast<__gm__ float*>(local_base + kW7SlotGateTp8 + page_off + lr * 1152u) + bid * 16u;
+    auto* dst = reinterpret_cast<__gm__ float*>(local_base + kW7SlotGateTp8 + page_off + lr * (static_cast<uint64_t>(kResM) * 192ull)) + bid * 16u;
     copy_l0c_to_gm(dst, l0c_tile, static_cast<uint32_t>(M), BN, 48u);
     wait_flags<PIPE_M, PIPE_MTE1, kL0S>();
     asc_sync_notify(PIPE_FIX, PIPE_S, EVENT_ID6);
@@ -710,7 +794,7 @@ __aicore__ __attribute__((noinline)) void w7_run_shared_ws13_w8_aic(
 
     const uint64_t sn = static_cast<uint64_t>(shared_inter) * 2u;
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(5120u, static_cast<uintptr_t>(local_base + kW7SlotXFp8));
-    const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + 32768u));
+    const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + kW7XFp8SfOff));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(5120u, reinterpret_cast<uintptr_t>(ws13_q));
     const gm_ptr<int16_t, Major::MN> gm_sfb(sn, reinterpret_cast<uintptr_t>(ws13_sf));
 
@@ -802,10 +886,11 @@ __aicore__ __attribute__((noinline)) void w7_run_shared_ws13_w8_aic(
 }
 
 // 100% Native W4A8 Routed W13 AIC (bid 0..35, 10 panels of BN=128, BK=512 streamed from Dual-AIV UB->L1!)
+template <uint64_t ScaleOffset = kW7XFp8SfOff, bool NativeTile = false, bool Prefill = false>
 __aicore__ __forceinline__ void w7_run_routed_w13_w4a8_aic(
     uint32_t bid, int32_t M, uint32_t my_shared_tiles, bool nz_weights,
     uint64_t local_base, int32_t eid_i32, __gm__ int16_t* w13_sf,
-    asc_load_l2_cache_mode routed_l2) {
+    asc_load_l2_cache_mode routed_l2, uint64_t sx = 0) {
     using namespace deep_gemm;
     constexpr uint32_t BM = 16, BN = 128, BK_A = 1024, BK_B = 512;
     constexpr uint32_t MM = 16, MN = 128, MK = 256;
@@ -825,12 +910,19 @@ __aicore__ __forceinline__ void w7_run_routed_w13_w4a8_aic(
     set_intra_block(PIPE_MTE1, 0, 11u); set_intra_block(PIPE_MTE1, 1, 11u);
 
     const uint64_t eid = static_cast<uint64_t>(eid_i32);
-    const gm_ptr<float8_e4m3_t, Major::K> gm_a(5120u, static_cast<uintptr_t>(local_base + kW7SlotXFp8));
-    const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + 32768u));
+    const gm_ptr<float8_e4m3_t, Major::K> gm_a(5120u, static_cast<uintptr_t>(Prefill ? local_base : local_base + kW7SlotXFp8));
+    const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + ScaleOffset));
     const gm_ptr<int16_t, Major::MN> gm_sfb(4608u, reinterpret_cast<uintptr_t>(w13_sf) + eid * 80u * 4608u * sizeof(int16_t));
 
-    copy_gm_to_l1_mx(l1_sfa[0], gm_sfa.index(0, 0), static_cast<uint32_t>(M), kSFPairs);
-    res_load_sf_b(nz_weights, l1_sfb[0], gm_sfb, bid * BN, 0, BN, kSFPairs, 1u, routed_l2);
+    if constexpr (Prefill)
+        copy_gm_to_l1_mx(l1_sfa[0], gm_ptr<int16_t, Major::K>(80, sx), M, kSFPairs);
+    else
+        copy_gm_to_l1_mx(l1_sfa[0], gm_sfa.index(0, 0), static_cast<uint32_t>(M), kSFPairs);
+    if constexpr (NativeTile)
+        res_nz_copy(l1_sfb[0].ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(w13_sf),
+                    1, 20480, 20480, routed_l2);
+    else
+        res_load_sf_b(nz_weights, l1_sfb[0], gm_sfb, bid * BN, 0, BN, kSFPairs, 1u, routed_l2);
     for (uint32_t kb = 0; kb < 5u; ++kb)
         copy_gm_to_l1(l1a[kb], gm_a.index(0, kb * BK_A), static_cast<uint32_t>(M), BK_A);
     asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
@@ -880,6 +972,7 @@ __aicore__ __forceinline__ void w7_run_routed_w13_w4a8_aic(
 }
 
 // 100% Native W4A8 Routed W2 AIC (bid 0..31, 6 panels of BN=160, BK=384, MN=80 streamed from Dual-AIV UB->L1!)
+template <uint64_t ScaleOffset = kW7MoeMid8SfOff>
 __aicore__ __forceinline__ void w7_run_routed_w2_w4a8_aic(
     uint32_t bid, int32_t M, bool nz_weights,
     uint64_t local_base, int32_t eid_i32, __gm__ int16_t* w2_sf,
@@ -907,7 +1000,7 @@ __aicore__ __forceinline__ void w7_run_routed_w2_w4a8_aic(
         set_intra_block(PIPE_MTE1, 0, 11u); set_intra_block(PIPE_MTE1, 1, 11u);
 
         const gm_ptr<float8_e4m3_t, Major::K> gm_a(2304u, static_cast<uintptr_t>(local_base + kW7SlotMoeMid8));
-        const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotMoeMid8 + 16384u));
+        const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotMoeMid8 + ScaleOffset));
         copy_gm_to_l1_mx(l1_sfa[0], gm_sfa.index(0, 0), static_cast<uint32_t>(M), kSFPairs);
         for (uint32_t p = 0; p < 6u; ++p)
             copy_gm_to_l1(l1a[p], gm_a.index(0, p * BK), static_cast<uint32_t>(M), BK);
@@ -983,8 +1076,8 @@ __aicore__ __forceinline__ void w7_preload_shared_ws2_a_aic(
         const uint32_t sfp = k_sh / 64u;
         const l1_ptr<float8_e4m3_t, Major::K> sh2_a(BM, k_sh, 500u * 1024u);
         const l1_ptr<int16_t> sh2_sfa(BM, sfp, 506u * 1024u);
-        const gm_ptr<float8_e4m3_t, Major::K> gm_a(k_sh, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + 36864u));
-        const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + 38912u));
+        const gm_ptr<float8_e4m3_t, Major::K> gm_a(k_sh, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + kW7ShMidQOff));
+        const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + kW7ShMidSfOff));
         copy_gm_to_l1(sh2_a[0], gm_a.index(0, 0), static_cast<uint32_t>(M), k_sh);
         copy_gm_to_l1_mx(sh2_sfa[0], gm_sfa.index(0, 0), static_cast<uint32_t>(M), sfp);
     }
@@ -1070,7 +1163,7 @@ __aicore__ __forceinline__ void w7_run_routed_w13_w8_aic(
     const uint64_t eid = static_cast<uint64_t>(eid_i32);
     const uint32_t n_off = bid * BN;
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(5120u, static_cast<uintptr_t>(local_base + kW7SlotXFp8));
-    const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + 32768u));
+    const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotXFp8 + kW7XFp8SfOff));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(5120u, reinterpret_cast<uintptr_t>(w13_q) + eid * 4608ull * 5120ull);
     const gm_ptr<int16_t, Major::MN> gm_sfb(4608u, reinterpret_cast<uintptr_t>(w13_sf) + eid * 80ull * 4608ull * sizeof(int16_t));
 
@@ -1163,7 +1256,7 @@ __aicore__ __forceinline__ void w7_run_routed_w2_w8_aic(
 
         wait_intra_block(PIPE_MTE2, 0, 14); // W13 SwiGLU moe_mid8 ready!
         const gm_ptr<float8_e4m3_t, Major::K> gm_a(2304u, static_cast<uintptr_t>(local_base + kW7SlotMoeMid8));
-        const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotMoeMid8 + 16384u));
+        const gm_ptr<int16_t, Major::MN> gm_sfa(16u, static_cast<uintptr_t>(local_base + kW7SlotMoeMid8 + kW7MoeMid8SfOff));
         copy_gm_to_l1_mx(l1_sfa[0], gm_sfa.index(0, 0), static_cast<uint32_t>(M), kSFPairs);
         for (uint32_t kb = 0; kb < 3u; ++kb)
             copy_gm_to_l1(l1a[kb], gm_a.index(0, kb * BK), static_cast<uint32_t>(M), BK);

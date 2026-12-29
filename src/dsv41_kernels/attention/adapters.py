@@ -128,7 +128,7 @@ def prepare_decode_qkv_buffers(
     """Validate decode QKV prelude tensors, quantize/repack activation, and allocate scratch."""
     rows = hidden.shape[0]
     if (
-        rows not in (5, 6)
+        rows not in (5, 6, 7, 8)
         or hidden.shape != (rows, 5120)
         or hidden.dtype != torch.bfloat16
         or not hidden.is_contiguous()
@@ -178,7 +178,7 @@ def prepare_decode_qkv_buffers(
             return None
         activation = activation[:rows]
         activation_scale = activation_scale[:rows]
-    elif rows == 5:
+    elif rows in (5, 7):
         activation, activation_scale = draft_mx(hidden)
     else:
         if per_token_cast_fn is None:
@@ -261,12 +261,12 @@ def run_qkv_source_consumer_checked(
     from . import run_qkv_source_consumer, supports_source_consumer
 
     common = dict(block_table=block_table, cu_seqlens_q=query_start_loc, seqused_k=cache_seq_lens)
-    index_query = hidden.new_empty((6, 2048), dtype=torch.uint8)
-    index_scales = hidden.new_empty((6, 128), dtype=torch.uint8)
-    index_weight_out = hidden.new_empty((6, 32), dtype=torch.float32)
+    index_query = hidden.new_empty((hidden.shape[0], 2048), dtype=torch.uint8)
+    index_scales = hidden.new_empty((hidden.shape[0], 128), dtype=torch.uint8)
+    index_weight_out = hidden.new_empty((hidden.shape[0], 32), dtype=torch.float32)
     if not supports_source_consumer(
-        index_query.view(6, 32, 64),
-        index_scales.view(6, 32, 2, 2),
+        index_query.view(hidden.shape[0], 32, 64),
+        index_scales.view(hidden.shape[0], 32, 2, 2),
         index_weight_out,
         cache,
         common,
@@ -286,7 +286,7 @@ def run_qkv_source_consumer_checked(
         index_weight=index_weights[0],
         index_scale=index_weights[1],
         index_head_weight=index_weights[2],
-        index_weight_partial=hidden.new_empty((96, 32), dtype=torch.float32),
+        index_weight_partial=hidden.new_empty((16 * hidden.shape[0], 32), dtype=torch.float32),
         index_query=index_query,
         index_query_scales=index_scales,
         index_query_weight=index_weight_out,
@@ -298,7 +298,7 @@ def run_qkv_source_consumer_checked(
         used=cache_seq_lens,
         candidates=candidates,
         counts=counts,
-        scores=hidden.new_empty((6, 32768), dtype=torch.uint16),
+        scores=hidden.new_empty((hidden.shape[0], 32768), dtype=torch.uint16),
         out=out,
         lengths=lengths,
     )
@@ -325,8 +325,8 @@ def _validate_source_wk_and_planes(
         )
         or flat is None
         or flat.ndim != 1
-        or flat.numel() < 6
-        or slots.shape != (6, 2)
+        or flat.numel() < hidden.shape[0]
+        or slots.shape != (hidden.shape[0], 2)
         or any(
             t.dtype not in (torch.int32, torch.int64) or t.device != hidden.device or not t.is_contiguous()
             for t in (slots, flat)
@@ -387,7 +387,7 @@ def run_source_cache_publish_checked(
         or t.dtype != torch.float32
         or t.device != hidden.device
         or not t.is_contiguous()
-        or t.numel() != 6 * 64
+        or t.numel() != hidden.shape[0] * 64
         for t in (cos, sin)
     ):
         return None
@@ -400,9 +400,9 @@ def run_source_cache_publish_checked(
     weight, scratch, gamma, state_args, ring_pages, compressor_eps = source_proj
     if wait_compressor_fn is not None:
         wait_compressor_fn()
-    iq = hidden.new_empty((6, 2048), dtype=torch.uint8)
-    iq_scale = hidden.new_empty((6, 128), dtype=torch.uint8)
-    iq_weight = hidden.new_empty((6, 32), dtype=torch.float32)
+    iq = hidden.new_empty((hidden.shape[0], 2048), dtype=torch.uint8)
+    iq_scale = hidden.new_empty((hidden.shape[0], 128), dtype=torch.uint8)
+    iq_weight = hidden.new_empty((hidden.shape[0], 32), dtype=torch.float32)
     reindex_layout = None
     reindex_args: tuple[Any, ...] = ()
     from . import run_source_cache_publish, supports_source_consumer
@@ -414,8 +414,8 @@ def run_source_cache_publish_checked(
             all(isinstance(t, torch.Tensor) for t in (table, cu, used, positions, residual))
             and table.shape[1] * key.shape[1] <= 16384
             and supports_source_consumer(
-                iq.view(6, 32, 64),
-                iq_scale.view(6, 32, 2, 2),
+                iq.view(hidden.shape[0], 32, 64),
+                iq_scale.view(hidden.shape[0], 32, 2, 2),
                 iq_weight,
                 (key, scale),
                 dict(block_table=table, cu_seqlens_q=cu, seqused_k=used),
@@ -429,7 +429,7 @@ def run_source_cache_publish_checked(
         ):
             if wait_reindex_fn is not None:
                 wait_reindex_fn()
-            scores = hidden.new_empty((6, 32768), dtype=torch.uint16)
+            scores = hidden.new_empty((hidden.shape[0], 32768), dtype=torch.uint16)
             reindex_layout = (key.shape[0], key.stride(0), table.shape[1], positions.dtype)
             reindex_args = (
                 key.flatten(1),
@@ -438,7 +438,7 @@ def run_source_cache_publish_checked(
                 positions,
                 cu,
                 used,
-                candidates.view(6, 2048),
+                candidates.view(hidden.shape[0], 2048),
                 residual,
                 scores,
                 out,
@@ -448,19 +448,19 @@ def run_source_cache_publish_checked(
         *args,
         hidden,
         *index_weights,
-        hidden.new_empty((96, 32), dtype=torch.float32),
+        hidden.new_empty((16 * hidden.shape[0], 32), dtype=torch.float32),
         iq,
         iq_scale,
         iq_weight,
-        hidden.new_empty((6, 512)),
+        hidden.new_empty((hidden.shape[0], 512)),
         wk_weight.detach(),
         knorm_weight.detach(),
-        cos.view(6, 64),
-        sin.view(6, 64),
-        hidden.new_empty((6, 128)),
-        hidden.new_empty((6, 128)),
-        hidden.new_empty((6, 64), dtype=torch.uint8),
-        hidden.new_empty((6,), dtype=torch.int32).view(torch.uint32),
+        cos.view(hidden.shape[0], 64),
+        sin.view(hidden.shape[0], 64),
+        hidden.new_empty((hidden.shape[0], 128)),
+        hidden.new_empty((hidden.shape[0], 128)),
+        hidden.new_empty((hidden.shape[0], 64), dtype=torch.uint8),
+        hidden.new_empty((hidden.shape[0],), dtype=torch.int32).view(torch.uint32),
         *source_indices(slots, flat),
         *cache_planes,
         *pitches,
@@ -480,9 +480,9 @@ def run_source_cache_publish_checked(
         reindex_layout=reindex_layout,
     )
     return (
-        args[17].view(6, 8, 512),
-        iq.view(6, 32, 64),
-        iq_scale.view(6, 32, 2, 2),
+        args[17].view(hidden.shape[0], 8, 512),
+        iq.view(hidden.shape[0], 32, 64),
+        iq_scale.view(hidden.shape[0], 32, 2, 2),
         iq_weight,
         reindex_layout is not None,
     )
@@ -542,19 +542,19 @@ def run_short_candidate_source_checked(
         *args,
         hidden,
         *index_weights,
-        hidden.new_empty((96, 32), dtype=torch.float32),
-        hidden.new_empty((6, 2048), dtype=torch.uint8),
-        hidden.new_empty((6, 128), dtype=torch.uint8),
-        hidden.new_empty((6, 32), dtype=torch.float32),
-        hidden.new_empty((6, 512)),
+        hidden.new_empty((16 * hidden.shape[0], 32), dtype=torch.float32),
+        hidden.new_empty((hidden.shape[0], 2048), dtype=torch.uint8),
+        hidden.new_empty((hidden.shape[0], 128), dtype=torch.uint8),
+        hidden.new_empty((hidden.shape[0], 32), dtype=torch.float32),
+        hidden.new_empty((hidden.shape[0], 512)),
         wk_weight.detach(),
         knorm_weight.detach(),
-        cos.view(6, 64),
-        sin.view(6, 64),
-        hidden.new_empty((6, 128)),
-        hidden.new_empty((6, 128)),
-        hidden.new_empty((6, 64), dtype=torch.uint8),
-        hidden.new_empty((6,), dtype=torch.int32).view(torch.uint32),
+        cos.view(hidden.shape[0], 64),
+        sin.view(hidden.shape[0], 64),
+        hidden.new_empty((hidden.shape[0], 128)),
+        hidden.new_empty((hidden.shape[0], 128)),
+        hidden.new_empty((hidden.shape[0], 64), dtype=torch.uint8),
+        hidden.new_empty((hidden.shape[0],), dtype=torch.int32).view(torch.uint32),
         *source_indices(slots, flat),
         *cache_planes,
         *pitches,
@@ -566,10 +566,10 @@ def run_short_candidate_source_checked(
         eps,
         positions,
         used,
-        topk_indices[:6],
-        topk_lengths[:6].view(6),
-        candidates[:6].view(6, 2048),
-        candidate_lengths[:6].view(6),
+        topk_indices[:hidden.shape[0]],
+        topk_lengths[:hidden.shape[0]].view(hidden.shape[0]),
+        candidates[:hidden.shape[0]].view(hidden.shape[0], 2048),
+        candidate_lengths[:hidden.shape[0]].view(hidden.shape[0]),
         hidden.new_empty((1024,), dtype=torch.int32),
         projection_stride=stride,
         cache_page_rows=128,
@@ -743,19 +743,21 @@ def run_draft_swa_inputs_checked(
     prepared_out: list[Any] | None = None,
 ) -> tuple[bool, torch.Tensor | None]:
     """Validate 5-row draft SWA metadata tensors and run fused SWA inputs (+ optional plan)."""
+    steps = positions.numel()
     int_dtypes = (torch.int32, torch.int64)
     if (
-        positions.shape != (5,)
+        steps not in (5, 7)
+        or positions.shape != (steps,)
         or positions.dtype not in int_dtypes
-        or slots.shape != (5,)
+        or slots.shape != (steps,)
         or slots.dtype not in int_dtypes
         or cu.shape != (2,)
         or cu.dtype != torch.int32
         or seq_lens.shape != (1,)
         or seq_lens.dtype != torch.int32
-        or indices.shape != (5, 1, 256)
+        or indices.shape != (steps, 1, 256)
         or indices.dtype != torch.int32
-        or lengths.shape != (5, 1)
+        or lengths.shape != (steps, 1)
         or lengths.dtype != torch.int32
         or any(
             t.device != positions.device or not t.is_contiguous()
@@ -765,11 +767,11 @@ def run_draft_swa_inputs_checked(
         return False, None
     from . import build_draft_table, build_qsmla_n8_metadata, run_draft_swa_inputs5
 
-    table = cache_for(cache_owner).get("native_draft_smla_table")
+    table = cache_for(cache_owner).get(("native_draft_smla_table", steps))
     if table is None and not torch.npu.is_current_stream_capturing():
-        table = build_draft_table(positions.device, build_qsmla_n8_metadata)
+        table = build_draft_table(positions.device, build_qsmla_n8_metadata, steps)
         if cache_owner is not None:
-            cache_for(cache_owner)["native_draft_smla_table"] = table
+            cache_for(cache_owner)[("native_draft_smla_table", steps)] = table
     if (
         table is not None
         and not device_metadata_enabled
@@ -778,7 +780,7 @@ def run_draft_swa_inputs_checked(
     ):
         from ..spec_decode.markov import run_swa_plan5
 
-        plan_key = (0, 5)
+        plan_key = (0, steps)
         if plan_key not in native_smla_buffers:
             native_smla_buffers[plan_key] = torch.empty_like(a5_smla_metadata)
         native_plan = native_smla_buffers[plan_key]
@@ -878,12 +880,12 @@ def run_native_smla_plan_checked(
     )
     from .qsmla_n8 import _get_cube_core_num
 
-    if plan_ratio == 0 and metadata_tokens == 5 and noncausal and window_size == 128:
-        table = cache_for(cache_owner).get("native_draft_smla_table")
+    if plan_ratio == 0 and metadata_tokens in (5, 7) and noncausal and window_size == 128:
+        table = cache_for(cache_owner).get(("native_draft_smla_table", metadata_tokens))
         if table is None and not torch.npu.is_current_stream_capturing():
-            table = build_draft_table(native_plan.device, build_qsmla_n8_metadata)
+            table = build_draft_table(native_plan.device, build_qsmla_n8_metadata, metadata_tokens)
             if cache_owner is not None:
-                cache_for(cache_owner)["native_draft_smla_table"] = table
+                cache_for(cache_owner)[("native_draft_smla_table", metadata_tokens)] = table
         if table is not None:
             copy_draft_plan(native_plan, table, req_query_start_loc)
             return
@@ -1008,7 +1010,7 @@ def validate_c1_source_projection(
         or not weight.is_contiguous()
     ):
         return None
-    return weight.detach(), hidden.new_empty((6, 512)), norm_weight.detach(), (), 0, float(eps)
+    return weight.detach(), hidden.new_empty((hidden.shape[0], 512)), norm_weight.detach(), (), 0, float(eps)
 
 
 def bind_c2_decode_tensors(
@@ -1023,11 +1025,11 @@ def bind_c2_decode_tensors(
     """Validate six-row C2 decode compressor tensors and return kernel operands."""
     if (
         weight is None
-        or hidden.shape != (6, 5120)
+        or hidden.shape not in ((6, 5120), (8, 5120))
         or hidden.dtype != torch.bfloat16
         or not hidden.is_contiguous()
         or hidden.device.type != "npu"
-        or max_query_len < 6
+        or max_query_len < hidden.shape[0]
         or meta is None
         or meta.shape != (5, 1)
         or meta.dtype != torch.int32
@@ -1049,8 +1051,8 @@ def try_compress_c2_decode(
     """Allocate C2 decode scratch and invoke run_c2_compress."""
     from .c2_compress import run_c2_compress
 
-    projected = hidden.new_empty((6, 1024), dtype=torch.float32)
-    out = hidden.new_empty((6, 512))
+    projected = hidden.new_empty((hidden.shape[0], 1024), dtype=torch.float32)
+    out = hidden.new_empty((hidden.shape[0], 512))
     run_c2_compress(hidden, weight, projected, gamma, meta, ring, out, eps)
     return out
 
@@ -1062,8 +1064,8 @@ def validate_opt41_replay_key_tensors(
     query: torch.Tensor,
     seq: torch.Tensor,
 ) -> bool:
-    """Validate host and device tensors for 6-row OPT-41 metadata replay."""
-    return not (
+    """Validate host and device tensors for 6-row or 8-row OPT-41 metadata replay."""
+    if (
         prefill is None
         or prefill.device.type != "cpu"
         or prefill.numel() != 1
@@ -1071,11 +1073,15 @@ def validate_opt41_replay_key_tensors(
         or cpu_query.device.type != "cpu"
         or cpu_query.shape != (2,)
         or int(cpu_query[0]) != 0
-        or int(cpu_query[1]) != 6
+    ):
+        return False
+    rows = int(cpu_query[1])
+    return not (
+        rows not in (6, 8)
         or pos is None
         or pos.device.type != "npu"
         or pos.dtype != torch.int64
-        or pos.shape != (6,)
+        or pos.shape != (rows,)
         or query.shape != (2,)
         or query.dtype != torch.int32
         or seq.shape != (1,)
@@ -1098,13 +1104,16 @@ def build_opt41_replay_plan(
     query: torch.Tensor,
 ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
     """Validate OPT-41 replay buffers and pack arguments/options for run_opt41_attn_meta."""
-    if any(t.shape != (1,) or t.dtype != torch.int32 or t.device != seq.device for t in (dst, *(lengths or ()))):
+    num_tokens = positions.shape[0] if positions.ndim == 1 else 0
+    if num_tokens not in (6, 8) or any(
+        t.shape != (1,) or t.dtype != torch.int32 or t.device != seq.device for t in (dst, *(lengths or ()))
+    ):
         return None
     if window is not None:
         size, indices, counts = window
         if (
-            indices.numel() != 6 * size
-            or counts.numel() != 6
+            indices.numel() != num_tokens * size
+            or counts.numel() != num_tokens
             or any(t.dtype != torch.int32 or t.device != seq.device or not t.is_contiguous() for t in (indices, counts))
         ):
             return None
@@ -1114,12 +1123,12 @@ def build_opt41_replay_plan(
         if (
             meta_block_table.data_ptr() != block_table.data_ptr()
             or ctrl.shape != (5, 1)
-            or mask.shape != (6,)
-            or src_pos.shape != (6,)
+            or mask.shape != (num_tokens,)
+            or src_pos.shape != (num_tokens,)
             or src0.shape[-1] != 64
             or src0.stride() != src1.stride()
-            or cos.shape != (6, 1, 1, 64)
-            or sin.shape != (6, 1, 1, 64)
+            or cos.shape != (num_tokens, 1, 1, 64)
+            or sin.shape != (num_tokens, 1, 1, 64)
             or cos.stride() != sin.stride()
         ):
             return None
@@ -1135,7 +1144,7 @@ def build_opt41_replay_plan(
         if (
             not 0 < length <= 1048576
             or any(t.shape != (length, 1, 1, 64) for t in rope_tables)
-            or any(t.shape != (6, 1, 1, 64) for t in rope_outputs)
+            or any(t.shape != (num_tokens, 1, 1, 64) for t in rope_outputs)
             or any(
                 t.device != seq.device or t.dtype != torch.float32 or not t.is_contiguous()
                 for t in rope_tables + rope_outputs
@@ -1148,16 +1157,16 @@ def build_opt41_replay_plan(
     for _, job in jobs:
         if (
             job.batch_key() is None
-            or job.num_tokens != 6
+            or job.num_tokens != num_tokens
             or job.num_actual_reqs != 1
-            or job.num_actual_tokens != 6
+            or job.num_actual_tokens != num_tokens
             or job.compress_ratio not in (1, 2)
             or job.page_size not in (64, 128)
             or not 0 < job.slots.stride(0) <= (1 << 24)
             or job.slots.dtype != first_dtype
-            or job.slots.shape != (6,)
-            or job.coordinates.shape != (6, 2)
-            or job.flat_slots.shape != (6,)
+            or job.slots.shape != (num_tokens,)
+            or job.coordinates.shape != (num_tokens, 2)
+            or job.flat_slots.shape != (num_tokens,)
             or job.positions.data_ptr() != positions.data_ptr()
             or job.query_start_loc.data_ptr() != query.data_ptr()
             or job.positions.stride(0) != 1
@@ -1209,7 +1218,7 @@ def build_opt41_replay_plan(
         cos.stride(-1),
     )
     options = dict(
-        num_tokens=6,
+        num_tokens=num_tokens,
         num_history_requests=0,
         num_packed_rows=len(jobs),
         HAS_C2_LENS=lengths is not None,

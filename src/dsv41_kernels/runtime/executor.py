@@ -89,9 +89,13 @@ class TargetSpecializedDecoder:
             return
         from .resident_verify import ResidentVerify
 
+        rows = self._strategy.hooks.consts.shape.target_rows
+        if rows not in (6, 8):
+            del self._tail
+            return
         tail = [self._tail["mtp.0.hc_attn_" + suffix] for suffix in ("fn", "scale", "base")]
         self.resident = ResidentVerify(
-            self.model, tp.device_communicator.ubmem_ctx, tp.device_group, tp.cpu_group, tail
+            self.model, tp.device_communicator.ubmem_ctx, tp.device_group, tp.cpu_group, tail, num_tokens=rows
         )
         del self._tail
 
@@ -163,13 +167,15 @@ class TargetSpecializedDecoder:
         resident = getattr(self, "resident", None)
         if (
             resident is not None
+            and resident.num_tokens == rows
             and initial is not None
             and not model.engram_rotated
             and model.aux_hidden_state_layers == (37, 38, 39)
             and engram_pending is None
-            and all(
-                isinstance(lookups.get(j), torch.Tensor) and lookups[j].shape in ((6, 6144), (6, 768)) for j in (1, 14)
-            )
+            and isinstance(lookups.get(1), torch.Tensor)
+            and isinstance(lookups.get(14), torch.Tensor)
+            and lookups[1].shape == lookups[14].shape
+            and lookups[1].shape in ((rows, 6144), (rows, 768))
         ):
             return resident.run(model, self._strategy.hooks, initial, positions, lookups, self)
         if self.submit_metadata is not None:

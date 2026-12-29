@@ -96,6 +96,7 @@ class FP4MoEWeights:
     visual_bias: torch.Tensor | None = None
     image_mask: torch.Tensor | None = None
     multiplier: float = 1.0
+    w4a8: bool = False
 
 
 class TP8FP4MoERunner:
@@ -129,6 +130,8 @@ class TP8FP4MoERunner:
 
         rows, experts, topk = (DSPARK_TOKENS, DSPARK_EXPERTS, 3) if self.draft else (TARGET_TOKENS, TARGET_EXPERTS, 6)
         tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+        if tokens == (7 if self.draft else 8):
+            rows = tokens
         if tokens < 1:
             raise ValueError("Local FP4 experts require at least one hidden-state row")
         check_tensor(hidden_states, (tokens, H), torch.bfloat16)
@@ -153,7 +156,7 @@ class TP8FP4MoERunner:
         grid = stream_grid(npu.current_stream())
         compiling_graph = npu.is_current_stream_capturing()
         if (
-            tokens > TARGET_TOKENS
+            tokens > rows
             and not self.draft
             and self.config.slices == 4
             and not compiling_graph
@@ -172,7 +175,7 @@ class TP8FP4MoERunner:
             tsplit=self.config.tsplit,
             fast_gate=self.config.fast_gate,
         )
-        single = compile_local_fp4(config, draft=self.draft, batched=False, grid=grid)
+        single = compile_local_fp4(config, draft=self.draft, batched=False, rows=rows, grid=grid)
         batched = not self.draft and rows < tokens <= 2048 and not compiling_graph
         program = compile_local_fp4(config, draft=False, batched=True, grid=grid) if batched else single
         ids = topk_ids.to(torch.int64).contiguous()
@@ -201,7 +204,7 @@ class TP8FP4MoERunner:
             s2,
             workspace("down_partial", (4 * rows, H), torch.bfloat16),
         )
-        dedup = workspace("dedup", (DEDUP_META_I32,), torch.int32)
+        dedup = workspace("dedup", (160 if rows in (7, 8) else DEDUP_META_I32,), torch.int32)
         groups = (tokens + pad) // rows
         output = torch.empty_like(hidden)
         ids = ids.view(groups, routes)

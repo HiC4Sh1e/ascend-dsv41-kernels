@@ -34,7 +34,7 @@ static constexpr uint32_t kTp8B = 0u;
 static constexpr uint32_t kTp8SfB = kTp8B + 32768u * kTp8Slots;
 static constexpr uint32_t kTp8SfA = kTp8SfB;
 static constexpr uint32_t kTp8AllA = kTp8SfB + 2048u * kTp8Slots;
-static constexpr uint32_t kTp8AllSfA = kTp8AllA + 88u * 1024u;
+static constexpr uint32_t kTp8AllSfA = kTp8AllA + ((kResM > 6) ? 112u : 88u) * 1024u;
 static_assert(kTp8AllSfA + 8u * 1024u <= 448u * 1024u);
 
 __aicore__ __forceinline__ void tp8_load_b_slot(
@@ -84,7 +84,8 @@ __aicore__ __forceinline__ void tp8_receive_w2_ids(
     wait_intra_block(PIPE_S, 0, 3);
     auto* mb64 = reinterpret_cast<__gm__ uint64_t*>(local_base + kTp8RouteMail + static_cast<uint64_t>(bid) * 128ull);
     int32_t idx = 0;
-    for (int32_t wi = 1; idx < tp8_U; ++wi) {
+    constexpr int32_t kW2ListWordStart = (kResM > 6) ? 2 : 1;
+    for (int32_t wi = kW2ListWordStart; idx < tp8_U; ++wi) {
         const uint64_t wv = asc_load_dev(mb64 + wi);
         for (int32_t k = 0; k < 7 && idx < tp8_U; ++k, ++idx)
             tp8_eids[idx] = static_cast<uint16_t>((wv >> (static_cast<uint32_t>(k) * 9u)) & 0x1FFu);
@@ -283,3 +284,213 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
     asc_sync_notify(PIPE_FIX, PIPE_M, EVENT_ID7);
     asc_sync_wait(PIPE_FIX, PIPE_M, EVENT_ID7);
 }
+
+#ifdef DSV41_ROUTED_W4A8
+// M=6 (U<=36, 162 tiles): data fits in 1-slot kW7SlotMoeMid8 (62,208 B), scales at kW7SlotXFp8+40960 (5,184 B).
+// M=8 (U<=48, 216 tiles): kW7SlotMoeMid8 is 2-slot (128 KiB): data 110,592 B + scales 6,912 B at +114,688 B.
+constexpr uint32_t kTp8MaxMidTiles = 9u * (static_cast<uint32_t>(kResM) * 3u);
+constexpr uint64_t kTp8MidSf8 = (kResM > 6) ? (kW7SlotMoeMid8 + 114688ull) : (kW7SlotXFp8 + 40960ull);
+static_assert(static_cast<uint64_t>(kTp8MaxMidTiles) * static_cast<uint64_t>(kResM) * 64ull <= ((kResM > 6) ? 114688ull : 65536ull));
+static_assert(kTp8MidSf8 + static_cast<uint64_t>(kTp8MaxMidTiles) * 32ull <= ((kResM > 6) ? (kW7SlotMoeMid8 + 131072ull) : kW7SlotMoeMid8));
+
+// One vector holds eight NZ rows of 64 nibbles. Group their low/high
+// 32-channel halves first, then expand each half into one FP8 NZ vector.
+template<int HalfN>
+__simd_vf__ __forceinline__ void vf_tp8_unpack(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst, int pairs) {
+    auto mask = asc_create_mask_b32(PAT_ALL);
+    auto bytes = asc_create_mask_b8(PAT_ALL);
+    vector_int32_t lane, low, row, high, index, bits;
+    asc_arange(lane, 0);
+    asc_duplicate_scalar(bits, 3, mask);
+    asc_and(low, lane, bits, mask);
+    asc_duplicate_scalar(bits, 28, mask);
+    asc_and(row, lane, bits, mask);
+    asc_shiftleft_scalar(row, row, 1, mask);
+    asc_shiftright_scalar(high, lane, 5, mask);
+    asc_shiftleft_scalar(high, high, 2, mask);
+    asc_or(index, low, row, mask);
+    asc_or(index, index, high, mask);
+    // Low 16 bytes map all signed E2M1 codes to exact E4M3 encodings.
+    vector_uint32_t lut, word;
+    vector_uint8_t nibble;
+    asc_duplicate_scalar(nibble, static_cast<uint8_t>(15), bytes);
+    asc_duplicate_scalar(lut, 0xccc8c4c0u, mask);
+    asc_duplicate_scalar(word, 0xbcb8b080u, mask);
+    asc_select(lut, word, lut, asc_create_mask_b32(PAT_VL3));
+    asc_duplicate_scalar(word, 0x4c484440u, mask);
+    asc_select(lut, word, lut, asc_create_mask_b32(PAT_VL2));
+    asc_duplicate_scalar(word, 0x3c383000u, mask);
+    asc_select(lut, word, lut, asc_create_mask_b32(PAT_VL1));
+    auto table = reinterpret_cast<vector_uint8_t&>(lut);
+    #pragma unroll 1
+    for (int pair = 0; pair < pairs; ++pair)
+    #pragma unroll 2
+    for (int row8 = 0; row8 < HalfN / 8; ++row8) {
+        int i = pair * (HalfN / 8) + row8;
+        vector_uint32_t packed, ordered;
+        asc_loadalign(packed, reinterpret_cast<__ubuf__ uint32_t*>(src) + i * 64);
+        asc_gather(ordered, packed, reinterpret_cast<vector_uint32_t&>(index));
+        auto v = reinterpret_cast<vector_uint8_t&>(ordered);
+        vector_uint8_t lo, hi, a, b, il, ih;
+        asc_and(il, v, nibble, bytes);
+        ih = asc_shiftright_scalar(v, static_cast<uint8_t>(4), bytes);
+        asc_gather(lo, table, il);
+        asc_gather(hi, table, ih);
+        asc_intlv(a, b, lo, hi);
+        auto out = reinterpret_cast<__ubuf__ uint8_t*>(dst) + i * 256 + pair * HalfN * 32;
+        asc_storealign(out, a, bytes);
+        asc_storealign(out + HalfN * 32, b, bytes);
+    }
+}
+
+
+// Independent MTE2/V and V/MTE3 credits for two UB banks. Each subblock owns half
+// of N. The strided UB-to-L1 DMA publishes all K32 slices in one command.
+__aicore__ __forceinline__ void tp8_begin_stream() {
+    for (int slot = 0; slot < 2; ++slot) {
+        asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(slot));
+        asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot + 4));
+    }
+}
+__aicore__ __forceinline__ void tp8_end_stream() {
+    for (int slot = 0; slot < 2; ++slot) {
+        asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(slot));
+        asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(slot + 4));
+    }
+}
+template<int N>
+__aicore__ __forceinline__ void tp8_panel(__gm__ uint8_t* src, unsigned sub, unsigned pairs,
+                                asc_load_l2_cache_mode hint, unsigned slot) {
+    using namespace deep_gemm;
+    auto in = reinterpret_cast<__ubuf__ uint8_t*>(81920u + slot * 16384u);
+    auto out = reinterpret_cast<__ubuf__ uint8_t*>(114688u + slot * 32768u);
+    auto dst = reinterpret_cast<__cbuf__ uint8_t*>(81920u + slot * 65536u + sub * N * 16);
+    auto load = static_cast<event_t>(slot);
+    auto copy = static_cast<event_t>(slot + 4);
+    asc_sync_wait(PIPE_V, PIPE_MTE2, load);
+    asc_copy_gm2ub_align(in, src + sub * N * 16, pairs, N * 16, 0, 0, false, hint, N * 32, N * 16);
+    asc_sync_notify(PIPE_MTE2, PIPE_V, load);
+    asc_sync_wait(PIPE_MTE2, PIPE_V, load);
+    asc_sync_wait(PIPE_MTE3, PIPE_V, copy);
+    asc_vf_call<vf_tp8_unpack<N / 2>>(in, out, static_cast<int>(pairs));
+    asc_sync_notify(PIPE_V, PIPE_MTE2, load);
+    asc_sync_notify(PIPE_V, PIPE_MTE3, copy);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, copy);
+    wait_intra_block(PIPE_MTE3, sub, slot ? 11u : 7u);
+    asc_copy_ub2l1(dst, out, 2 * pairs, N / 2, 0, N / 2);
+    pipe_barrier(PIPE_MTE3);
+    set_intra_block(PIPE_MTE3, sub, 8u + slot);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, copy);
+}
+template<int N>
+__aicore__ __forceinline__ void tp8_stream_b(__gm__ uint8_t* src, unsigned sub, unsigned pairs,
+                                   asc_load_l2_cache_mode hint) {
+    static_assert(N == 128 || N == 160);
+    if constexpr (N == 128) {
+        using namespace deep_gemm;
+        // One W13 tile is ten K512 panels. Read the next panel while V
+        // expands this one. Drain the previous L1 store before issuing both.
+        constexpr unsigned halfBytes = N * 16;
+        auto in = reinterpret_cast<__ubuf__ uint8_t*>(81920u);
+        auto out = reinterpret_cast<__ubuf__ uint8_t*>(114688u);
+        src += sub * halfBytes;
+        asc_copy_gm2ub_align(in, src, 8, halfBytes, 0, 0, false, hint, 2 * halfBytes, halfBytes);
+        pipe_barrier(PIPE_ALL);
+        #pragma unroll 1
+        for (unsigned p = 0; p < 10; ++p) {
+            unsigned slot = p & 1;
+            auto buf = in + slot * 16384;
+            auto expanded = out + slot * 32768;
+            asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID6);
+            asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID6);
+            if (p < 9)
+                asc_copy_gm2ub_align(in + (slot ^ 1) * 16384, src + (p + 1) * 32768,
+                                     8, halfBytes, 0, 0, false, hint, 2 * halfBytes, halfBytes);
+            asc_vf_call<vf_tp8_unpack<64>>(buf, expanded, 8);
+            pipe_barrier(PIPE_ALL);
+            wait_intra_block(PIPE_MTE3, sub, slot ? 11u : 7u);
+            auto dst = reinterpret_cast<__cbuf__ uint8_t*>(81920u + slot * 65536u + sub * halfBytes);
+            asc_copy_ub2l1(dst, expanded, 16, 64, 0, 64);
+            pipe_barrier(PIPE_MTE3);
+            set_intra_block(PIPE_MTE3, sub, 8u + slot);
+        }
+    } else {
+        tp8_begin_stream();
+        tp8_panel<160>(src, sub, pairs, hint, 0);
+        tp8_end_stream();
+    }
+}
+
+template<bool Prefill = false>
+__aicore__ __forceinline__ void tp8_w2_fp8(unsigned bid, int M, int U, unsigned lr, const uint16_t* ids,
+    __gm__ int16_t* scales, uint64_t base, asc_load_l2_cache_mode hint, uint64_t sf = 0) {
+    using namespace deep_gemm;
+    wait_intra_block(PIPE_MTE2, 0, 14);
+    if (bid >= 32 || !U) return;
+    const unsigned n0 = tp8_n0_for_rank(lr);
+    constexpr l0c_ptr<float> c(16, 160);
+    constexpr ub_ptr<float> output(16, 80, 0);
+    auto acc = c[0].as_mad_aligned(M, 160);
+    wait_intra_block(PIPE_FIX, 0, 4);
+    wait_intra_block(PIPE_FIX, 1, 4);
+    set_intra_block(PIPE_MTE1, 0, 7);
+    set_intra_block(PIPE_MTE1, 1, 7);
+    if (U > 1) {
+        set_intra_block(PIPE_MTE1, 0, 11);
+        set_intra_block(PIPE_MTE1, 1, 11);
+    }
+    if constexpr (!Prefill) {
+        // Mid scales are already contiguous in rotated K64 tile order.
+        const unsigned tiles = 9 * (U >> 1) + ((U & 1) ? n0 : 0);
+        res_nz_copy(reinterpret_cast<__cbuf__ uint8_t*>(32768),
+                    reinterpret_cast<__gm__ uint8_t*>(base + kTp8MidSf8),
+                    1, tiles * 32, tiles * 32, hint);
+    }
+    // One L0B tile fits at full width. Ping-pong A, B and B scales in L1.
+    asc_sync_notify(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    for (int s = 0; s < U; ++s) {
+        unsigned slot = s & 1;
+        auto ev = static_cast<event_t>(slot);
+        if (s >= 2) asc_sync_wait(PIPE_MTE1, PIPE_MTE2, ev);
+        unsigned pairs = (s & 1) ? 9 - n0 : n0;
+        unsigned first = 9 * (s >> 1) + ((s & 1) ? n0 : 0);
+        unsigned k = pairs * 64;
+        unsigned skip = (lr & 1) && pairs == 4;
+
+        const gm_ptr<float8_e4m3_t, Major::K> x(Prefill ? 320 : k, Prefill ? base : base + kW7SlotMoeMid8 + first * M * 64);
+        const l1_ptr<float8_e4m3_t, Major::K> a(16, k, slot * 16384), b(160, k, 81920 + slot * 65536);
+        const l1_ptr<int16_t> sa(16, pairs, Prefill ? 8192 : 32768 + first * 32), sb(160, 5, 9216 + slot * 16384);
+        copy_gm_to_l1(a[0], x.index(0, 0), M, k);
+        if constexpr (Prefill) res_nz_copy(sa[0].ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sf),
+                    1, pairs * 32, pairs * 32, hint);
+        res_nz_copy(sb[0].ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(scales) + (ids[s] * 32 + bid) * 1600,
+                    1, 1600, 1600, hint);
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, ev);
+        asc_sync_wait(PIPE_MTE2, PIPE_MTE1, ev);
+        asc_sync_wait(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_intra_block(PIPE_MTE1, 0, 8 + slot);
+        wait_intra_block(PIPE_MTE1, 1, 8 + slot);
+        auto at = l0a_ptr<float8_e4m3_t>(16, k)[0].as_mad_aligned(M, k);
+        auto bt = l0b_ptr<float8_e4m3_t>(160, k)[0].as_mad_aligned(160, k);
+        copy_l1_to_l0a(at, a[0], 0, 0);
+        copy_l1_to_l0b(bt, b[0], 0, 0);
+        copy_l1_to_l0a_mx(at, sa[0], 0, 0, k);
+        copy_l1_to_l0b_mx(bt, sb[0], 0, skip, k);
+        if (s + 2 < U) {
+            set_intra_block(PIPE_MTE1, 0, slot ? 11u : 7u);
+            set_intra_block(PIPE_MTE1, 1, slot ? 11u : 7u);
+            asc_sync_notify(PIPE_MTE1, PIPE_MTE2, ev);
+        }
+        asc_sync_notify(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE1, PIPE_M, EVENT_ID0);
+        mad(acc, at, bt, M, 160, k, s + 1 == U ? asc_unit_flag_mode::ENABLE_UPDATE :
+            asc_unit_flag_mode::DISABLE, s == 0);
+        asc_sync_notify(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    }
+    asc_sync_wait(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    copy_l0c_to_ub(output[0], acc, M, 160, asc_dual_dst_mode::DUAL_DST_SPLIT_N, 0);
+    set_intra_block(PIPE_FIX, 0, 4);
+    set_intra_block(PIPE_FIX, 1, 4);
+    pipe_barrier(PIPE_ALL);
+}
+#endif

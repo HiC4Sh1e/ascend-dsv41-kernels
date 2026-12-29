@@ -11,13 +11,13 @@ from ..comm import UbMemWindowContext
 C = 16160
 V = 129280
 R = 256
-S = 5
+S = 5  # Default for callers requesting the original geometry.
 
 
 def _prepare_markov(mapping, positions, previous, temps, seeds, rows, meta, noise, rank, requests, capacity):
     launch(
         "prepare_markov",
-        40 if temps is not None else 1,
+        8 * noise.shape[0] if temps is not None else 1,
         index(mapping),
         index(positions),
         index(previous),
@@ -36,8 +36,8 @@ class _PrepareGrid:
     """vLLM DSpark calls the fixed-grid entry when SWA did not prepare the noise."""
 
     def __getitem__(self, grid):
-        if grid != (40,):
-            raise ValueError("Markov noise needs eight tiles for each of five rows")
+        if grid not in ((40,), (56,)):
+            raise ValueError("Markov noise needs eight tiles for each draft row")
         return self.run
 
     @staticmethod
@@ -79,13 +79,13 @@ class _PrepareGrid:
 _prepare = _PrepareGrid()
 
 
-def _compile(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid):
+def _compile(local: bool, sharded: bool, wide: bool, pause: int, grid: CoreGrid, steps: int = 5):
     from .._internal import ascendc
 
-    if pause != 8 or (sharded and not local):
+    if steps not in (5, 7) or pause != 8 or (sharded and not local):
         raise RuntimeError(f"Unsupported Markov AOT layout {local=}, {sharded=}, {pause=}")
     layout = "local_sharded" if sharded else "local" if local else "full"
-    return ascendc.program(f"markov_{layout}_{'i64' if wide else 'i32'}", grid)
+    return ascendc.program(f"markov_{layout}_{'i64' if wide else 'i32'}" + ("_t7" if steps == 7 else ""), grid)
 
 
 def pack_markov_weight(weight: torch.Tensor, rank: int) -> torch.Tensor:
@@ -138,26 +138,29 @@ def run_swa_plan5(
     check_device(
         slots, cu, positions, seq, coords, flat, indices, lengths, *rope_tables, *rope_rows, plan, table, *operands
     )
+    steps = slots.numel()
+    if steps not in (5, 7):
+        raise ValueError("Expected five or seven slots")
     n = rope_tables[0].shape[0]
     if (
         cu.numel() < 2
         or seq.numel() < 1
         or plan.numel() != 1024
-        or table.shape != (6, 1024)
+        or table.shape != (steps + 1, 1024)
         or table.dtype != plan.dtype
         or n <= 0
         or any(t.numel() != n * 64 for t in rope_tables)
-        or any(t.numel() != 5 * 64 for t in rope_rows)
+        or any(t.numel() != steps * 64 for t in rope_rows)
     ):
         raise ValueError("Invalid SWA or RoPE table geometry")
     for t in (cu, seq, *rope_tables, *rope_rows, plan, table):
         check_tensor(t)
-    check_tensor(slots, (5,))
-    check_tensor(positions, (5,))
-    check_tensor(coords, (5, 2), torch.int32)
-    check_tensor(flat, (5,), torch.int64)
-    check_tensor(indices, (5, 1, 256))
-    check_tensor(lengths, (5, 1))
+    check_tensor(slots, (steps,))
+    check_tensor(positions, (steps,))
+    check_tensor(coords, (steps, 2), torch.int32)
+    check_tensor(flat, (steps,), torch.int64)
+    check_tensor(indices, (steps, 1, 256))
+    check_tensor(lengths, (steps, 1))
     for source, output in zip(rope_tables, rope_rows, strict=True):
         if source.dtype != output.dtype:
             raise TypeError("RoPE input and output must share a storage type")
@@ -183,7 +186,7 @@ def run_swa_plan5(
         if any(t is not None for t in operands):
             raise ValueError("Incomplete Markov preparation inputs")
         launch(
-            "swa_plan", 12, *args, index(None), index(None), index(None), score(None), index(None), None, None, 0, 0, 0
+            "swa_plan_t7" if steps == 7 else "swa_plan", 2 * steps + 2, *args, index(None), index(None), index(None), score(None), index(None), None, None, 0, 0, 0
         )
         return None
     if (
@@ -192,7 +195,7 @@ def run_swa_plan5(
         or previous is None
         or sample_positions is None
         or cache_rows <= 0
-        or sample_positions.numel() < 5
+        or sample_positions.numel() < steps
         or not previous.numel()
         or not idx_mapping.numel()
     ):
@@ -201,10 +204,12 @@ def run_swa_plan5(
         check_tensor(t)
     nreq = min(cache_rows, temperature.numel(), seeds.numel())
     meta = slots.new_empty(8, dtype=torch.int32) if meta_out is None else meta_out
-    noise = slots.new_empty((S, C), dtype=torch.float32) if noise_out is None else noise_out
+    noise = slots.new_empty((steps, C), dtype=torch.float32) if noise_out is None else noise_out
+    check_tensor(noise, (steps, C), torch.float32)
+    check_tensor(meta, (8,), torch.int32)
     launch(
-        "swa_plan",
-        52,
+        "swa_plan_t7" if steps == 7 else "swa_plan",
+        10 * steps + 2,
         *args,
         index(idx_mapping),
         index(sample_positions),
@@ -246,14 +251,17 @@ def run_tp8_dspark_markov_chain(
     check_device(
         logits, w1, w2_nz, idx_mapping, positions, previous, draft_tokens, draft_logits, row_mapping, temperature, seeds
     )
-    local = logits.shape == (S, C)
-    check_tensor(logits, (S, C if local else V), torch.bfloat16)
+    steps = logits.shape[0]
+    if steps not in (5, 7):
+        raise ValueError("Expected five or seven Markov steps")
+    local = logits.shape == (steps, C)
+    check_tensor(logits, (steps, C if local else V), torch.bfloat16)
     check_tensor(w1, (V, R), torch.bfloat16)
     check_tensor(w2_nz, (C, R), torch.bfloat16, contiguous=False)
-    check_tensor(draft_tokens, (S,))
+    check_tensor(draft_tokens, (steps,))
     if draft_tokens.dtype not in (torch.int32, torch.int64):
-        raise TypeError("Expected five contiguous int32 or int64 output IDs")
-    if min(idx_mapping.numel(), previous.numel()) < 1 or positions.numel() < S:
+        raise TypeError("Expected contiguous int32 or int64 output IDs")
+    if min(idx_mapping.numel(), previous.numel()) < 1 or positions.numel() < steps:
         raise ValueError("Missing sample mapping, previous token or sample positions")
     for value in (idx_mapping, previous, positions, row_mapping, temperature, seeds):
         if value is not None:
@@ -261,11 +269,11 @@ def run_tp8_dspark_markov_chain(
     if sharded and (not local or draft_logits is None):
         raise ValueError("Sharded Markov sampling requires local logits and a persistent cache")
     if draft_logits is not None:
-        check_tensor(draft_logits, (draft_logits.shape[0], S, V), torch.bfloat16, contiguous=False)
+        check_tensor(draft_logits, (draft_logits.shape[0], steps, V), torch.bfloat16, contiguous=False)
         if (
             draft_logits.stride(2) != 1
             or draft_logits.stride(1) < V
-            or draft_logits.stride(0) < S * draft_logits.stride(1)
+            or draft_logits.stride(0) < steps * draft_logits.stride(1)
         ):
             raise ValueError("Draft cache requires disjoint rows with unit vocabulary stride")
     random = temperature is not None
@@ -284,10 +292,10 @@ def run_tp8_dspark_markov_chain(
         meta, noise = prepared
         check_device(logits, meta, noise)
         check_tensor(meta, (8,), torch.int32)
-        check_tensor(noise, (S, C), torch.float32)
+        check_tensor(noise, (steps, C), torch.float32)
     else:
         meta = logits.new_empty(8, dtype=torch.int32)
-        noise = logits.new_empty((S, C), dtype=torch.float32)
+        noise = logits.new_empty((steps, C), dtype=torch.float32)
         _prepare_markov(
             idx_mapping,
             positions,
@@ -302,10 +310,10 @@ def run_tp8_dspark_markov_chain(
             nrow,
         )
     wide = draft_tokens.dtype == torch.int64
-    embeds = logits.new_empty((S, R))
+    embeds = logits.new_empty((steps, R))
     red = logits.new_empty((256,), dtype=torch.float32)
     grid = stream_grid(torch.npu.current_stream())
-    program = _compile(local, sharded, wide, ubmem_ctx.config.poll_pause_cycles, grid)
+    program = _compile(local, sharded, wide, ubmem_ctx.config.poll_pause_cycles, grid, steps)
     ubmem_ctx.prepare_launch(logits, aic=grid.num_aic, aiv=grid.num_aiv)
     program(
         logits,
@@ -322,4 +330,4 @@ def run_tp8_dspark_markov_chain(
         ubmem_ctx.window,
         ubmem_ctx.rank,
     )
-    return embeds.view(1, S, R)
+    return embeds.view(1, steps, R)

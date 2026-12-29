@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import logging
 import struct
 import weakref
 from collections.abc import Sequence
@@ -89,37 +90,39 @@ def _build_abi(sha: str, fields: Sequence[tuple[str, Any]]) -> dict[str, Any]:
     return {"sha": sha, "args": args, "layout": layout}
 
 
-_QKV_PREFIX_LAYOUT: tuple[Any, ...] = (
-    _tensor_decl("f8E4M3FN", (6, 5120)),
-    _tensor_decl("ui8", (2560,)),
-    _tensor_decl("ui8", (9175040,)),
-    _tensor_decl("ui8", (32, 112, 80)),
-    _tensor_decl("bf16", (1280,)),
-    _tensor_decl("bf16", (512,)),
-    _tensor_decl("ui8", (5242880,)),
-    _tensor_decl("ui8", (4096, 40)),
-    _tensor_decl("f32", (6, 64)),
-    _tensor_decl("f32", (6, 64)),
-    _tensor_decl("i64", (6,)),
-    _tensor_decl("ui8", (None, 32), (32, 1)),
-    _tensor_decl("f32", (2, 6, 1792)),
-    _tensor_decl("ui8", (6, 64)),
-    _tensor_decl("f8E4M3FN", (6, 1280)),
-    _tensor_decl("ui8", (6, 40)),
-    _tensor_decl("bf16", (6, 1280)),
-    _tensor_decl("bf16", (6, 4096)),
-    "int64_t",
-    "float",
-    "float",
-    _tensor_decl("bf16", (6, 5120)),
-    _tensor_decl("ui8", (5242880,)),
-    _tensor_decl("ui8", (4096, 40)),
-    _tensor_decl("bf16", (32, 5120), fmt="NZ"),
-    _tensor_decl("f32", (96, 32)),
-    _tensor_decl("ui8", (6, 2048)),
-    _tensor_decl("ui8", (6, 128)),
-    _tensor_decl("f32", (6, 32)),
-)
+def _qkv_prefix_layout(m: int) -> tuple[Any, ...]:
+    return (
+        _tensor_decl("f8E4M3FN", (m, 5120)),
+        _tensor_decl("ui8", (2560,)),
+        _tensor_decl("ui8", (9175040,)),
+        _tensor_decl("ui8", (32, 112, 80)),
+        _tensor_decl("bf16", (1280,)),
+        _tensor_decl("bf16", (512,)),
+        _tensor_decl("ui8", (5242880,)),
+        _tensor_decl("ui8", (4096, 40)),
+        _tensor_decl("f32", (m, 64)),
+        _tensor_decl("f32", (m, 64)),
+        _tensor_decl("i64", (m,)),
+        _tensor_decl("ui8", (None, 32), (32, 1)),
+        _tensor_decl("f32", (2, m, 1792)),
+        _tensor_decl("ui8", (m, 64)),
+        _tensor_decl("f8E4M3FN", (m, 1280)),
+        _tensor_decl("ui8", (m, 40)),
+        _tensor_decl("bf16", (m, 1280)),
+        _tensor_decl("bf16", (m, 4096)),
+        "int64_t",
+        "float",
+        "float",
+        _tensor_decl("bf16", (m, 5120)),
+        _tensor_decl("ui8", (5242880,)),
+        _tensor_decl("ui8", (4096, 40)),
+        _tensor_decl("bf16", (32, 5120), fmt="NZ"),
+        _tensor_decl("f32", (16 * m, 32)),
+        _tensor_decl("ui8", (m, 2048)),
+        _tensor_decl("ui8", (m, 128)),
+        _tensor_decl("f32", (m, 32)),
+    )
+
 
 _M12_PREFIX_NAMES = (
     "x",
@@ -185,43 +188,46 @@ _M3_PREFIX_NAMES = (
     "iw_out",
 )
 
-_M12_KEY_PREP: tuple[tuple[str, Any], ...] = (
-    ("latent", _tensor_decl("bf16", (6, 512))),
-    ("w", _tensor_decl("bf16", (128, 512))),
-    ("gamma", _tensor_decl("bf16", (128,))),
-    ("cos", _tensor_decl("f32", (6, 64))),
-    ("sin", _tensor_decl("f32", (6, 64))),
-    ("kp", _tensor_decl("bf16", (6, 128))),
-    ("knr", _tensor_decl("bf16", (6, 128))),
-    ("keys", _tensor_decl("ui8", (6, 64))),
-    ("sf", _tensor_decl("ui32", (6,))),
-    ("slots", _tensor_decl("i32", (6, 2))),
-    ("flat", _tensor_decl("i64", (6,))),
-)
-
-_M12_TAIL: tuple[tuple[str, Any], ...] = (
-    ("table", _tensor_decl("i32", (1, None), (None, 1))),
-    ("pos", _tensor_decl("i64", (6,))),
-    ("cu", _tensor_decl("i32", (2,))),
-    ("used", _tensor_decl("i32", (1,))),
-    ("residual", _tensor_decl("i32", (1,))),
-    ("local_scores", _tensor_decl("ui16", (6, None), (None, 1))),
-    ("local_block_scores", _tensor_decl("ui16", (6, None), (None, 1))),
-    ("out", _tensor_decl("i32", (6, 512))),
-    ("lens", _tensor_decl("i32", (6,))),
-    ("cand_out", _tensor_decl("i32", (6, 2048))),
-    ("cand_lens", _tensor_decl("i32", (6,))),
-    ("window", _tensor_decl("ui8", (4203008,))),
-    ("rank_id", "int64_t"),
-)
+def _m12_key_prep(m: int) -> tuple[tuple[str, Any], ...]:
+    return (
+        ("latent", _tensor_decl("bf16", (m, 512))),
+        ("w", _tensor_decl("bf16", (128, 512))),
+        ("gamma", _tensor_decl("bf16", (128,))),
+        ("cos", _tensor_decl("f32", (m, 64))),
+        ("sin", _tensor_decl("f32", (m, 64))),
+        ("kp", _tensor_decl("bf16", (m, 128))),
+        ("knr", _tensor_decl("bf16", (m, 128))),
+        ("keys", _tensor_decl("ui8", (m, 64))),
+        ("sf", _tensor_decl("ui32", (m,))),
+        ("slots", _tensor_decl("i32", (m, 2))),
+        ("flat", _tensor_decl("i64", (m,))),
+    )
 
 
-def _m12_fields(ratio: int) -> list[tuple[str, Any]]:
+def _m12_tail(m: int) -> tuple[tuple[str, Any], ...]:
+    return (
+        ("table", _tensor_decl("i32", (1, None), (None, 1))),
+        ("pos", _tensor_decl("i64", (m,))),
+        ("cu", _tensor_decl("i32", (2,))),
+        ("used", _tensor_decl("i32", (1,))),
+        ("residual", _tensor_decl("i32", (1,))),
+        ("local_scores", _tensor_decl("ui16", (m, None), (None, 1))),
+        ("local_block_scores", _tensor_decl("ui16", (m, None), (None, 1))),
+        ("out", _tensor_decl("i32", (m, 512))),
+        ("lens", _tensor_decl("i32", (m,))),
+        ("cand_out", _tensor_decl("i32", (m, 2048))),
+        ("cand_lens", _tensor_decl("i32", (m,))),
+        ("window", _tensor_decl("ui8", (4203008,))),
+        ("rank_id", "int64_t"),
+    )
+
+
+def _m12_fields(ratio: int, m: int = 6) -> list[tuple[str, Any]]:
     k_cols, sf_cols = (8192, 512) if ratio == 1 else (4096, 256)
     fold_cols, kv_cols = (8704, 131072) if ratio == 1 else (4096, 65536)
     fields: list[tuple[str, Any]] = [
-        *zip(_M12_PREFIX_NAMES, _QKV_PREFIX_LAYOUT, strict=True),
-        *_M12_KEY_PREP,
+        *zip(_M12_PREFIX_NAMES, _qkv_prefix_layout(m), strict=True),
+        *_m12_key_prep(m),
         ("out_key", _tensor_decl("ui8", (None, k_cols), (None, 1))),
         ("out_sf", _tensor_decl("ui8", (None, sf_cols), (None, 1))),
         ("fold", _tensor_decl("ui8", (None, fold_cols), (None, 1))),
@@ -231,9 +237,9 @@ def _m12_fields(ratio: int) -> list[tuple[str, Any]]:
         ("fold_pitch", "int64_t"),
         ("cmp_pitch", "int64_t"),
         ("eps", "float"),
-        ("hidden", _tensor_decl("bf16", (6, 5120))),
+        ("hidden", _tensor_decl("bf16", (m, 5120))),
         ("cw", _tensor_decl("bf16", (512 * ratio, 5120))),
-        ("scratch", _tensor_decl("bf16", (6, 512)) if ratio == 1 else _tensor_decl("f32", (6, 1024))),
+        ("scratch", _tensor_decl("bf16", (m, 512)) if ratio == 1 else _tensor_decl("f32", (m, 1024))),
         ("cg", _tensor_decl("bf16", (512,))),
         ("comp_eps", "float"),
     ]
@@ -248,37 +254,44 @@ def _m12_fields(ratio: int) -> list[tuple[str, Any]]:
         [
             ("index_k", _tensor_decl("ui8", (None, k_cols), (None, 1))),
             ("index_scale", _tensor_decl("ui8", (None, sf_cols), (None, 1))),
-            *_M12_TAIL,
+            *_m12_tail(m),
         ]
     )
     return fields
 
 
-ABI: dict[str, dict[str, Any]] = {
-    "1": _build_abi("2c5130ed18be00b4cdb942fd29ebc6ea4106231cc315160587d5cab1acd612eb", _m12_fields(1)),
-    "2": _build_abi("6f5fbf08b30a9d4f72f227e079a18537520762f60977cf1ee994f29aad91b421", _m12_fields(2)),
-    "3": _build_abi(
-        "3f411b4d139b3863a2c9f98078e74e8296ab1dbf5bf4dfc60727b98c3d958a21",
-        [
-            *zip(_M3_PREFIX_NAMES, _QKV_PREFIX_LAYOUT, strict=True),
-            ("q", _tensor_decl("ui8", (192, 64))),
-            ("qs", _tensor_decl("ui8", (192, 4))),
-            ("w", _tensor_decl("f32", (6, 32))),
-            ("k", _tensor_decl("ui8", (None, 8192), (None, 1))),
-            ("ks", _tensor_decl("ui8", (None, 512), (None, 1))),
-            ("table", _tensor_decl("i32", (1, None), (None, 1))),
-            ("pos", _tensor_decl("i64", (6,))),
-            ("cu", _tensor_decl("i32", (2,))),
-            ("used", _tensor_decl("i32", (1,))),
-            ("cand", _tensor_decl("i32", (6, 2048))),
-            ("length", _tensor_decl("i32", (6, 1))),
-            ("scores", _tensor_decl("ui16", (6, 32768))),
-            ("out", _tensor_decl("i32", (6, 512))),
-            ("lens", _tensor_decl("i32", (6,))),
-            ("gather", _tensor_decl("ui8", (768, 8704))),
-        ],
-    ),
-}
+def build_abi(m: int = 6) -> dict[str, dict[str, Any]]:
+    if m not in (6, 8):
+        raise ValueError(f"Unsupported Resident Verify num_tokens={m}; expected 6 or 8")
+    return {
+        "1": _build_abi("2c5130ed18be00b4cdb942fd29ebc6ea4106231cc315160587d5cab1acd612eb", _m12_fields(1, m)),
+        "2": _build_abi("6f5fbf08b30a9d4f72f227e079a18537520762f60977cf1ee994f29aad91b421", _m12_fields(2, m)),
+        "3": _build_abi(
+            "3f411b4d139b3863a2c9f98078e74e8296ab1dbf5bf4dfc60727b98c3d958a21",
+            [
+                *zip(_M3_PREFIX_NAMES, _qkv_prefix_layout(m), strict=True),
+                ("q", _tensor_decl("ui8", (32 * m, 64))),
+                ("qs", _tensor_decl("ui8", (32 * m, 4))),
+                ("w", _tensor_decl("f32", (m, 32))),
+                ("k", _tensor_decl("ui8", (None, 8192), (None, 1))),
+                ("ks", _tensor_decl("ui8", (None, 512), (None, 1))),
+                ("table", _tensor_decl("i32", (1, None), (None, 1))),
+                ("pos", _tensor_decl("i64", (m,))),
+                ("cu", _tensor_decl("i32", (2,))),
+                ("used", _tensor_decl("i32", (1,))),
+                ("cand", _tensor_decl("i32", (m, 2048))),
+                ("length", _tensor_decl("i32", (m, 1))),
+                ("scores", _tensor_decl("ui16", (m, 32768))),
+                ("out", _tensor_decl("i32", (m, 512))),
+                ("lens", _tensor_decl("i32", (m,))),
+                ("gather", _tensor_decl("ui8", (128 * m, 8704))),
+            ],
+        ),
+    }
+
+
+ABI_BY_M: dict[int, dict[str, dict[str, Any]]] = {6: build_abi(6), 8: build_abi(8)}
+ABI: dict[str, dict[str, Any]] = ABI_BY_M[6]
 
 
 def packet(spec: dict[str, Any], args: Sequence[Any]) -> list[int]:
@@ -430,29 +443,55 @@ def pack_model(
 
 
 class ResidentVerify:
-    def __init__(self, model: Any, ctx: Any, group: Any, cpu_group: Any, tail: Sequence[torch.Tensor]) -> None:
+    def __init__(
+        self,
+        model: Any,
+        ctx: Any,
+        group: Any,
+        cpu_group: Any,
+        tail: Sequence[torch.Tensor],
+        num_tokens: int = 6,
+    ) -> None:
+        if num_tokens not in (6, 8):
+            raise ValueError(f"Unsupported Resident Verify num_tokens={num_tokens}; expected 6 or 8")
         if npu().is_current_stream_capturing():
             raise RuntimeError("Register the Verify windows before graph capture")
         # Release empty checkpoint staging segments before long-lived NZ allocations.
         npu().empty_cache()
+        m = self.num_tokens = num_tokens
+        self.abi = ABI_BY_M[m]
         rank = self.rank = ctx.rank
         dev = self.device = model.norm.weight.device
         self.lib = lib = _library()
         lib.dsv41_resident_load.argtypes = [V]
+        lib.dsv41_resident_load_m.argtypes = [V, ct.c_int]
+        lib.dsv41_resident_load_mode.argtypes = [V, ct.c_int, ct.c_int]
         lib.dsv41_resident_verify.argtypes = [V, V, V, ct.c_size_t]
         lib.dsv41_resident_bridge.argtypes = [V, V, V, V, V, ct.c_int]
         lib.dsv41_resident_bridge.restype = None
+        lib.dsv41_resident_bridge_m.argtypes = [V, V, V, V, V, ct.c_int, ct.c_int]
+        lib.dsv41_resident_bridge_m.restype = None
+        modes = {getattr(layer.mlp.experts.routed_experts, "resident_w4a8", None) for layer in model.layers}
+        if len(modes) != 1 or None in modes:
+            # Allow legacy callers that omit resident_w4a8 on every layer, but reject mixed/partial state.
+            if modes != {None}:
+                raise ValueError("Resident Verify requires consistent resident_w4a8 across all layers")
+            w4a8 = False
+        else:
+            w4a8 = bool(modes.pop())
+        self.w4a8 = w4a8
         self.handle = (V * 2)()
-        rc = lib.dsv41_resident_load(self.handle)
+        rc = lib.dsv41_resident_load_mode(self.handle, m, int(w4a8))
         if rc:
-            raise RuntimeError(f"Resident Verify load failed {rc}")
+            raise RuntimeError(f"Resident Verify load (w4a8={w4a8}, M={m}) failed {rc}")
         weakref.finalize(self, lib.dsv41_resident_unload, self.handle)
         self.ctx = ctx
         self.buf = ctx._register(group, cpu_group)
         self.peers = self.buf[:64].view(q).clone()
         self.buf.zero_()
         self.window = ctx._register(group, cpu_group)
-        self.wire = self.buf[62 * 65536 + 98304 : 62 * 65536 + 98304 + 9504]
+        wire_bytes = 2 * m * (768 + 24)
+        self.wire = self.buf[62 * 65536 + 98304 : 62 * 65536 + 98304 + wire_bytes]
         self.owners: list[Any] = []
         self.constants: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -464,37 +503,37 @@ class ResidentVerify:
         weights, self.cas, self.engs = pack_model(model, group, rank, tail)
         self.weights = weights
         self.pages = pages = {layer_idx: Plane(dev, 2 if layer_idx < 20 else 1) for layer_idx in LAYERS[:4]}
-        self.swa = swa = z(40, 134, 512, d=bf)
-        self.pos = z(6, d=q)
-        self.cos = cos = z(12, 64, d=f)
-        self.sin = sin = z(12, 64, d=f)
-        self.cs = z(12, 64, d=f)
-        self.x = x = z(6, 5120)
+        self.swa = swa = z(40, 128 + m, 512, d=bf)
+        self.pos = z(m, d=q)
+        self.cos = cos = z(2 * m, 64, d=f)
+        self.sin = sin = z(2 * m, 64, d=f)
+        self.cs = z(2 * m, 64, d=f)
+        self.x = x = z(m, 5120)
         self.xs = xs = z(2560)
-        self.hidden = hidden = z(6, 5120, d=bf)
-        self.res = res = z(6, 4, 5120, d=bf)
-        self.comb = comb = z(6, 32, d=f)
+        self.hidden = hidden = z(m, 5120, d=bf)
+        self.res = res = z(m, 4, 5120, d=bf)
+        self.comb = comb = z(m, 32, d=f)
         self.maps = z(3, 24, d=q)
         self.request: Any = None
         self.generation = 0
         self.reload = False
-        self.zero_output = z(6, 5120, d=bf)
-        self.zero_post = z(6, 4, d=f)
-        self.unit_mix = torch.eye(4, dtype=f, device=dev).repeat(6, 1, 1)
+        self.zero_output = z(m, 5120, d=bf)
+        self.zero_post = z(m, 4, d=f)
+        self.unit_mix = torch.eye(4, dtype=f, device=dev).repeat(m, 1, 1)
         self.scratch: dict[Any, Any] = {}
-        self.pos32 = z(6, d=i)
+        self.pos32 = z(m, d=i)
         self.identity = arr([1.0] * 64 + [0.0] * 64, f)
         self.bindings = z(46, 12, d=q)
         self.ca = ca = z(8, 128, d=q)
-        self.idx = idx = {layer_idx: z(6, 512, d=i) for layer_idx in LAYERS}
-        self.cand = z(6, 2048, d=i)
-        self.lens = z(6, d=i)
-        self.cu = arr([0, 6])
-        self.dummy = arr([-1] * 6, q)
+        self.idx = idx = {layer_idx: z(m, 512, d=i) for layer_idx in LAYERS}
+        self.cand = z(m, 2048, d=i)
+        self.lens = z(m, d=i)
+        self.cu = arr([0, m])
+        self.dummy = arr([-1] * m, q)
         self.ffn_mix = comb2 = comb.clone()
         pt, buf = self.peers, self.buf
         keep = self.owners
-        packed = z(6, 512, 512, d=bf)
+        packed = z(m, 512, 512, d=bf)
         rows = []
         for layer_idx in range(40):
             a = weights[layer_idx] + [packed]
@@ -509,7 +548,9 @@ class ResidentVerify:
             rows.append(list(map(ptr, a)))
         desc = arr(rows, q)
 
-        tmp = [z(262144) for _ in range(25)]
+        # At M=8, mla_part_o (32*40*128*2 = 327,680 B) and r_packed (20*8*1024*2 = 327,680 B) exceed 256 KiB.
+        tmp_bytes = 524288 if m > 6 else 262144
+        tmp = [z(tmp_bytes) for _ in range(25)]
         args = [
             pt,
             buf,
@@ -530,20 +571,20 @@ class ResidentVerify:
             ca,
         ]
         assert len(args) == 41
-        taps = z(6, 3, 5120, d=bf)
+        taps = z(m, 3, 5120, d=bf)
         # Retain the 552-byte packet offsets, with the unused W12 pointers null.
         extra = [0, 0, 18 * 65536, 0, tmp[0], tmp[1], taps] + [0] * 13
         raw = struct.pack(
             "<41Q11i4x20Q4i",
             *map(ptr, args),
             40,
-            6,
+            m,
             0x7FDCC811,
             384,
             6,
             rank * 48,
             (rank + 1) * 48,
-            36,
+            6 * m,
             320 if rank < 4 else 256,
             rank,
             8,
@@ -585,11 +626,12 @@ class ResidentVerify:
             self.maps[2, :1].view(torch.int32)[:1].fill_(self.generation)
 
     def expand_lookups(self, lookups: dict[int, torch.Tensor] | None) -> dict[int, torch.Tensor] | None:
-        if lookups is None or 1 not in lookups or lookups[1].shape != (6, 768):
+        m = self.num_tokens
+        if lookups is None or 1 not in lookups or lookups[1].shape != (m, 768):
             return lookups
-        local = torch.cat((lookups[1], lookups[14])).view(12, 3, 256)
-        full = self.ctx.all_gather_dim(local, dim=1).view(12, 6144)
-        return {1: full[:6], 14: full[6:]}
+        local = torch.cat((lookups[1], lookups[14])).view(2 * m, 3, 256)
+        full = self.ctx.all_gather_dim(local, dim=1).view(2 * m, 6144)
+        return {1: full[:m], 14: full[m:]}
 
     def run(
         self,
@@ -600,17 +642,22 @@ class ResidentVerify:
         lookups: dict[int, torch.Tensor],
         decoder: Any,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        rank, z = self.rank, self._zeros
+        m, rank, z = self.num_tokens, self.rank, self._zeros
         x, xs, cos, sin, hidden, pos = self.x, self.xs, self.cos, self.sin, self.hidden, self.pos
         pages, idx, window, cas, engs = self.pages, self.idx, self.window, self.cas, self.engs
         cand, lens = self.cand, self.lens
         self.pos.copy_(positions)
         self.pos32.copy_(positions)
-        (res, _, _), (y, m), (fp8, sf) = initial
+        (res, _, _), (y, mixes), (fp8, sf) = initial
         if sf.stride() != (1, 32) or sf.dtype != torch.int16:
             raise ValueError("Unexpected HC boot scale layout")
         if any(not lookups[j].is_contiguous() or lookups[j].dtype != bf for j in (1, 14)):
             raise ValueError("Expected contiguous BF16 Engram rows")
+        if lookups[1].shape != lookups[14].shape or lookups[1].shape not in ((m, 6144), (m, 768)):
+            raise ValueError(
+                f"Expected matching Engram lookup shapes ({m}, 6144) or ({m}, 768), "
+                f"got {tuple(lookups[1].shape)} and {tuple(lookups[14].shape)}"
+            )
         inputs = [
             lookups[1],
             lookups[14],
@@ -623,9 +670,9 @@ class ResidentVerify:
             x,
             sf,
             xs,
-            m.pre,
-            m.post,
-            m.comb,
+            mixes.pre,
+            mixes.post,
+            mixes.comb,
             self.comb,
         ]
         width = lookups[1].shape[1]
@@ -639,10 +686,10 @@ class ResidentVerify:
             ctx, meta = hooks.services.metadata(layer)
             metadata[layer_idx] = meta
             if layer_idx in (0, 2):
-                c, s = meta.rope(att.rotary_emb.layername, 6)
-                off = 0 if layer_idx == 0 else 6
-                cos[off : off + 6].copy_(c.view(6, 64))
-                sin[off : off + 6].copy_(s.view(6, 64))
+                c, s = meta.rope(att.rotary_emb.layername, m)
+                off = 0 if layer_idx == 0 else m
+                cos[off : off + m].copy_(c.view(m, 64))
+                sin[off : off + m].copy_(s.view(m, 64))
             cache = att.dsa_attn.swa_cache_layer.kv_cache
             bindings.append(
                 [
@@ -684,21 +731,21 @@ class ResidentVerify:
             page = pages[min(layer_idx, 20)]
             r = page.ratio
             mode = r if layer_idx <= 20 else 3
-            spec = ABI[str(mode)]
+            spec = self.abi[str(mode)]
             args: list[Any] = []
             off = 0
             layout = self.maps[r - 1]
-            flat = layout[:6]
-            loc = layout[8:14].view(i).view(6, 2)
+            flat = layout[:m]
+            loc = layout[8 : 8 + m].view(i).view(m, 2)
             used = layout[16:17].view(i)[:1]
             residual = layout[20:21].view(i)[:1]
-            x_fp8 = x.view(torch.float8_e4m3fn).view(6, 5120)
+            x_fp8 = x.view(torch.float8_e4m3fn).view(m, 5120)
             if mode == 3:
                 vals: dict[str, Any] = {
                     "x_fp8": x_fp8,
                     "x_sf": xs,
-                    "cos": cos[6:],
-                    "sin": sin[6:],
+                    "cos": cos[m:],
+                    "sin": sin[m:],
                     "slots": self.dummy,
                     "h_bf16": hidden,
                     "k": page.k,
@@ -708,19 +755,19 @@ class ResidentVerify:
                     "cu": self.cu,
                     "used": used,
                     "cand": cand,
-                    "length": lens.view(6, 1),
+                    "length": lens.view(m, 1),
                     "out": idx[layer_idx],
                 }
             else:
                 vals = {
                     "x": x_fp8,
                     "xs": xs,
-                    "c": cos[6:],
-                    "s": sin[6:],
+                    "c": cos[m:],
+                    "s": sin[m:],
                     "sws": self.dummy,
                     "h": hidden,
-                    "cos": cos[6:],
-                    "sin": sin[6:],
+                    "cos": cos[m:],
+                    "sin": sin[m:],
                     "slots": loc,
                     "flat": flat,
                     "out_key": page.k,
@@ -751,8 +798,8 @@ class ResidentVerify:
                 vals.update(
                     meta=state.c2_ring_metadata.view(5),
                     ring=model.layers[layer_idx].self_attn.compressor.state_cache.kv_cache.view(-1, 1024),
-                    cos=state.c2_source_cos.view(6, 64),
-                    sin=state.c2_source_sin.view(6, 64),
+                    cos=state.c2_source_cos.view(m, 64),
+                    sin=state.c2_source_sin.view(m, 64),
                 )
             for decl in spec["layout"]:
                 name = spec["args"][off]
@@ -792,12 +839,12 @@ class ResidentVerify:
         for j in range(2):
             w, s, g = engs[j]
             if j not in self.scratch:
-                # One exchange writes both six-row inputs. Each projection reads from row zero.
+                # One exchange writes both M-row inputs. Each projection reads from row zero.
                 if j == 0:
-                    data, scales = z(12, 6144), z(12, 192)
+                    data, scales = z(2 * m, 6144), z(2 * m, 192)
                 else:
-                    data, scales = (tensor[6:] for tensor in self.scratch[0][:2])
-                self.scratch[j] = [data, scales, w, s, z(6, 25600, d=bf), g]
+                    data, scales = (tensor[m:] for tensor in self.scratch[0][:2])
+                self.scratch[j] = [data, scales, w, s, z(m, 25600, d=bf), g]
             a = self.scratch[j]
             keep.extend(a)
             packets[0][104 + 4 * j : 108 + 4 * j] = map(ptr, a[:4])
@@ -806,11 +853,11 @@ class ResidentVerify:
         self.transfer(packets, self.ca)
         stream = V(npu().current_stream().npu_stream)
         bridge = (stream, ptr(self.bindings), ptr(pos), ptr(self.identity), ptr(self.maps))
-        self.lib.dsv41_resident_bridge(*bridge, 2)
+        self.lib.dsv41_resident_bridge_m(*bridge, 2, m)
         rc = self.lib.dsv41_resident_verify(self.handle, stream, self.raw, len(self.raw))
         if rc:
             raise RuntimeError(f"Resident Verify launch failed {rc}")
-        self.lib.dsv41_resident_bridge(*bridge, 1)
+        self.lib.dsv41_resident_bridge_m(*bridge, 1, m)
         aux = [self.taps[:, j].contiguous() for j in range(3)]
         if decoder.defer_tail:
             # Verify already applied the final residual update. Use identity

@@ -179,9 +179,12 @@ def run_rejection_prefix(
 def local_winners(shard: torch.Tensor) -> torch.Tensor:
     """Reduce contiguous BF16 logits [6,16160] to 48 interleaved FP32 (score, ID) pairs."""
     check_device(shard)
-    check_tensor(shard, (6, 16160), torch.bfloat16)
-    pairs = shard.new_empty((1, 96), dtype=torch.float32)
-    launch("local_winners", 48, shard, pairs)
+    rows = shard.shape[0]
+    if rows not in (6, 8):
+        raise ValueError("Invalid verify rows")
+    check_tensor(shard, (rows, 16160), torch.bfloat16)
+    pairs = shard.new_empty((1, rows * 16), dtype=torch.float32)
+    launch("local_winners", rows * 8, shard, pairs)
     return pairs
 
 
@@ -201,13 +204,16 @@ def greedy_sample(
     tagged: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Select TP8 winners in rank and tile order. Count actual draft IDs including holes."""
-    check_tensor(pairs, (1, 96), torch.float32)
+    rows = logits_indices.numel()
+    if rows not in (6, 8):
+        raise ValueError("Invalid verify rows")
+    check_tensor(pairs, (1, rows * 16), torch.float32)
     check_device(pairs, input_ids, positions, logits_indices, local_pos, idx_mapping, prefill, seq_lens, table, cu)
-    sampled = pairs.new_empty((1, 6), dtype=torch.int64)
+    sampled = pairs.new_empty((1, rows), dtype=torch.int64)
     count = pairs.new_empty((1,), dtype=torch.int32)
     rejected = torch.empty_like(count)
     inputs = (input_ids, positions, logits_indices, local_pos, index(idx_mapping), prefill, seq_lens)
-    if tagged and table is not None and cu is not None:
+    if rows == 6 and tagged and table is not None and cu is not None:
         inbox = ubmem_ctx.private_window()
         program = _compile_opt65()
         peers = pairs.new_empty((6, 64, 2))
@@ -220,7 +226,7 @@ def greedy_sample(
         launch("greedy_finish", 1, work, sampled, count, rejected)
         return sampled, count, rejected, drafted, verified
     peers = ubmem_ctx.all_gather_dim(pairs, dim=0)
-    launch("finish_greedy", 1, peers, *inputs, sampled, count, rejected)
+    launch("finish_greedy_t7" if rows == 8 else "finish_greedy", 1, peers, *inputs, sampled, count, rejected)
     if table is not None and cu is not None:
         from .dspark_glue import draft_counts
 

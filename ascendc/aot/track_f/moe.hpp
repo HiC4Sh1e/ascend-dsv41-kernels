@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_shared.hpp"
+#ifdef DSV41_TRACK_F_DRAFT_W4A8
+#include "moe_w4a8.hpp"
+#endif
 
 namespace dsv41::aot::track_f {
-template<class Args>
+template<bool W4A8, class Args>
 __aicore__ inline void moe(const Args &a, int core, int lane) {
+    if constexpr (W4A8) {
+        draftW4A8(a, core, lane);
+        return;
+    }
     using namespace experts;
     constexpr int Tokens = Args::rows, Cores = Args::cubes;
     if ASCEND_IS_AIC {

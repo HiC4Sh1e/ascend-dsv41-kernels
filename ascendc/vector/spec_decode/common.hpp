@@ -6,7 +6,12 @@ namespace dsv41::vector::spec {
 using namespace AscendC;
 using Bf = bfloat16_t;
 constexpr int Hidden = 5120, Shard = 16160, Vocab = 8 * Shard, Tile = 2048;
-constexpr int Drafts = 5, Rows = Drafts + 1, Branches = 4;
+#ifdef DSV41_DRAFT7
+constexpr int Drafts = 7;
+#else
+constexpr int Drafts = 5;
+#endif
+constexpr int Rows = Drafts + 1, Branches = 4;
 
 // Bisheng SIMT contracts across statements even with -ffp-contract=off.
 // Normalize signed zero as required by the positive-zero reduction initializer.

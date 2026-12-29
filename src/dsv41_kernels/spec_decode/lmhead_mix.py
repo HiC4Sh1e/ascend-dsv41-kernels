@@ -31,10 +31,10 @@ def compile_mix_lmhead(
     rows: int, *, has_aux: bool = False, greedy: bool = False, grid: CoreGrid | None = None
 ) -> Callable[..., Any]:
     """Select a resident specialization before the first launch or graph capture."""
-    if rows not in (5, 6) or (greedy and rows != 6):
+    if rows not in (5, 6, 7, 8) or (greedy and rows not in (6, 8)):
         raise ValueError("Unsupported MIX LMHead specialization")
     selected = stream_grid(torch.npu.current_stream(), grid)
-    if rows == 6 or not has_aux:
+    if rows in (6, 8) or not has_aux:
         name = f"mix_t{rows}" + ("_aux" if has_aux else "") + ("_greedy" if greedy else "")
         fn = program(name, selected)
         if fn is not None:
@@ -62,9 +62,9 @@ def run_tp8_mix_lmhead(
     Returns ``(logits_shard [rows, 16160], greedy_pairs [1, 96] | None, aux_means [3 x (rows, 5120)] | None)``.
     """
     rows = x.shape[0]
-    if rows not in (5, 6):
+    if rows not in (5, 6, 7, 8):
         raise ValueError(f"MIX LMHead requires 5 draft or 6 target rows, got {rows}")
-    if greedy and rows != 6:
+    if greedy and rows not in (6, 8):
         raise ValueError("Greedy winners fusion requires 6 target rows")
     has_aux = aux_inputs is not None
     check_device(x, residual, post, comb, pre, gamma, weight, *(aux_inputs or ()), *(aux_outputs or ()))
@@ -87,7 +87,7 @@ def run_tp8_mix_lmhead(
     args: list[Any] = [x, residual, post, comb, pre, gamma, float(eps), weight, norm_gm, rms_scr, out]
     pairs = None
     if greedy:
-        pairs = x.new_empty((1, 96), dtype=torch.float32)
+        pairs = x.new_empty((1, rows * 16), dtype=torch.float32)
         args.append(pairs.view(-1))
     aux_outs: list[torch.Tensor] | None = None
     if aux_inputs is not None:

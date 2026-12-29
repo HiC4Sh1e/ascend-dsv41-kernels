@@ -7,7 +7,7 @@ namespace dsv41::aot::track_f::qkv {
 // have private UB, so query and key can share one workspace layout.
 struct Workspace {
     Bf bridge[2][M * Head];
-    float cosine[Rows * Rotary], sine[Rows * Rotary];
+    float cosine[8 * Rotary], sine[8 * Rotary];
     Bf gamma[Query], values[Query];
     float first[Query], second[Query];
     uint8_t data[Query], groups[Chunk], scales[Chunk];

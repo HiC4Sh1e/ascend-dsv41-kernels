@@ -76,6 +76,7 @@ __aicore__ __forceinline__ int endQuery(const Replay& a)
 
 __aicore__ __forceinline__ int positive(int x) { return x > 0 ? x : 0; }
 
+template<int Tokens = kTokens>
 __aicore__ __forceinline__ void control(const Replay& a)
 {
     const int seq = *global(a.active);
@@ -87,7 +88,7 @@ __aicore__ __forceinline__ void control(const Replay& a)
         const int start = *global(a.query);
         const int end = endQuery(a);
         const int block = *global(a.table);
-        const int used = block > 0 ? positive((end < kTokens ? end : kTokens) - start) : 0;
+        const int used = block > 0 ? positive((end < Tokens ? end : Tokens) - start) : 0;
         *local(ringBase) = positive(seq - (end - start));
         *local(ringBase + 1) = used;
         *local(ringBase + 2) = start;
@@ -141,11 +142,12 @@ __aicore__ __forceinline__ void ringRow(const Replay& a, int row)
     publish(global<int64_t>(a.previous) + row * a.previousStride, local<int64_t>(1));
 }
 
+template<int Tokens = kTokens>
 __aicore__ __forceinline__ void sourceRow(const Replay& a, int worker)
 {
-    const int row = worker % kTokens;
+    const int row = worker % Tokens;
     const int prev = sourcePosition(a, row).previous;
-    const bool cosine = worker < kTokens;
+    const bool cosine = worker < Tokens;
     transfer(global<float>(cosine ? a.fullCos : a.fullSin) + prev * a.sourceRow,
              global<float>(cosine ? a.outputCos : a.outputSin) + row * a.outputRow, a.sourceDim, a.outputDim);
 }
@@ -207,6 +209,7 @@ __aicore__ __forceinline__ void windowRow(const Replay& a, int row)
 
 // Graph offsets do not depend on the mapping -> computed -> token chain.
 // Publish a contiguous block including the terminal offset in one DMA.
+template<int Tokens = kTokens>
 __aicore__ __forceinline__ void graphOffsets(const Replay& a, int worker)
 {
     const int begin = worker * kGraphTile;
@@ -214,9 +217,9 @@ __aicore__ __forceinline__ void graphOffsets(const Replay& a, int worker)
     const int count = remaining < kGraphTile ? remaining : kGraphTile;
     #pragma unroll
     for (int i = 0; i < kGraphTile; ++i) {
-        local()[i] = begin + i < 2 ? global(a.query)[i * a.queryStride] : kTokens;
+        local()[i] = begin + i < 2 ? global(a.query)[i * a.queryStride] : Tokens;
     }
-    *local(1) = kTokens;
+    *local(1) = Tokens;
     asc_sync();
     publish(global(a.graphQuery) + begin, local(), count);
     if (!worker) publish(global(a.validCount), local(1));
@@ -248,10 +251,13 @@ __aicore__ __forceinline__ void historyRow(const Replay& a, int row)
     }
 }
 
+template<int Tokens = kTokens>
 __aicore__ __forceinline__ void packedRow(const Replay& a, int worker)
 {
-    const int row = worker / kSlotWorkers;
-    const int begin = (worker % kSlotWorkers) * kSlotTile;
+    constexpr int slotWorkers = Tokens / kSlotTile;
+    static_assert(Tokens % kSlotTile == 0);
+    const int row = worker / slotWorkers;
+    const int begin = (worker % slotWorkers) * kSlotTile;
     const auto& d = global<SlotDescriptor>(a.descriptors)[row];
     const int control = static_cast<int>(d.control);
     const int stride = control >> SlotDescriptor::kStrideShift;

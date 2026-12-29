@@ -125,7 +125,7 @@ def _build_draft_stage(hooks: SamplingHooks, runner: RunnerStateView, aux: list[
     if (
         draft.num_speculative_steps != hooks.shape.num_spec
         or not 1 <= draft.max_num_reqs <= 7
-        or not 6 <= draft.max_num_tokens <= 2048
+        or not hooks.shape.num_spec + 1 <= draft.max_num_tokens <= 2048
         or draft.temperature is None
         or draft.seeds is None
         or draft._aux_staging is None

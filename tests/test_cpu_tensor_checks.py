@@ -33,14 +33,16 @@ def test_fusion_configs():
 
 @pytest.mark.parametrize(
     ("draft", "tokens", "capturing"),
-    [(False, n, False) for n in (1, 5, 6, 7, 35, 2048, 2049)] + [(True, 1, False), (True, 5, False), (True, 7, True)],
+    [(False, n, False) for n in (1, 5, 6, 7, 8, 35, 2048, 2049)] + [(True, 1, False), (True, 5, False), (True, 7, True)],
 )
 @pytest.mark.parametrize("n", [28, 32, 36])
 def test_tp8_fp4_local_padding_and_dispatch(a3_cpu, monkeypatch, draft, tokens, capturing, n):
     rows, experts, topk = (5, 128, 3) if draft else (6, 384, 6)
+    if tokens == (7 if draft else 8):
+        rows = tokens
     cols = 5120
     groups = (tokens + rows - 1) // rows
-    batched = not draft and 6 < tokens <= 2048 and not capturing
+    batched = not draft and rows < tokens <= 2048 and not capturing
     sizes = (
         experts * 576 * cols // 2,
         experts * 576 * 160,
@@ -55,7 +57,8 @@ def test_tp8_fp4_local_padding_and_dispatch(a3_cpu, monkeypatch, draft, tokens, 
     seen_ids = []
     seen_prob = []
 
-    def compile_local(config, *, draft: bool, batched: bool, grid):
+    def compile_local(config, *, draft: bool, batched: bool, grid, **kwargs):
+        assert kwargs.get("rows", rows) == rows
         assert (grid.num_aic, grid.num_aiv) == (n, 2 * n)
         assert draft == runner.draft
         assert config.pramp_mode == 0
@@ -259,3 +262,28 @@ def test_rejection_prefix(monkeypatch):
         sampler.run_rejection_prefix(**inputs, draft_logits=torch.zeros(2, 2, 8))
     with pytest.raises(ValueError):
         sampler.run_rejection_prefix(**inputs, synthetic_rates=torch.ones(2), cumulative_log_p=torch.zeros(6))
+
+
+@pytest.mark.parametrize("rows", [6, 7, 8])
+def test_draft_projection_adapter(monkeypatch, rows):
+    from dsv41_kernels.moe import mxfp8_linear, packing
+
+    x = SimpleNamespace(
+        ndim=2, shape=(rows, 15360), dtype=torch.bfloat16,
+        device=SimpleNamespace(type="npu"), is_contiguous=lambda: True,
+    )
+    monkeypatch.setattr(packing, "_is_internal_npu_format", lambda x: False)
+    monkeypatch.setattr(mxfp8_linear, "run_mxfp8_odd_k_linear", lambda x: x)
+    assert packing.try_mxfp8_odd_k_linear(x) is (None if rows == 7 else x)
+
+
+@pytest.mark.parametrize("rows", [7, 8])
+def test_wide_decode_skips_fixed_hc_wire(rows):
+    from dsv41_kernels.fused_layer.adapters import try_hc_boot
+    from dsv41_kernels.runtime.fused_layer import FusedDecodeLayerStrategy
+
+    shape = SimpleNamespace(draft_rows=7, target_rows=8)
+    hooks = SimpleNamespace(consts=SimpleNamespace(shape=shape))
+    strategy = FusedDecodeLayerStrategy(hooks, draft=rows == 7)
+    assert strategy.try_forward(None, None, None, None, None, None, object()) is None
+    assert try_hc_boot(object(), object(), (), 0, 0, num_tokens=rows, emit_qkv=True, initial_mode=2) is None

@@ -9,8 +9,10 @@ template<int Tokens> struct Push40 {
     using Bits = vector_uint32_t;
     static constexpr int Width = 128, Workers = 40, Hidden = Workers * Width;
     static constexpr int Stripe = Tokens * Width, Ranks = 8, Bytes = Stripe * sizeof(Bf);
-    static constexpr int Partial = 32, Pair = Workers * Partial * 2, RmsBase = Tokens * Workers * Partial;
-    static constexpr int EpochOwner = Workers, SinkStart = EpochOwner + 1, PeerStart = SinkStart + 3;
+    static constexpr int Partial = 32, Pair = Workers * Partial * 2;
+    static constexpr int RmsBase = Tokens == 7 ? 4 * Pair : Tokens * Workers * Partial;
+    static constexpr int EpochOwner = Workers, SinkStart = EpochOwner + 1, SinkCount = (Tokens + 1) / 2;
+    static constexpr int PeerStart = SinkStart + SinkCount;
 
     // Each AIV owns a column stripe. Its partial sums remain in UB across the
     // rank exchange. The three Sinkhorn workers use the weight tile as scratch.
@@ -22,7 +24,7 @@ template<int Tokens> struct Push40 {
         Bf residual[4 * Stripe], next[4 * Stripe], gamma[Width], hidden[Stripe];
         float comb[Tokens * 16];
         // Both four-way arrays must occupy whole DMA blocks, including the five-row variant.
-        float pre[24], post[24];
+        float pre[32], post[32];
         float mixed[4 * Stripe], activation[Stripe], partial[Tokens * Partial], rms[8];
         float weight[24 * 4 * Width], scales[8], bias[24];
         uint8_t quant[Stripe], packed[64];
@@ -80,6 +82,7 @@ template<int Tokens> struct Push40 {
                 asc_loadalign(b, mix + 64);
                 asc_mula(a, x, post, all);
                 asc_mula(b, y, post, all);
+                if constexpr (hc::DraftMx8) { hc::rounded(a); hc::rounded(b); }
                 asc_storealign(mix, a, all);
                 asc_storealign(mix + 64, b, all);
                 store(u->next + idx * Width, a, all);
@@ -89,6 +92,7 @@ template<int Tokens> struct Push40 {
                 asc_mula(left, a, pre, all);
                 asc_mula(right, b, pre, all);
             }
+            if constexpr (hc::DraftMx8) { hc::rounded(left); hc::rounded(right); }
             asc_storealign(u->activation + t * Width, left, all);
             asc_storealign(u->activation + t * Width + 64, right, all);
             Vec total;
@@ -117,6 +121,7 @@ template<int Tokens> struct Push40 {
     }
 
     __simd_vf__ static inline void project(__ubuf__ Workspace* u) {
+        if constexpr (hc::DraftMx8) hc::roundHf32<96 * Width>(u->weight);
         auto all = asc_create_mask_b32(PAT_ALL);
         for (int t = 0; t < Tokens; ++t) {
             auto p = u->mixed + t * Width;
@@ -206,7 +211,12 @@ template<int Tokens> struct Push40 {
     // comm/config.py wire format, byte offsets relative to each registered peer.
     static constexpr int Arrive = 512, Done = 4608, Data = 8704, SlotBytes = 524288;
     __aicore__ static inline int payload(int slot, int rank, int stripe) {
-        return Data + slot * SlotBytes + (rank * Workers + stripe) * Bytes;
+        if constexpr (Tokens == 7) {
+            int s = (rank & 4) ? ((slot + 1) & 7) : slot;
+            return Data + s * SlotBytes + ((rank & 3) * Workers + stripe) * Bytes;
+        } else {
+            return Data + slot * SlotBytes + (rank * Workers + stripe) * Bytes;
+        }
     }
     __aicore__ static inline void send(uint64_t address, uint64_t epoch) {
         asc_store_dev((__gm__ uint64_t*)address, epoch);
@@ -216,14 +226,43 @@ template<int Tokens> struct Push40 {
         while (asc_load_dev((__gm__ uint64_t*)address) < epoch) {}
     }
 
+    // W4A8 W2 produces three BF16 outputs per token. Apply FP32 route
+    // probabilities before rounding the combined routed result to BF16.
+    __simd_vf__ static inline void weighted(__ubuf__ Workspace* u, __ubuf__ Bf* dst, float scale) {
+        auto all = asc_create_mask_b32(PAT_ALL);
+        for (int token = 0; token < Tokens; ++token) {
+            for (int col = 0; col < Width; col += 64) {
+                Vec sum;
+                asc_duplicate_scalar(sum, 0.f);
+#pragma unroll
+                for (int k = 0; k < 3; ++k) {
+                    int r = token * 3 + k;
+                    Vec weight, term = expand(u->routed + r * Width + col, all);
+                    asc_loadalign_brc(weight, u->partial + r);
+                    asc_mul_scalar(weight, weight, scale, all);
+                    asc_mul(term, term, weight, all);
+                    asc_add(sum, sum, term, all);
+                }
+                int i = token * Width + col;
+                experts::roundBf(sum);
+                Vec shared = expand(u->shared + i, all);
+                asc_add(sum, sum, shared, all);
+                store(dst + i, sum, all);
+            }
+        }
+        asc_mem_bar(VST_VLD);
+    }
+
     template<bool Early, class Args>
     __aicore__ static inline void push(const Args& a, __ubuf__ Workspace* u, int slot, int stripe) {
         int col = stripe * Width;
-        read(u->routed, a.part24 + col, Width * 2, 0, 4 * Tokens, Hidden * 2, Width * 2);
+        if constexpr (Args::w4a8) read(u->partial, a.n1_prob, Tokens * 3 * 4);
+        read(u->routed, a.part24 + col, Width * 2, 0, (Args::w4a8 ? 3 : 4) * Tokens, Hidden * 2, Width * 2);
         read(u->shared, a.shared + col, Width * 2, 0, Tokens, Hidden * 2, Width * 2);
         asc_sync();
         auto local = u->rows[a.rank];
-        fold<4>(u->shared, u->routed, local);
+        if constexpr (Args::w4a8) weighted(u, local, a.n1_mult);
+        else fold<4>(u->shared, u->routed, local);
         fence<PIPE_V, PIPE_MTE3>();
         int offset = payload(slot, a.rank, stripe);
         #pragma unroll
@@ -266,12 +305,12 @@ template<int Tokens> struct Push40 {
             read(u->totals, a.mhc_scr + RmsBase, Workers * 32);
             fence<PIPE_MTE2, PIPE_V>();
             normalize(u, a.neps2);
-            output::quantize<Stripe>(u->hidden, u->quant, u->exponent);
+            output::quantize<Stripe, Args::w4a8>(u->hidden, u->quant, u->exponent);
             pack(u);
             fence<PIPE_V, PIPE_MTE3>();
             write(a.next_y + worker * Width, u->hidden, Width * 2, 0, Tokens, Hidden * 2, Width * 2);
             write(a.next_fp8 + worker * Width, u->quant, Width, 0, Tokens, Hidden, Width);
-            constexpr int pitch = Tokens == 5 ? 64 : 2 * Tokens;
+            constexpr int pitch = (Tokens == 5 || Tokens == 7) ? 64 : 2 * Tokens;
             write(a.next_gsf + worker * 2 * pitch, u->packed, 2 * Tokens, 0, 2, pitch, 32);
         }
     }
@@ -286,7 +325,7 @@ template<int Tokens> struct Push40 {
             fence<PIPE_MTE2, PIPE_V>();
             hc::resolveMix<Workers>(u->weight, a.neps2, u->scales, u->bias, a.heps2, u->pre, u->post, u->comb);
             fence<PIPE_V, PIPE_MTE3>();
-            int bytes = Tokens == 5 && pair == 2 ? 16 : 32;
+            int bytes = ((Tokens == 5 && pair == 2) || (Tokens == 7 && pair == 3)) ? 16 : 32;
             write(a.next_pre + pair * 8, u->pre, bytes);
             write(a.next_post + pair * 8, u->post, bytes);
             write(a.next_comb + pair * 32, u->comb, bytes * 4);
@@ -330,8 +369,13 @@ template<int Tokens> struct Push40 {
             int row = Arrive + slot * 512;
             send(u->peer[peer] + row + a.rank * 64, epoch);
             poll(a.win + row + peer * 64, epoch);
-            if constexpr (Boundary)
+            if constexpr (Tokens == 7) {
+                if (epoch >= 7) poll(a.win + Done + ((slot + 2) & 7) * 512 + peer * 64, epoch - 6);
+                if constexpr (!Boundary)
+                    if (epoch >= 6) poll(a.win + Done + ((slot + 3) & 7) * 512 + peer * 64, epoch - 5);
+            } else if constexpr (Boundary) {
                 if (epoch >= 8) poll(a.win + Done + ((slot + 1) & 7) * 512 + peer * 64, epoch - 7);
+            }
         }
         ffts_cross_core_sync(PIPE_MTE2, ffts(4));
         asc_sync_block_wait(PIPE_MTE2, 4);
@@ -353,8 +397,12 @@ template<int Tokens> struct Push40 {
         }
         ffts_cross_core_sync(PIPE_MTE3, ffts(5));
         asc_sync_block_wait(PIPE_MTE2, 5);
-        if (control) send(u->peer[peer] + Done + slot * 512 + a.rank * 64, epoch);
-        if (worker == EpochOwner) send((uint64_t)counter, epoch + 1);
+        if (control) {
+            send(u->peer[peer] + Done + slot * 512 + a.rank * 64, epoch);
+            if constexpr (Tokens == 7)
+                send(u->peer[peer] + Done + ((slot + 1) & 7) * 512 + a.rank * 64, epoch + 1);
+        }
+        if (worker == EpochOwner) send((uint64_t)counter, epoch + (Tokens == 7 ? 2 : 1));
         if constexpr (!Boundary) {
             finish(a, u, worker);
             if constexpr (Early) {

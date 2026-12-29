@@ -40,19 +40,19 @@ def run_tp8_lmhead(
     scales: torch.Tensor | None = None,
     greedy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Project contiguous BF16 [5 or 6,5120] using prepacked per-rank weights.
+    """Project contiguous BF16 [M,5120] using prepacked per-rank weights.
 
     A context publishes BF16 shards directly and returns 129280 columns.
-    With no context, return 16160 local columns and optionally [1,96] FP32
+    With no context, return 16160 local columns and optionally [1,M*16] FP32
     greedy statistics. Draft MXFP8 uses the two tensors from pack_draft_mxfp8.
     """
     check_device(x, weight, scales)
-    if x.ndim != 2 or x.shape[0] not in (5, 6):
-        raise ValueError("LMHead accepts five draft rows or six target rows")
+    if x.ndim != 2 or x.shape[0] not in (5, 6, 7, 8):
+        raise ValueError("LMHead accepts five or seven draft rows or six or eight target rows")
     rows = x.shape[0]
     check_tensor(x, (rows, 5120), torch.bfloat16)
-    if greedy and (ubmem_ctx is not None or rows != 6 or scales is not None):
-        raise ValueError("Greedy fusion requires six local BF16 rows")
+    if greedy and (ubmem_ctx is not None or rows not in (6, 8) or scales is not None):
+        raise ValueError("Greedy fusion requires six or eight local BF16 rows")
     if scales is not None:
         import torch_npu
 

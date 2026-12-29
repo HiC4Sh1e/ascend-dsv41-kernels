@@ -41,6 +41,11 @@ def generate(source, output):
     if not kernels:
         raise ValueError(f"No kernels found in {source}")
     code = f"#include <{source.name}>\nusing namespace dsv41::vector::spec;\n"
+    if output.stem.endswith("_t7"):
+        # Give both device symbols and their stream ABI independent names.
+        defines = "".join(f"#define {name} {name}_t7\n" for name, _ in kernels)
+        code = "#define DSV41_DRAFT7\n#define spec spec_t7\n" + defines + code
+        kernels = [(name + "_t7", args) for name, args in kernels]
     output.write_text(code + "".join(export(*kernel) for kernel in kernels))
 
 

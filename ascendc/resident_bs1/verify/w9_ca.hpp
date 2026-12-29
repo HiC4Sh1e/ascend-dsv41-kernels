@@ -4,6 +4,27 @@
 #include "c_api/scalar_compute/scalar_compute.h"
 #include "ca_primitives.hpp"
 
+#ifndef RESIDENT_VERIFY_KRESM_DEFINED
+#define RESIDENT_VERIFY_KRESM_DEFINED
+#ifndef RESIDENT_VERIFY_M
+#define RESIDENT_VERIFY_M 6
+#endif
+static constexpr int32_t kResM = RESIDENT_VERIFY_M;
+static_assert(kResM == 6 || kResM == 8, "Resident Verify supports M in {6, 8}");
+#endif
+namespace ca_m {
+static constexpr int64_t  kM              = static_cast<int64_t>(kResM);
+static constexpr int64_t  kQliPerPair     = (kResM == 6) ? 10 : 8;          // 3x10=30 vs 4x8=32
+static constexpr int64_t  kQliActive32k   = (kResM == 6) ? 30 : 32;
+static constexpr int64_t  kQliPerTok      = (kResM == 6) ? 5 : 4;           // 6x5=30 vs 8x4=32
+static constexpr int64_t  kQliActiveGt32k = (kResM == 6) ? 30 : 32;
+static constexpr int64_t  kQliClamp       = kM - 2;                         // 4 vs 6
+static constexpr uint64_t kWinReg2Off     = 8704ull + static_cast<uint64_t>(kResM) * 3072ull; // 27136 vs 33280
+static constexpr uint64_t kUbShiftSin     = (kResM > 6) ? 512ull : 0ull;
+static constexpr uint64_t kUbShiftBody    = (kResM > 6) ? 1024ull : 0ull;
+static constexpr uint64_t kUbShiftSf      = (kResM > 6) ? 1280ull : 0ull;
+} // namespace ca_m
+
 namespace ca1 {
 
 
@@ -623,8 +644,8 @@ __simd_vf__ inline void dsv41_w9_ca_1_v1_kernel_vf3(__ubuf__ bfloat16_t* buf339,
     asc_ne(m359, v355, v358, mask347);
     vector_float v360;
     asc_select(v360, v356, v357, m359);
-    #pragma unroll 6
-    for (int32_t i361 = 0; i361 < 6; i361 = (int32_t)((uint32_t)i361 + (uint32_t)1)) {
+    #pragma unroll
+    for (int32_t i361 = 0; i361 < kResM; i361 = (int32_t)((uint32_t)i361 + (uint32_t)1)) {
         int32_t t362 = i361 * 128;
         int32_t t363 = t362 + 64;
         int32_t t364 = t363;
@@ -954,6 +975,100 @@ __simd_vf__ inline void dsv41_w9_ca_1_v1_kernel_vf3(__ubuf__ bfloat16_t* buf339,
         asc_or(v533, v516, v532, mask348);
         asc_storealign_pack((__ubuf__ uint16_t*)(buf342 + 256), *(vector_uint16_t*)&v533, mask348);
         asc_storealign_pack((__ubuf__ uint16_t*)(buf343 + 64), *(vector_uint16_t*)&v497, mask350);
+        if constexpr (kResM > 6) {
+            vector_bfloat16_t v486_p3;
+            vector_bfloat16_t v487_p3;
+            asc_loadalign_deintlv(v486_p3, v487_p3, (__ubuf__ bfloat16_t*)(buf339 + 768));
+            vector_uint16_t &r488_p3 = (vector_uint16_t &)v486_p3;
+            vector_uint16_t v489_p3;
+            asc_and(v489_p3, r488_p3, v378, mask348);
+            vector_uint16_t &r490_p3 = (vector_uint16_t &)v487_p3;
+            vector_uint16_t v491_p3;
+            asc_and(v491_p3, r490_p3, v378, mask348);
+            vector_uint16_t v492_p3;
+            asc_max(v492_p3, v489_p3, v491_p3, mask348);
+            vector_uint16_t v493_p3;
+            asc_reduce_max_datablock(v493_p3, v492_p3, mask348);
+            vector_uint16_t v494_p3;
+            asc_add(v494_p3, v493_p3, v387, mask348);
+            vector_uint16_t v495_p3;
+            asc_shiftright_scalar(v495_p3, v494_p3, 7, mask348);
+            vector_uint16_t v496_p3;
+            asc_max(v496_p3, v495_p3, v390, mask348);
+            vector_uint16_t v497_p3;
+            asc_sub(v497_p3, v496_p3, v392, mask348);
+            vector_uint16_t v498_p3;
+            asc_sub(v498_p3, v394, v497_p3, mask348);
+            vector_uint16_t v499_p3;
+            asc_shiftleft_scalar(v499_p3, v498_p3, 7, mask348);
+            vector_uint16_t v500_p3;
+            asc_gather(v500_p3, v499_p3, v398);
+            vector_bfloat16_t &r501_p3 = (vector_bfloat16_t &)v500_p3;
+            vector_bfloat16_t v502_p3;
+            asc_mul(v502_p3, v486_p3, r501_p3, mask348);
+            vector_uint16_t &r503_p3 = (vector_uint16_t &)v502_p3;
+            vector_uint16_t v504_p3;
+            asc_and(v504_p3, r503_p3, v378, mask348);
+            vector_bool m505_p3;
+            asc_gt_scalar(m505_p3, v504_p3, 16000, mask348);
+            vector_uint16_t v506_p3;
+            asc_select(v506_p3, v404, v405, m505_p3);
+            vector_bool m507_p3;
+            asc_gt_scalar(m507_p3, v504_p3, 16192, mask348);
+            vector_uint16_t v508_p3;
+            asc_select(v508_p3, v392, v506_p3, m507_p3);
+            vector_uint16_t v509_p3;
+            asc_add(v509_p3, v504_p3, v410, mask348);
+            vector_uint16_t v510_p3;
+            asc_shiftright_scalar(v510_p3, v509_p3, 6, mask348);
+            vector_uint16_t v511_p3;
+            asc_sub(v511_p3, v510_p3, v413, mask348);
+            vector_bool m512_p3;
+            asc_lt_scalar(m512_p3, v504_p3, 16256, mask348);
+            vector_uint16_t v513_p3;
+            asc_select(v513_p3, v508_p3, v511_p3, m512_p3);
+            vector_bool m514_p3;
+            asc_gt_scalar(m514_p3, r488_p3, -32768, mask348);
+            vector_uint16_t v515_p3;
+            asc_or(v515_p3, v513_p3, v418, mask348);
+            vector_uint16_t v516_p3;
+            asc_select(v516_p3, v515_p3, v513_p3, m514_p3);
+            vector_bfloat16_t v517_p3;
+            asc_mul(v517_p3, v487_p3, r501_p3, mask348);
+            vector_uint16_t &r518_p3 = (vector_uint16_t &)v517_p3;
+            vector_uint16_t v519_p3;
+            asc_and(v519_p3, r518_p3, v378, mask348);
+            vector_bool m520_p3;
+            asc_gt_scalar(m520_p3, v519_p3, 16000, mask348);
+            vector_uint16_t v521_p3;
+            asc_select(v521_p3, v404, v405, m520_p3);
+            vector_bool m522_p3;
+            asc_gt_scalar(m522_p3, v519_p3, 16192, mask348);
+            vector_uint16_t v523_p3;
+            asc_select(v523_p3, v392, v521_p3, m522_p3);
+            vector_uint16_t v524_p3;
+            asc_add(v524_p3, v519_p3, v410, mask348);
+            vector_uint16_t v525_p3;
+            asc_shiftright_scalar(v525_p3, v524_p3, 6, mask348);
+            vector_uint16_t v526_p3;
+            asc_sub(v526_p3, v525_p3, v413, mask348);
+            vector_bool m527_p3;
+            asc_lt_scalar(m527_p3, v519_p3, 16256, mask348);
+            vector_uint16_t v528_p3;
+            asc_select(v528_p3, v523_p3, v526_p3, m527_p3);
+            vector_bool m529_p3;
+            asc_gt_scalar(m529_p3, r490_p3, -32768, mask348);
+            vector_uint16_t v530_p3;
+            asc_or(v530_p3, v528_p3, v418, mask348);
+            vector_uint16_t v531_p3;
+            asc_select(v531_p3, v530_p3, v528_p3, m529_p3);
+            vector_uint16_t v532_p3;
+            asc_shiftleft_scalar(v532_p3, v531_p3, 4, mask348);
+            vector_uint16_t v533_p3;
+            asc_or(v533_p3, v516_p3, v532_p3, mask348);
+            asc_storealign_pack((__ubuf__ uint16_t*)(buf342 + 384), *(vector_uint16_t*)&v533_p3, mask348);
+            asc_storealign_pack((__ubuf__ uint16_t*)(buf343 + 96), *(vector_uint16_t*)&v497_p3, mask350);
+        }
     }
     asc_mem_bar(VST_VLD);
     for (int32_t i534 = 0; i534 < 1; i534 = (int32_t)((uint32_t)i534 + (uint32_t)1)) {
@@ -5925,28 +6040,28 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
     __ubuf__ bfloat16_t* buf3182 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 0);
     __ubuf__ bfloat16_t* buf3183 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 4096);
     __ubuf__ float* buf3184 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 8192);
-    __ubuf__ float* buf3185 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 9728);
-    __ubuf__ bfloat16_t* buf3186 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 11264);
-    __ubuf__ bfloat16_t* buf3187 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 13824);
-    __ubuf__ float* buf3188 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 16384);
-    __ubuf__ float* buf3189 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 21504);
-    __ubuf__ uint8_t* buf3190 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 26624);
-    __ubuf__ uint8_t* buf3191 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 28160);
-    __ubuf__ uint8_t* buf3192 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 28416);
-    __ubuf__ bfloat16_t* buf3193 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 28672);
-    __ubuf__ bfloat16_t* buf3194 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 29696);
-    __ubuf__ float* buf3195 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 30720);
-    __ubuf__ float* buf3196 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 31232);
-    __ubuf__ float* buf3197 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 31744);
-    __ubuf__ float* buf3198 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 34048);
-    __ubuf__ uint8_t* buf3199 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 36096);
-    __ubuf__ uint16_t* buf3200 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 36672);
-    __ubuf__ uint16_t* buf3201 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 36800);
-    __ubuf__ float* buf3202 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 37312);
-    __ubuf__ float* buf3203 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 41408);
-    __ubuf__ uint8_t* buf3204 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 41664);
-    __ubuf__ uint8_t* buf3205 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 42048);
-    __ubuf__ uint8_t* buf3206 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 42304);
+    __ubuf__ float* buf3185 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 9728 + ca_m::kUbShiftSin);
+    __ubuf__ bfloat16_t* buf3186 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 11264 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf3187 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 13824 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3188 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 16384 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3189 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 21504 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf3190 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 26624 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf3191 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 28160 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf3192 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 28416 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf3193 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 28672 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf3194 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 29696 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3195 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 30720 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3196 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 31232 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3197 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 31744 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3198 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 34048 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf3199 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 36096 + ca_m::kUbShiftBody);
+    __ubuf__ uint16_t* buf3200 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 36672 + ca_m::kUbShiftBody);
+    __ubuf__ uint16_t* buf3201 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 36800 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3202 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 37312 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf3203 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 41408 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf3204 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 41664 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf3205 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 42048 + ca_m::kUbShiftSf);
+    __ubuf__ uint8_t* buf3206 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 42304 + ca_m::kUbShiftSf);
     __ubuf__ bfloat16_t* buf3207 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 0);
     __ubuf__ bfloat16_t* buf3208 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 1024);
     __ubuf__ float* buf3209 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage3299) + 2048);
@@ -6111,7 +6226,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         int64_t t3304 = t3301 * 2560;
         int64_t t3305 = t3304;
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root3303 + 0), (__gm__ int8_t*)(gm0 + t3305), 5120, 0, 6, 2560, 0, false);
+        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root3303 + 0), (__gm__ int8_t*)(gm0 + t3305), 5120, 0, kResM, 2560, 0, false);
         __cbuf__ fp8_e8m0_t* view_root3306 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3170) + 0);
         int64_t t3307 = t3301 * 10240;
         int64_t t3308 = (int64_t)((uint64_t)t3307 / (uint64_t)8);
@@ -6119,7 +6234,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         __gm__ fp8_e8m0_t* root3310 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t3309);
         asc_lock(PIPE_MTE2, 1);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(40) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz((__cbuf__ int16_t*)(view_root3306 + 0), (__gm__ int16_t*)(root3310 + 0), 32, 0, 40, 6, 0, false);
+        asc_copy_gm2l1_nd2nz((__cbuf__ int16_t*)(view_root3306 + 0), (__gm__ int16_t*)(root3310 + 0), 32, 0, 40, kResM, 0, false);
         asc_unlock(PIPE_MTE2, 1);
         __cbuf__ fp8_e8m0_t* view_root3311 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3169) + 0);
         int64_t t3312 = (int64_t)((uint64_t)s3300 * (uint64_t)71680);
@@ -6254,7 +6369,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             iter3319 = iter3343;
             iter3320 = t3338;
         }
-        int64_t t3385 = t3301 * 10752;
+        int64_t t3385 = t3301 * (ca_m::kM * 1792);
         int64_t t3386 = (int64_t)((uint64_t)t3302 * (uint64_t)112);
         int64_t t3387 = (int64_t)((uint64_t)t3385 + (uint64_t)t3386);
         int64_t t3388 = (int64_t)((uint64_t)t3387 * (uint64_t)4);
@@ -6264,13 +6379,13 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         int32_t t3392 = (int32_t)iter3317;
         int64_t t3393 = t3390;
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        ca_prim::asc_copy_l0c2gm(gm6 + t3393, selected_root3391, t3392, 6, 1792, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        ca_prim::asc_copy_l0c2gm(gm6 + t3393, selected_root3391, t3392, kResM, 1792, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
         __cbuf__ bfloat16_t* view_root3394 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3167) + 0);
         int64_t t3395 = (int64_t)((uint64_t)t3302 * (uint64_t)320);
         asc_lock(PIPE_MTE2, 12);
         int64_t t3396 = t3395;
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz(view_root3394 + 0, gm9 + t3396, 10240, 0, 6, 320, 0, false);
+        asc_copy_gm2l1_nd2nz(view_root3394 + 0, gm9 + t3396, 10240, 0, kResM, 320, 0, false);
         asc_unlock(PIPE_MTE2, 12);
         __cbuf__ bfloat16_t* view_root3397 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3166) + 0);
         int64_t t3398 = t3301 * 16;
@@ -6324,12 +6439,12 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 asc_unlock(PIPE_M, 14);
             }
         }
-        int64_t t3420 = (int64_t)((uint64_t)t3302 * (uint64_t)192);
+        int64_t t3420 = (int64_t)((uint64_t)t3302 * (uint64_t)(ca_m::kM * 32));
         int64_t t3421 = t3420;
         int64_t t3422 = t3421 + t3399;
         __cc__ float* selected_root3423 = (__cc__ float*)(uintptr_t)(uint64_t)(reinterpret_cast<uint64_t>(buf3168));
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        ca_prim::asc_copy_l0c2gm(gm13 + t3422, selected_root3423, 16, 6, 32, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        ca_prim::asc_copy_l0c2gm(gm13 + t3422, selected_root3423, 16, kResM, 32, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(8, 0));
         asc_sync_block_wait(PIPE_FIX, 8);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(8, 2));
@@ -6356,12 +6471,12 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         asc_sync_block_wait(PIPE_S, 9);
         __cbuf__ fp8_e4m3fn_t* view_root3429 = reinterpret_cast<__cbuf__ fp8_e4m3fn_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3157) + 0);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root3429 + 0), (__gm__ int8_t*)(gm8 + 0), 1280, 0, 6, 1280, 0, false);
+        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root3429 + 0), (__gm__ int8_t*)(gm8 + 0), 1280, 0, kResM, 1280, 0, false);
         __cbuf__ fp8_e8m0_t* view_root3430 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3156) + 0);
         asc_lock(PIPE_MTE2, 1);
         __gm__ fp8_e8m0_t* view_root3431 = reinterpret_cast<__gm__ fp8_e8m0_t*>(reinterpret_cast<__gm__ uint8_t*>(gm7) + 0);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(20) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root3430 + 0), (__gm__ int16_t*)(view_root3431 + 0), 64, 0, 20, 6, 0, false);
+        asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root3430 + 0), (__gm__ int16_t*)(view_root3431 + 0), 64, 0, 20, kResM, 0, false);
         asc_unlock(PIPE_MTE2, 1);
         int64_t iter3434 = 0;
         #pragma unroll 5
@@ -6438,7 +6553,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         __cbuf__ bfloat16_t* view_root3513 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3148) + 0);
         asc_lock(PIPE_MTE2, 0);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz(view_root3513 + 0, gm19 + 0, 10240, 0, 6, 5120, 0, false);
+        asc_copy_gm2l1_nd2nz(view_root3513 + 0, gm19 + 0, 10240, 0, kResM, 5120, 0, false);
         asc_unlock(PIPE_MTE2, 0);
         int64_t iter3514 = 0;
         int64_t iter3515 = 0;
@@ -6512,7 +6627,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         __cc__ float* view_root3552 = reinterpret_cast<__cc__ float*>(reinterpret_cast<__cc__ uint8_t*>(buf3121) + 0);
         int64_t t3553 = t3551;
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        ca_prim::asc_copy_l0c2gm(gm21 + t3553, view_root3552, 16, 6, 512, 16, 0, 0, 3, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        ca_prim::asc_copy_l0c2gm(gm21 + t3553, view_root3552, 16, kResM, 512, 16, 0, 0, 3, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(10, 0));
         asc_sync_block_wait(PIPE_FIX, 10);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(10, 2));
@@ -6529,7 +6644,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             __cbuf__ bfloat16_t* view_root3558 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3145) + 0);
             asc_lock(PIPE_MTE2, 8);
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_nd2nz(view_root3558 + 0, gm16 + 0, 1024, 0, 6, 512, 0, false);
+            asc_copy_gm2l1_nd2nz(view_root3558 + 0, gm16 + 0, 1024, 0, kResM, 512, 0, false);
             asc_unlock(PIPE_MTE2, 8);
             __ca__ bfloat16_t* view_root3559 = reinterpret_cast<__ca__ bfloat16_t*>(reinterpret_cast<__ca__ uint8_t*>(buf3123) + 0);
             asc_lock(PIPE_MTE1, 8);
@@ -6546,7 +6661,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             int64_t t3562 = (int64_t)((uint64_t)s3300 * (uint64_t)64);
             int64_t t3563 = t3562;
             asc_set_l0c2gm_nz2nd(1, 0, 0);
-            ca_prim::asc_copy_l0c2gm(gm18 + t3563, view_root3561, 64, 6, 128, 16, 0, 0, 3, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
+            ca_prim::asc_copy_l0c2gm(gm18 + t3563, view_root3561, 64, kResM, 128, 16, 0, 0, 3, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
         } else {
             asc_sync_block_wait(PIPE_S, 13);
         }
@@ -6600,11 +6715,11 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         bool cmp3597 = ld3564 > 512;
         if (cmp3597) {
-            int64_t t3598 = s3300 % 10;
-            int64_t t3599 = s3300 / 10;
+            int64_t t3598 = s3300 % ca_m::kQliPerPair;
+            int64_t t3599 = s3300 / ca_m::kQliPerPair;
             int64_t t3600 = (int64_t)((uint64_t)t3599 * (uint64_t)2);
-            int64_t t3601 = (t3600 < 4 ? t3600 : 4);
-            bool cmp3602 = s3300 < 30;
+            int64_t t3601 = (t3600 < ca_m::kQliClamp ? t3600 : ca_m::kQliClamp);
+            bool cmp3602 = s3300 < ca_m::kQliActive32k;
             int64_t t3603 = (int64_t)ld3565;
             bool cmp3604 = t3601 < t3603;
             bool sel3605 = cmp3602 ? cmp3604 : false;
@@ -6639,7 +6754,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 int64_t t3621 = (int64_t)ifr3579;
                 int64_t iter3622 = 0;
                 #pragma unroll 1
-                for (int64_t i3623 = t3620; i3623 < t3621; i3623 = (int64_t)((uint64_t)i3623 + (uint64_t)10)) {
+                for (int64_t i3623 = t3620; i3623 < t3621; i3623 = (int64_t)((uint64_t)i3623 + (uint64_t)ca_m::kQliPerPair)) {
                     int64_t t3624 = i3623;
                     int32_t ld3625 = gm24[t3624];
                     int64_t t3626 = (int64_t)ld3625;
@@ -6763,13 +6878,13 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         bool sel3691 = cmp3688 ? true : cmp3690;
         if (sel3691) {
             {
-                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3184 + 0), (__gm__ float*)((__gm__ uint8_t*)gm29 + 0), 1, 1536, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3184 + 0), (__gm__ float*)((__gm__ uint8_t*)gm29 + 0), 1, static_cast<int64_t>(ca_m::kM * 256), 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
             {
-                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3185 + 0), (__gm__ float*)((__gm__ uint8_t*)gm30 + 0), 1, 1536, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3185 + 0), (__gm__ float*)((__gm__ uint8_t*)gm30 + 0), 1, static_cast<int64_t>(ca_m::kM * 256), 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
         }
-        bool cmp3692 = s3684 < 6;
+        bool cmp3692 = s3684 < ca_m::kM;
         bool sel3693 = cmp3688 ? cmp3692 : false;
         int64_t t3694 = (int64_t)(uint8_t)sel3693;
         {
@@ -6796,7 +6911,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             {
                 ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3188 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t3698), 1, 5120, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
-            int64_t t3699 = (int64_t)((uint64_t)s3684 + (uint64_t)6);
+            int64_t t3699 = (int64_t)((uint64_t)s3684 + (uint64_t)ca_m::kM);
             int64_t t3700 = (int64_t)((uint64_t)t3699 * (uint64_t)7168);
             {
                 ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3189 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t3700), 1, 5120, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
@@ -6833,7 +6948,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 {
                     ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3197 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t3717), 1, 2048, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 }
-                int64_t t3718 = (int64_t)((uint64_t)s3684 + (uint64_t)6);
+                int64_t t3718 = (int64_t)((uint64_t)s3684 + (uint64_t)ca_m::kM);
                 int64_t t3719 = (int64_t)((uint64_t)t3718 * (uint64_t)1792);
                 int64_t t3720 = (int64_t)((uint64_t)t3719 + (uint64_t)1280);
                 int64_t t3721 = (int64_t)((uint64_t)t3720 * (uint64_t)4);
@@ -6858,14 +6973,14 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             }
         }
         bool cmp3732 = s3684 >= 8;
-        bool cmp3733 = s3684 < 11;
+        bool cmp3733 = s3684 < 8 + (ca_m::kM / 2);
         bool sel3734 = cmp3732 ? cmp3733 : false;
         bool sel3735 = cmp3695 ? sel3734 : false;
         if (sel3735) {
             int64_t t3736 = (int64_t)((uint64_t)s3684 - (uint64_t)8);
             int64_t t3737 = (int64_t)((uint64_t)t3736 * (uint64_t)256);
             {
-                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3202 + 0), (__gm__ float*)((__gm__ uint8_t*)gm13 + t3737), 16, 256, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)768, 256);
+                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3202 + 0), (__gm__ float*)((__gm__ uint8_t*)gm13 + t3737), 16, 256, 0, 0, false, static_cast<uint8_t>(0), static_cast<uint64_t>(ca_m::kM * 128), 256);
             }
             asc_sync();
             dsv41_w9_ca_1_v1_kernel_vf2((__ubuf__ float*)buf3202, (__ubuf__ float*)buf3203);
@@ -6887,19 +7002,19 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             int64_t t3745 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm14) + (uint64_t)t3744);
             __gm__ uint8_t* root3746 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t3745);
             __ubuf__ uint8_t* view_root3747 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3204) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root3746 + 0, (__ubuf__ uint8_t*)view_root3747 + 0, 6, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
+            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root3746 + 0, (__ubuf__ uint8_t*)view_root3747 + 0, kResM, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
             int64_t t3748 = (int64_t)((uint64_t)s3684 * (uint64_t)32);
             int64_t t3749 = (int64_t)((uint64_t)t3748 / (uint64_t)8);
             int64_t t3750 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t3749);
             __gm__ uint8_t* root3751 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t3750);
             __ubuf__ uint8_t* view_root3752 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3206) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root3751 + 0, (__ubuf__ uint8_t*)view_root3752 + 0, 6, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
+            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root3751 + 0, (__ubuf__ uint8_t*)view_root3752 + 0, kResM, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
         }
         asc_set_ctrl(static_cast<uint64_t>(s3686));
         asc_sync();
         int64_t t3759 = (int64_t)((uint64_t)s3684 * (uint64_t)2);
         int64_t t3760 = (int64_t)((uint64_t)t3759 + (uint64_t)s3685);
-        bool cmp3761 = t3760 < 6;
+        bool cmp3761 = t3760 < ca_m::kM;
         int64_t t3762 = (int64_t)(uint8_t)cmp3761;
         {
             ca_prim::ca_copy_gm2ub_align((__ubuf__ bfloat16_t*)((__ubuf__ uint8_t*)buf3207 + 0), (__gm__ bfloat16_t*)((__gm__ uint8_t*)gm44 + 0), t3762, 1024, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
@@ -7085,12 +7200,12 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         bool cmp3864 = ld3831 > 512;
         if (cmp3864) {
-            int64_t t3865 = s3684 % 10;
-            int64_t t3866 = s3684 / 10;
+            int64_t t3865 = s3684 % ca_m::kQliPerPair;
+            int64_t t3866 = s3684 / ca_m::kQliPerPair;
             int64_t t3867 = (int64_t)((uint64_t)t3866 * (uint64_t)2);
-            int64_t t3868 = (t3867 < 4 ? t3867 : 4);
+            int64_t t3868 = (t3867 < ca_m::kQliClamp ? t3867 : ca_m::kQliClamp);
             int64_t t3869 = (int64_t)((uint64_t)t3868 + (uint64_t)s3685);
-            bool cmp3870 = s3684 < 30;
+            bool cmp3870 = s3684 < ca_m::kQliActive32k;
             int64_t t3871 = (int64_t)ld3832;
             bool cmp3872 = t3868 < t3871;
             bool sel3873 = cmp3870 ? cmp3872 : false;
@@ -7131,7 +7246,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 int64_t t3890 = (int64_t)ifr3846;
                 int64_t iter3891 = 0;
                 #pragma unroll 1
-                for (int64_t i3892 = t3889; i3892 < t3890; i3892 = (int64_t)((uint64_t)i3892 + (uint64_t)10)) {
+                for (int64_t i3892 = t3889; i3892 < t3890; i3892 = (int64_t)((uint64_t)i3892 + (uint64_t)ca_m::kQliPerPair)) {
                     bool cmp3893 = iter3891 == 2;
                     bool cmp3894 = iter3891 == 1;
                     bool cmp3895 = iter3891 == 0;
@@ -7261,9 +7376,9 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 __ubuf__ int32_t* view_root3984 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3240) + 0);
                 ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3983 + 0, (__ubuf__ int32_t*)view_root3984 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
             } else {
-                bool cmp3985 = t3760 < 12;
+                bool cmp3985 = t3760 < 2 * ca_m::kM;
                 if (cmp3985) {
-                    int64_t t3986 = (int64_t)((uint64_t)t3760 - (uint64_t)6);
+                    int64_t t3986 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
                     int64_t t3987 = (int64_t)ld3950;
                     bool cmp3988 = t3986 < t3987;
                     int32_t ifr3989;
@@ -7402,9 +7517,9 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                     __ubuf__ int32_t* view_root4079 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3244) + 0);
                     ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4078 + 0, (__ubuf__ int32_t*)view_root4079 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 } else {
-                    bool cmp4080 = t3760 < 12;
+                    bool cmp4080 = t3760 < 2 * ca_m::kM;
                     if (cmp4080) {
-                        int64_t t4081 = (int64_t)((uint64_t)t3760 - (uint64_t)6);
+                        int64_t t4081 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
                         int64_t t4082 = (int64_t)ld3950;
                         bool cmp4083 = t4081 < t4082;
                         int32_t ifr4084;
@@ -7752,9 +7867,9 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                     ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4313 + 0, (__ubuf__ int32_t*)view_root4314 + 0, 1, 2048, static_cast<uint8_t>(4), (uint64_t)0, 0);
                     asc_sync_pipe(PIPE_MTE3);
                 } else {
-                    bool cmp4315 = t3760 < 12;
+                    bool cmp4315 = t3760 < 2 * ca_m::kM;
                     if (cmp4315) {
-                        int64_t t4316 = (int64_t)((uint64_t)t3760 - (uint64_t)6);
+                        int64_t t4316 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
                         int32_t t4317 = (int32_t)((uint32_t)t3958 * (uint32_t)16);
                         int32_t t4318 = (int32_t)((uint32_t)t4186 * (uint32_t)16);
                         bool cmp4319 = t4317 <= 16384;
@@ -7772,7 +7887,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                                 ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3269 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm47 + t4323), t4327, sel4328, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                             }
                             asc_sync();
-                            int64_t t4329 = (int64_t)((uint64_t)t4167 + (uint64_t)27136);
+                            int64_t t4329 = (int64_t)((uint64_t)t4167 + ca_m::kWinReg2Off);
                             int64_t t4330 = (int64_t)((uint64_t)t4316 * (uint64_t)8192);
                             int64_t t4331 = (int64_t)((uint64_t)t4329 + (uint64_t)t4330);
                             int64_t t4332 = (int64_t)((uint64_t)t4331 * (uint64_t)8);
@@ -7887,7 +8002,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                                 asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf44>(dim3(512), (__ubuf__ uint16_t*)buf3274, (__ubuf__ uint16_t*)buf3270, (__ubuf__ uint16_t*)buf3273);
                                 asc_sync();
                             }
-                            int64_t t4411 = (int64_t)((uint64_t)t4167 + (uint64_t)27136);
+                            int64_t t4411 = (int64_t)((uint64_t)t4167 + ca_m::kWinReg2Off);
                             int64_t t4412 = (int64_t)((uint64_t)t4316 * (uint64_t)8192);
                             int64_t t4413 = (int64_t)((uint64_t)t4411 + (uint64_t)t4412);
                             int64_t t4414 = (int64_t)((uint64_t)t4413 + (uint64_t)4096);
@@ -8448,9 +8563,9 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                     __ubuf__ int32_t* view_root4746 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3279) + 0);
                     ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4745 + 0, (__ubuf__ int32_t*)view_root4746 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 } else {
-                    bool cmp4747 = t3760 < 12;
+                    bool cmp4747 = t3760 < 2 * ca_m::kM;
                     if (cmp4747) {
-                        int64_t t4748 = (int64_t)((uint64_t)t3760 - (uint64_t)6);
+                        int64_t t4748 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
                         int64_t t4749 = (int64_t)ld3950;
                         bool cmp4750 = t4748 < t4749;
                         int32_t ifr4751;
@@ -8490,7 +8605,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                             asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
                             asc_sync_data_barrier(mem_dsb_t::DSB_UB);
                             int32_t t4771 = (int32_t)((uint32_t)t3958 * (uint32_t)16);
-                            int64_t t4772 = (int64_t)((uint64_t)t4167 + (uint64_t)27136);
+                            int64_t t4772 = (int64_t)((uint64_t)t4167 + ca_m::kWinReg2Off);
                             int64_t t4773 = (int64_t)((uint64_t)t4748 * (uint64_t)8192);
                             int64_t t4774 = (int64_t)((uint64_t)t4772 + (uint64_t)t4773);
                             bool cmp4775 = t4771 <= 16384;
@@ -9906,8 +10021,8 @@ __simd_vf__ inline void dsv41_w9_ca_2_v1_kernel_vf3(__ubuf__ bfloat16_t* buf341,
     asc_ne(m361, v357, v360, mask349);
     vector_float v362;
     asc_select(v362, v358, v359, m361);
-    #pragma unroll 6
-    for (int32_t i363 = 0; i363 < 6; i363 = (int32_t)((uint32_t)i363 + (uint32_t)1)) {
+    #pragma unroll
+    for (int32_t i363 = 0; i363 < kResM; i363 = (int32_t)((uint32_t)i363 + (uint32_t)1)) {
         int32_t t364 = i363 * 128;
         int32_t t365 = t364 + 64;
         int32_t t366 = t365;
@@ -10237,6 +10352,100 @@ __simd_vf__ inline void dsv41_w9_ca_2_v1_kernel_vf3(__ubuf__ bfloat16_t* buf341,
         asc_or(v535, v518, v534, mask350);
         asc_storealign_pack((__ubuf__ uint16_t*)(buf344 + 256), *(vector_uint16_t*)&v535, mask350);
         asc_storealign_pack((__ubuf__ uint16_t*)(buf345 + 64), *(vector_uint16_t*)&v499, mask352);
+        if constexpr (kResM > 6) {
+            vector_bfloat16_t v488_p3;
+            vector_bfloat16_t v489_p3;
+            asc_loadalign_deintlv(v488_p3, v489_p3, (__ubuf__ bfloat16_t*)(buf341 + 768));
+            vector_uint16_t &r490_p3 = (vector_uint16_t &)v488_p3;
+            vector_uint16_t v491_p3;
+            asc_and(v491_p3, r490_p3, v380, mask350);
+            vector_uint16_t &r492_p3 = (vector_uint16_t &)v489_p3;
+            vector_uint16_t v493_p3;
+            asc_and(v493_p3, r492_p3, v380, mask350);
+            vector_uint16_t v494_p3;
+            asc_max(v494_p3, v491_p3, v493_p3, mask350);
+            vector_uint16_t v495_p3;
+            asc_reduce_max_datablock(v495_p3, v494_p3, mask350);
+            vector_uint16_t v496_p3;
+            asc_add(v496_p3, v495_p3, v389, mask350);
+            vector_uint16_t v497_p3;
+            asc_shiftright_scalar(v497_p3, v496_p3, 7, mask350);
+            vector_uint16_t v498_p3;
+            asc_max(v498_p3, v497_p3, v392, mask350);
+            vector_uint16_t v499_p3;
+            asc_sub(v499_p3, v498_p3, v394, mask350);
+            vector_uint16_t v500_p3;
+            asc_sub(v500_p3, v396, v499_p3, mask350);
+            vector_uint16_t v501_p3;
+            asc_shiftleft_scalar(v501_p3, v500_p3, 7, mask350);
+            vector_uint16_t v502_p3;
+            asc_gather(v502_p3, v501_p3, v400);
+            vector_bfloat16_t &r503_p3 = (vector_bfloat16_t &)v502_p3;
+            vector_bfloat16_t v504_p3;
+            asc_mul(v504_p3, v488_p3, r503_p3, mask350);
+            vector_uint16_t &r505_p3 = (vector_uint16_t &)v504_p3;
+            vector_uint16_t v506_p3;
+            asc_and(v506_p3, r505_p3, v380, mask350);
+            vector_bool m507_p3;
+            asc_gt_scalar(m507_p3, v506_p3, 16000, mask350);
+            vector_uint16_t v508_p3;
+            asc_select(v508_p3, v406, v407, m507_p3);
+            vector_bool m509_p3;
+            asc_gt_scalar(m509_p3, v506_p3, 16192, mask350);
+            vector_uint16_t v510_p3;
+            asc_select(v510_p3, v394, v508_p3, m509_p3);
+            vector_uint16_t v511_p3;
+            asc_add(v511_p3, v506_p3, v412, mask350);
+            vector_uint16_t v512_p3;
+            asc_shiftright_scalar(v512_p3, v511_p3, 6, mask350);
+            vector_uint16_t v513_p3;
+            asc_sub(v513_p3, v512_p3, v415, mask350);
+            vector_bool m514_p3;
+            asc_lt_scalar(m514_p3, v506_p3, 16256, mask350);
+            vector_uint16_t v515_p3;
+            asc_select(v515_p3, v510_p3, v513_p3, m514_p3);
+            vector_bool m516_p3;
+            asc_gt_scalar(m516_p3, r490_p3, -32768, mask350);
+            vector_uint16_t v517_p3;
+            asc_or(v517_p3, v515_p3, v420, mask350);
+            vector_uint16_t v518_p3;
+            asc_select(v518_p3, v517_p3, v515_p3, m516_p3);
+            vector_bfloat16_t v519_p3;
+            asc_mul(v519_p3, v489_p3, r503_p3, mask350);
+            vector_uint16_t &r520_p3 = (vector_uint16_t &)v519_p3;
+            vector_uint16_t v521_p3;
+            asc_and(v521_p3, r520_p3, v380, mask350);
+            vector_bool m522_p3;
+            asc_gt_scalar(m522_p3, v521_p3, 16000, mask350);
+            vector_uint16_t v523_p3;
+            asc_select(v523_p3, v406, v407, m522_p3);
+            vector_bool m524_p3;
+            asc_gt_scalar(m524_p3, v521_p3, 16192, mask350);
+            vector_uint16_t v525_p3;
+            asc_select(v525_p3, v394, v523_p3, m524_p3);
+            vector_uint16_t v526_p3;
+            asc_add(v526_p3, v521_p3, v412, mask350);
+            vector_uint16_t v527_p3;
+            asc_shiftright_scalar(v527_p3, v526_p3, 6, mask350);
+            vector_uint16_t v528_p3;
+            asc_sub(v528_p3, v527_p3, v415, mask350);
+            vector_bool m529_p3;
+            asc_lt_scalar(m529_p3, v521_p3, 16256, mask350);
+            vector_uint16_t v530_p3;
+            asc_select(v530_p3, v525_p3, v528_p3, m529_p3);
+            vector_bool m531_p3;
+            asc_gt_scalar(m531_p3, r492_p3, -32768, mask350);
+            vector_uint16_t v532_p3;
+            asc_or(v532_p3, v530_p3, v420, mask350);
+            vector_uint16_t v533_p3;
+            asc_select(v533_p3, v532_p3, v530_p3, m531_p3);
+            vector_uint16_t v534_p3;
+            asc_shiftleft_scalar(v534_p3, v533_p3, 4, mask350);
+            vector_uint16_t v535_p3;
+            asc_or(v535_p3, v518_p3, v534_p3, mask350);
+            asc_storealign_pack((__ubuf__ uint16_t*)(buf344 + 384), *(vector_uint16_t*)&v535_p3, mask350);
+            asc_storealign_pack((__ubuf__ uint16_t*)(buf345 + 96), *(vector_uint16_t*)&v499_p3, mask352);
+        }
     }
     asc_mem_bar(VST_VLD);
     for (int32_t i536 = 0; i536 < 1; i536 = (int32_t)((uint32_t)i536 + (uint32_t)1)) {
@@ -13043,28 +13252,28 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
     __ubuf__ bfloat16_t* buf2047 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 0);
     __ubuf__ bfloat16_t* buf2048 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 4096);
     __ubuf__ float* buf2049 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 8192);
-    __ubuf__ float* buf2050 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 9728);
-    __ubuf__ bfloat16_t* buf2051 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 11264);
-    __ubuf__ bfloat16_t* buf2052 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 13824);
-    __ubuf__ float* buf2053 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 16384);
-    __ubuf__ float* buf2054 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 21504);
-    __ubuf__ uint8_t* buf2055 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 26624);
-    __ubuf__ uint8_t* buf2056 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 28160);
-    __ubuf__ uint8_t* buf2057 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 28416);
-    __ubuf__ bfloat16_t* buf2058 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 28672);
-    __ubuf__ bfloat16_t* buf2059 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 29696);
-    __ubuf__ float* buf2060 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 30720);
-    __ubuf__ float* buf2061 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 31232);
-    __ubuf__ float* buf2062 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 31744);
-    __ubuf__ float* buf2063 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 34048);
-    __ubuf__ uint8_t* buf2064 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 36096);
-    __ubuf__ uint16_t* buf2065 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 36672);
-    __ubuf__ uint16_t* buf2066 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 36800);
-    __ubuf__ float* buf2067 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 37312);
-    __ubuf__ float* buf2068 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 41408);
-    __ubuf__ uint8_t* buf2069 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 41664);
-    __ubuf__ uint8_t* buf2070 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 42048);
-    __ubuf__ uint8_t* buf2071 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 42304);
+    __ubuf__ float* buf2050 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 9728 + ca_m::kUbShiftSin);
+    __ubuf__ bfloat16_t* buf2051 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 11264 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf2052 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 13824 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2053 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 16384 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2054 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 21504 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf2055 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 26624 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf2056 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 28160 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf2057 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 28416 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf2058 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 28672 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf2059 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 29696 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2060 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 30720 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2061 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 31232 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2062 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 31744 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2063 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 34048 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf2064 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 36096 + ca_m::kUbShiftBody);
+    __ubuf__ uint16_t* buf2065 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 36672 + ca_m::kUbShiftBody);
+    __ubuf__ uint16_t* buf2066 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 36800 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2067 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 37312 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf2068 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 41408 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf2069 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 41664 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf2070 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 42048 + ca_m::kUbShiftSf);
+    __ubuf__ uint8_t* buf2071 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 42304 + ca_m::kUbShiftSf);
     __ubuf__ float* buf2072 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 0);
     __ubuf__ float* buf2073 = reinterpret_cast<__ubuf__ float*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 4096);
     __ubuf__ bfloat16_t* buf2074 = reinterpret_cast<__ubuf__ bfloat16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(ub_storage2135) + 8192);
@@ -13200,7 +13409,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         int64_t t2140 = t2137 * 2560;
         int64_t t2141 = t2140;
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root2139 + 0), (__gm__ int8_t*)(gm0 + t2141), 5120, 0, 6, 2560, 0, false);
+        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root2139 + 0), (__gm__ int8_t*)(gm0 + t2141), 5120, 0, kResM, 2560, 0, false);
         __cbuf__ fp8_e8m0_t* view_root2142 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2035) + 0);
         int64_t t2143 = t2137 * 10240;
         int64_t t2144 = (int64_t)((uint64_t)t2143 / (uint64_t)8);
@@ -13208,7 +13417,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         __gm__ fp8_e8m0_t* root2146 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t2145);
         asc_lock(PIPE_MTE2, 1);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(40) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz((__cbuf__ int16_t*)(view_root2142 + 0), (__gm__ int16_t*)(root2146 + 0), 32, 0, 40, 6, 0, false);
+        asc_copy_gm2l1_nd2nz((__cbuf__ int16_t*)(view_root2142 + 0), (__gm__ int16_t*)(root2146 + 0), 32, 0, 40, kResM, 0, false);
         asc_unlock(PIPE_MTE2, 1);
         __cbuf__ fp8_e8m0_t* view_root2147 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2034) + 0);
         int64_t t2148 = (int64_t)((uint64_t)s2136 * (uint64_t)71680);
@@ -13343,7 +13552,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             iter2155 = iter2179;
             iter2156 = t2174;
         }
-        int64_t t2221 = t2137 * 10752;
+        int64_t t2221 = t2137 * (ca_m::kM * 1792);
         int64_t t2222 = (int64_t)((uint64_t)t2138 * (uint64_t)112);
         int64_t t2223 = (int64_t)((uint64_t)t2221 + (uint64_t)t2222);
         int64_t t2224 = (int64_t)((uint64_t)t2223 * (uint64_t)4);
@@ -13353,13 +13562,13 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         int32_t t2228 = (int32_t)iter2153;
         int64_t t2229 = t2226;
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        ca_prim::asc_copy_l0c2gm(gm6 + t2229, selected_root2227, t2228, 6, 1792, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        ca_prim::asc_copy_l0c2gm(gm6 + t2229, selected_root2227, t2228, kResM, 1792, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
         __cbuf__ bfloat16_t* view_root2230 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2032) + 0);
         int64_t t2231 = (int64_t)((uint64_t)t2138 * (uint64_t)320);
         asc_lock(PIPE_MTE2, 12);
         int64_t t2232 = t2231;
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz(view_root2230 + 0, gm9 + t2232, 10240, 0, 6, 320, 0, false);
+        asc_copy_gm2l1_nd2nz(view_root2230 + 0, gm9 + t2232, 10240, 0, kResM, 320, 0, false);
         asc_unlock(PIPE_MTE2, 12);
         __cbuf__ bfloat16_t* view_root2233 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2031) + 0);
         int64_t t2234 = t2137 * 16;
@@ -13413,12 +13622,12 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 asc_unlock(PIPE_M, 14);
             }
         }
-        int64_t t2256 = (int64_t)((uint64_t)t2138 * (uint64_t)192);
+        int64_t t2256 = (int64_t)((uint64_t)t2138 * (uint64_t)(ca_m::kM * 32));
         int64_t t2257 = t2256;
         int64_t t2258 = t2257 + t2235;
         __cc__ float* selected_root2259 = (__cc__ float*)(uintptr_t)(uint64_t)(reinterpret_cast<uint64_t>(buf2033));
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        ca_prim::asc_copy_l0c2gm(gm13 + t2258, selected_root2259, 16, 6, 32, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        ca_prim::asc_copy_l0c2gm(gm13 + t2258, selected_root2259, 16, kResM, 32, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(8, 0));
         asc_sync_block_wait(PIPE_FIX, 8);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(8, 2));
@@ -13445,12 +13654,12 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         asc_sync_block_wait(PIPE_S, 9);
         __cbuf__ fp8_e4m3fn_t* view_root2265 = reinterpret_cast<__cbuf__ fp8_e4m3fn_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2022) + 0);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root2265 + 0), (__gm__ int8_t*)(gm8 + 0), 1280, 0, 6, 1280, 0, false);
+        asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root2265 + 0), (__gm__ int8_t*)(gm8 + 0), 1280, 0, kResM, 1280, 0, false);
         __cbuf__ fp8_e8m0_t* view_root2266 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2021) + 0);
         asc_lock(PIPE_MTE2, 1);
         __gm__ fp8_e8m0_t* view_root2267 = reinterpret_cast<__gm__ fp8_e8m0_t*>(reinterpret_cast<__gm__ uint8_t*>(gm7) + 0);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(20) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root2266 + 0), (__gm__ int16_t*)(view_root2267 + 0), 64, 0, 20, 6, 0, false);
+        asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root2266 + 0), (__gm__ int16_t*)(view_root2267 + 0), 64, 0, 20, kResM, 0, false);
         asc_unlock(PIPE_MTE2, 1);
         int64_t iter2270 = 0;
         #pragma unroll 5
@@ -13529,7 +13738,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         __cbuf__ bfloat16_t* view_root2351 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2013) + 0);
         asc_lock(PIPE_MTE2, 0);
         set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-        asc_copy_gm2l1_nd2nz(view_root2351 + 0, gm19 + 0, 10240, 0, 6, 5120, 0, false);
+        asc_copy_gm2l1_nd2nz(view_root2351 + 0, gm19 + 0, 10240, 0, kResM, 5120, 0, false);
         asc_unlock(PIPE_MTE2, 0);
         int64_t iter2352 = 0;
         #pragma unroll 5
@@ -13617,7 +13826,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         __cc__ float* view_root2402 = reinterpret_cast<__cc__ float*>(reinterpret_cast<__cc__ uint8_t*>(buf1986) + 0);
         int64_t t2403 = t2401;
         asc_set_l0c2gm_nz2nd(1, 0, 0);
-        ca_prim::asc_copy_l0c2gm(gm21 + t2403, view_root2402, 32, 6, 1024, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+        ca_prim::asc_copy_l0c2gm(gm21 + t2403, view_root2402, 32, kResM, 1024, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(10, 0));
         asc_sync_block_wait(PIPE_FIX, 10);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(10, 2));
@@ -13634,7 +13843,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             __cbuf__ bfloat16_t* view_root2408 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2010) + 0);
             asc_lock(PIPE_MTE2, 8);
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_nd2nz(view_root2408 + 0, gm16 + 0, 1024, 0, 6, 512, 0, false);
+            asc_copy_gm2l1_nd2nz(view_root2408 + 0, gm16 + 0, 1024, 0, kResM, 512, 0, false);
             asc_unlock(PIPE_MTE2, 8);
             __ca__ bfloat16_t* view_root2409 = reinterpret_cast<__ca__ bfloat16_t*>(reinterpret_cast<__ca__ uint8_t*>(buf1988) + 0);
             asc_lock(PIPE_MTE1, 8);
@@ -13651,7 +13860,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             int64_t t2412 = (int64_t)((uint64_t)s2136 * (uint64_t)64);
             int64_t t2413 = t2412;
             asc_set_l0c2gm_nz2nd(1, 0, 0);
-            ca_prim::asc_copy_l0c2gm(gm18 + t2413, view_root2411, 64, 6, 128, 16, 0, 0, 3, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
+            ca_prim::asc_copy_l0c2gm(gm18 + t2413, view_root2411, 64, kResM, 128, 16, 0, 0, 3, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
         } else {
             asc_sync_block_wait(PIPE_S, 13);
         }
@@ -13705,11 +13914,11 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         bool cmp2447 = ld2414 > 512;
         if (cmp2447) {
-            int64_t t2448 = s2136 % 10;
-            int64_t t2449 = s2136 / 10;
+            int64_t t2448 = s2136 % ca_m::kQliPerPair;
+            int64_t t2449 = s2136 / ca_m::kQliPerPair;
             int64_t t2450 = (int64_t)((uint64_t)t2449 * (uint64_t)2);
-            int64_t t2451 = (t2450 < 4 ? t2450 : 4);
-            bool cmp2452 = s2136 < 30;
+            int64_t t2451 = (t2450 < ca_m::kQliClamp ? t2450 : ca_m::kQliClamp);
+            bool cmp2452 = s2136 < ca_m::kQliActive32k;
             int64_t t2453 = (int64_t)ld2415;
             bool cmp2454 = t2451 < t2453;
             bool sel2455 = cmp2452 ? cmp2454 : false;
@@ -13744,7 +13953,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 int64_t t2471 = (int64_t)ifr2429;
                 int64_t iter2472 = 0;
                 #pragma unroll 1
-                for (int64_t i2473 = t2470; i2473 < t2471; i2473 = (int64_t)((uint64_t)i2473 + (uint64_t)10)) {
+                for (int64_t i2473 = t2470; i2473 < t2471; i2473 = (int64_t)((uint64_t)i2473 + (uint64_t)ca_m::kQliPerPair)) {
                     bool cmp2474 = iter2472 == 2;
                     int64_t sel2475 = cmp2474 ? reinterpret_cast<uint64_t>(buf2006) : reinterpret_cast<uint64_t>(buf2005);
                     bool cmp2476 = iter2472 == 1;
@@ -13895,13 +14104,13 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         bool sel2560 = cmp2557 ? true : cmp2559;
         if (sel2560) {
             {
-                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2049 + 0), (__gm__ float*)((__gm__ uint8_t*)gm29 + 0), 1, 1536, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2049 + 0), (__gm__ float*)((__gm__ uint8_t*)gm29 + 0), 1, static_cast<int64_t>(ca_m::kM * 256), 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
             {
-                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2050 + 0), (__gm__ float*)((__gm__ uint8_t*)gm30 + 0), 1, 1536, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2050 + 0), (__gm__ float*)((__gm__ uint8_t*)gm30 + 0), 1, static_cast<int64_t>(ca_m::kM * 256), 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
         }
-        bool cmp2561 = s2553 < 6;
+        bool cmp2561 = s2553 < ca_m::kM;
         bool sel2562 = cmp2557 ? cmp2561 : false;
         int64_t t2563 = (int64_t)(uint8_t)sel2562;
         {
@@ -13928,7 +14137,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             {
                 ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2053 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t2567), 1, 5120, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
-            int64_t t2568 = (int64_t)((uint64_t)s2553 + (uint64_t)6);
+            int64_t t2568 = (int64_t)((uint64_t)s2553 + (uint64_t)ca_m::kM);
             int64_t t2569 = (int64_t)((uint64_t)t2568 * (uint64_t)7168);
             {
                 ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2054 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t2569), 1, 5120, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
@@ -13965,7 +14174,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 {
                     ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2062 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t2586), 1, 2048, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 }
-                int64_t t2587 = (int64_t)((uint64_t)s2553 + (uint64_t)6);
+                int64_t t2587 = (int64_t)((uint64_t)s2553 + (uint64_t)ca_m::kM);
                 int64_t t2588 = (int64_t)((uint64_t)t2587 * (uint64_t)1792);
                 int64_t t2589 = (int64_t)((uint64_t)t2588 + (uint64_t)1280);
                 int64_t t2590 = (int64_t)((uint64_t)t2589 * (uint64_t)4);
@@ -13990,14 +14199,14 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             }
         }
         bool cmp2601 = s2553 >= 8;
-        bool cmp2602 = s2553 < 11;
+        bool cmp2602 = s2553 < 8 + (ca_m::kM / 2);
         bool sel2603 = cmp2601 ? cmp2602 : false;
         bool sel2604 = cmp2564 ? sel2603 : false;
         if (sel2604) {
             int64_t t2605 = (int64_t)((uint64_t)s2553 - (uint64_t)8);
             int64_t t2606 = (int64_t)((uint64_t)t2605 * (uint64_t)256);
             {
-                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2067 + 0), (__gm__ float*)((__gm__ uint8_t*)gm13 + t2606), 16, 256, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)768, 256);
+                ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2067 + 0), (__gm__ float*)((__gm__ uint8_t*)gm13 + t2606), 16, 256, 0, 0, false, static_cast<uint8_t>(0), static_cast<uint64_t>(ca_m::kM * 128), 256);
             }
             asc_sync();
             dsv41_w9_ca_2_v1_kernel_vf2((__ubuf__ float*)buf2067, (__ubuf__ float*)buf2068);
@@ -14019,13 +14228,13 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
             int64_t t2614 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm14) + (uint64_t)t2613);
             __gm__ uint8_t* root2615 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2614);
             __ubuf__ uint8_t* view_root2616 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2069) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2615 + 0, (__ubuf__ uint8_t*)view_root2616 + 0, 6, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
+            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2615 + 0, (__ubuf__ uint8_t*)view_root2616 + 0, kResM, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
             int64_t t2617 = (int64_t)((uint64_t)s2553 * (uint64_t)32);
             int64_t t2618 = (int64_t)((uint64_t)t2617 / (uint64_t)8);
             int64_t t2619 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t2618);
             __gm__ uint8_t* root2620 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2619);
             __ubuf__ uint8_t* view_root2621 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2071) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2620 + 0, (__ubuf__ uint8_t*)view_root2621 + 0, 6, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
+            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2620 + 0, (__ubuf__ uint8_t*)view_root2621 + 0, kResM, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
         }
         asc_set_ctrl(static_cast<uint64_t>(s2555));
         asc_sync();
@@ -14067,7 +14276,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         } else {
             ifr2646 = false;
         }
-        bool cmp2661 = t2629 < 6;
+        bool cmp2661 = t2629 < ca_m::kM;
         if (cmp2661) {
             {
                 ca_prim::ca_copy_gm2ub_align((__ubuf__ bfloat16_t*)((__ubuf__ uint8_t*)buf2074 + 0), (__gm__ bfloat16_t*)((__gm__ uint8_t*)gm43 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
@@ -14105,7 +14314,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         asc_sync_block_wait(PIPE_S, 10);
         bool cmp2682 = t2629 >= 8;
-        bool cmp2683 = t2629 < 14;
+        bool cmp2683 = t2629 < 8 + ca_m::kM;
         bool sel2684 = cmp2683 ? ifr2646 : false;
         bool sel2685 = cmp2682 ? sel2684 : false;
         if (sel2685) {
@@ -14312,12 +14521,12 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         bool cmp2794 = ld2761 > 512;
         if (cmp2794) {
-            int64_t t2795 = s2553 % 10;
-            int64_t t2796 = s2553 / 10;
+            int64_t t2795 = s2553 % ca_m::kQliPerPair;
+            int64_t t2796 = s2553 / ca_m::kQliPerPair;
             int64_t t2797 = (int64_t)((uint64_t)t2796 * (uint64_t)2);
-            int64_t t2798 = (t2797 < 4 ? t2797 : 4);
+            int64_t t2798 = (t2797 < ca_m::kQliClamp ? t2797 : ca_m::kQliClamp);
             int64_t t2799 = (int64_t)((uint64_t)t2798 + (uint64_t)s2554);
-            bool cmp2800 = s2553 < 30;
+            bool cmp2800 = s2553 < ca_m::kQliActive32k;
             int64_t t2801 = (int64_t)ld2762;
             bool cmp2802 = t2798 < t2801;
             bool sel2803 = cmp2800 ? cmp2802 : false;
@@ -14376,7 +14585,7 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
                 int64_t t2838 = (int64_t)ifr2776;
                 int64_t iter2839 = 0;
                 #pragma unroll 1
-                for (int64_t i2840 = t2837; i2840 < t2838; i2840 = (int64_t)((uint64_t)i2840 + (uint64_t)10)) {
+                for (int64_t i2840 = t2837; i2840 < t2838; i2840 = (int64_t)((uint64_t)i2840 + (uint64_t)ca_m::kQliPerPair)) {
                     bool cmp2841 = iter2839 == 2;
                     bool cmp2842 = iter2839 == 1;
                     bool cmp2843 = iter2839 == 0;
@@ -16262,8 +16471,8 @@ __simd_vf__ inline void dsv41_w9_ca_3_v1_kernel_vf7(__ubuf__ bfloat16_t* buf595,
     asc_ne(m615, v611, v614, mask603);
     vector_float v616;
     asc_select(v616, v612, v613, m615);
-    #pragma unroll 6
-    for (int32_t i617 = 0; i617 < 6; i617 = (int32_t)((uint32_t)i617 + (uint32_t)1)) {
+    #pragma unroll
+    for (int32_t i617 = 0; i617 < kResM; i617 = (int32_t)((uint32_t)i617 + (uint32_t)1)) {
         int32_t t618 = i617 * 128;
         int32_t t619 = t618 + 64;
         int32_t t620 = t619;
@@ -16593,6 +16802,100 @@ __simd_vf__ inline void dsv41_w9_ca_3_v1_kernel_vf7(__ubuf__ bfloat16_t* buf595,
         asc_or(v789, v772, v788, mask604);
         asc_storealign_pack((__ubuf__ uint16_t*)(buf598 + 256), *(vector_uint16_t*)&v789, mask604);
         asc_storealign_pack((__ubuf__ uint16_t*)(buf599 + 64), *(vector_uint16_t*)&v753, mask606);
+        if constexpr (kResM > 6) {
+            vector_bfloat16_t v742_p3;
+            vector_bfloat16_t v743_p3;
+            asc_loadalign_deintlv(v742_p3, v743_p3, (__ubuf__ bfloat16_t*)(buf595 + 768));
+            vector_uint16_t &r744_p3 = (vector_uint16_t &)v742_p3;
+            vector_uint16_t v745_p3;
+            asc_and(v745_p3, r744_p3, v634, mask604);
+            vector_uint16_t &r746_p3 = (vector_uint16_t &)v743_p3;
+            vector_uint16_t v747_p3;
+            asc_and(v747_p3, r746_p3, v634, mask604);
+            vector_uint16_t v748_p3;
+            asc_max(v748_p3, v745_p3, v747_p3, mask604);
+            vector_uint16_t v749_p3;
+            asc_reduce_max_datablock(v749_p3, v748_p3, mask604);
+            vector_uint16_t v750_p3;
+            asc_add(v750_p3, v749_p3, v643, mask604);
+            vector_uint16_t v751_p3;
+            asc_shiftright_scalar(v751_p3, v750_p3, 7, mask604);
+            vector_uint16_t v752_p3;
+            asc_max(v752_p3, v751_p3, v646, mask604);
+            vector_uint16_t v753_p3;
+            asc_sub(v753_p3, v752_p3, v648, mask604);
+            vector_uint16_t v754_p3;
+            asc_sub(v754_p3, v650, v753_p3, mask604);
+            vector_uint16_t v755_p3;
+            asc_shiftleft_scalar(v755_p3, v754_p3, 7, mask604);
+            vector_uint16_t v756_p3;
+            asc_gather(v756_p3, v755_p3, v654);
+            vector_bfloat16_t &r757_p3 = (vector_bfloat16_t &)v756_p3;
+            vector_bfloat16_t v758_p3;
+            asc_mul(v758_p3, v742_p3, r757_p3, mask604);
+            vector_uint16_t &r759_p3 = (vector_uint16_t &)v758_p3;
+            vector_uint16_t v760_p3;
+            asc_and(v760_p3, r759_p3, v634, mask604);
+            vector_bool m761_p3;
+            asc_gt_scalar(m761_p3, v760_p3, 16000, mask604);
+            vector_uint16_t v762_p3;
+            asc_select(v762_p3, v660, v661, m761_p3);
+            vector_bool m763_p3;
+            asc_gt_scalar(m763_p3, v760_p3, 16192, mask604);
+            vector_uint16_t v764_p3;
+            asc_select(v764_p3, v648, v762_p3, m763_p3);
+            vector_uint16_t v765_p3;
+            asc_add(v765_p3, v760_p3, v666, mask604);
+            vector_uint16_t v766_p3;
+            asc_shiftright_scalar(v766_p3, v765_p3, 6, mask604);
+            vector_uint16_t v767_p3;
+            asc_sub(v767_p3, v766_p3, v669, mask604);
+            vector_bool m768_p3;
+            asc_lt_scalar(m768_p3, v760_p3, 16256, mask604);
+            vector_uint16_t v769_p3;
+            asc_select(v769_p3, v764_p3, v767_p3, m768_p3);
+            vector_bool m770_p3;
+            asc_gt_scalar(m770_p3, r744_p3, -32768, mask604);
+            vector_uint16_t v771_p3;
+            asc_or(v771_p3, v769_p3, v674, mask604);
+            vector_uint16_t v772_p3;
+            asc_select(v772_p3, v771_p3, v769_p3, m770_p3);
+            vector_bfloat16_t v773_p3;
+            asc_mul(v773_p3, v743_p3, r757_p3, mask604);
+            vector_uint16_t &r774_p3 = (vector_uint16_t &)v773_p3;
+            vector_uint16_t v775_p3;
+            asc_and(v775_p3, r774_p3, v634, mask604);
+            vector_bool m776_p3;
+            asc_gt_scalar(m776_p3, v775_p3, 16000, mask604);
+            vector_uint16_t v777_p3;
+            asc_select(v777_p3, v660, v661, m776_p3);
+            vector_bool m778_p3;
+            asc_gt_scalar(m778_p3, v775_p3, 16192, mask604);
+            vector_uint16_t v779_p3;
+            asc_select(v779_p3, v648, v777_p3, m778_p3);
+            vector_uint16_t v780_p3;
+            asc_add(v780_p3, v775_p3, v666, mask604);
+            vector_uint16_t v781_p3;
+            asc_shiftright_scalar(v781_p3, v780_p3, 6, mask604);
+            vector_uint16_t v782_p3;
+            asc_sub(v782_p3, v781_p3, v669, mask604);
+            vector_bool m783_p3;
+            asc_lt_scalar(m783_p3, v775_p3, 16256, mask604);
+            vector_uint16_t v784_p3;
+            asc_select(v784_p3, v779_p3, v782_p3, m783_p3);
+            vector_bool m785_p3;
+            asc_gt_scalar(m785_p3, r746_p3, -32768, mask604);
+            vector_uint16_t v786_p3;
+            asc_or(v786_p3, v784_p3, v674, mask604);
+            vector_uint16_t v787_p3;
+            asc_select(v787_p3, v786_p3, v784_p3, m785_p3);
+            vector_uint16_t v788_p3;
+            asc_shiftleft_scalar(v788_p3, v787_p3, 4, mask604);
+            vector_uint16_t v789_p3;
+            asc_or(v789_p3, v772_p3, v788_p3, mask604);
+            asc_storealign_pack((__ubuf__ uint16_t*)(buf598 + 384), *(vector_uint16_t*)&v789_p3, mask604);
+            asc_storealign_pack((__ubuf__ uint16_t*)(buf599 + 96), *(vector_uint16_t*)&v753_p3, mask606);
+        }
     }
     asc_mem_bar(VST_VLD);
     for (int32_t i790 = 0; i790 < 1; i790 = (int32_t)((uint32_t)i790 + (uint32_t)1)) {
@@ -17622,28 +17925,28 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
     __ubuf__ bfloat16_t* buf1418 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(0);
     __ubuf__ bfloat16_t* buf1419 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(4096);
     __ubuf__ float* buf1420 = (__ubuf__ float*)(uintptr_t)(uint64_t)(8192);
-    __ubuf__ float* buf1421 = (__ubuf__ float*)(uintptr_t)(uint64_t)(9728);
-    __ubuf__ bfloat16_t* buf1422 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(11264);
-    __ubuf__ bfloat16_t* buf1423 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(13824);
-    __ubuf__ float* buf1424 = (__ubuf__ float*)(uintptr_t)(uint64_t)(16384);
-    __ubuf__ float* buf1425 = (__ubuf__ float*)(uintptr_t)(uint64_t)(21504);
-    __ubuf__ uint8_t* buf1426 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(26624);
-    __ubuf__ uint8_t* buf1427 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(28160);
-    __ubuf__ uint8_t* buf1428 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(28416);
-    __ubuf__ bfloat16_t* buf1429 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(28672);
-    __ubuf__ bfloat16_t* buf1430 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(29696);
-    __ubuf__ float* buf1431 = (__ubuf__ float*)(uintptr_t)(uint64_t)(30720);
-    __ubuf__ float* buf1432 = (__ubuf__ float*)(uintptr_t)(uint64_t)(31232);
-    __ubuf__ float* buf1433 = (__ubuf__ float*)(uintptr_t)(uint64_t)(31744);
-    __ubuf__ float* buf1434 = (__ubuf__ float*)(uintptr_t)(uint64_t)(34048);
-    __ubuf__ uint8_t* buf1435 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(36096);
-    __ubuf__ uint16_t* buf1436 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(36672);
-    __ubuf__ uint16_t* buf1437 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(36800);
-    __ubuf__ float* buf1438 = (__ubuf__ float*)(uintptr_t)(uint64_t)(37312);
-    __ubuf__ float* buf1439 = (__ubuf__ float*)(uintptr_t)(uint64_t)(41408);
-    __ubuf__ uint8_t* buf1440 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(41664);
-    __ubuf__ uint8_t* buf1441 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(42048);
-    __ubuf__ uint8_t* buf1442 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(42304);
+    __ubuf__ float* buf1421 = (__ubuf__ float*)(uintptr_t)(uint64_t)(9728 + ca_m::kUbShiftSin);
+    __ubuf__ bfloat16_t* buf1422 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(11264 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf1423 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(13824 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1424 = (__ubuf__ float*)(uintptr_t)(uint64_t)(16384 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1425 = (__ubuf__ float*)(uintptr_t)(uint64_t)(21504 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf1426 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(26624 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf1427 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(28160 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf1428 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(28416 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf1429 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(28672 + ca_m::kUbShiftBody);
+    __ubuf__ bfloat16_t* buf1430 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(29696 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1431 = (__ubuf__ float*)(uintptr_t)(uint64_t)(30720 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1432 = (__ubuf__ float*)(uintptr_t)(uint64_t)(31232 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1433 = (__ubuf__ float*)(uintptr_t)(uint64_t)(31744 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1434 = (__ubuf__ float*)(uintptr_t)(uint64_t)(34048 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf1435 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(36096 + ca_m::kUbShiftBody);
+    __ubuf__ uint16_t* buf1436 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(36672 + ca_m::kUbShiftBody);
+    __ubuf__ uint16_t* buf1437 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(36800 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1438 = (__ubuf__ float*)(uintptr_t)(uint64_t)(37312 + ca_m::kUbShiftBody);
+    __ubuf__ float* buf1439 = (__ubuf__ float*)(uintptr_t)(uint64_t)(41408 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf1440 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(41664 + ca_m::kUbShiftBody);
+    __ubuf__ uint8_t* buf1441 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(42048 + ca_m::kUbShiftSf);
+    __ubuf__ uint8_t* buf1442 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(42304 + ca_m::kUbShiftSf);
     __ubuf__ uint8_t* buf1443 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(0);
     __ubuf__ uint8_t* buf1444 = (__ubuf__ uint8_t*)(uintptr_t)(uint64_t)(8192);
     __ubuf__ bfloat16_t* buf1445 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(8704);
@@ -17677,7 +17980,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             int64_t t1609 = t1606 * 2560;
             int64_t t1610 = t1609;
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root1608 + 0), (__gm__ int8_t*)(gm0 + t1610), 5120, 0, 6, 2560, 0, false);
+            asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root1608 + 0), (__gm__ int8_t*)(gm0 + t1610), 5120, 0, kResM, 2560, 0, false);
             __cbuf__ fp8_e8m0_t* view_root1611 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1362) + 0);
             int64_t t1612 = t1606 * 10240;
             int64_t t1613 = (int64_t)((uint64_t)t1612 / (uint64_t)8);
@@ -17685,7 +17988,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             __gm__ fp8_e8m0_t* root1615 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t1614);
             asc_lock(PIPE_MTE2, 1);
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(40) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_nd2nz((__cbuf__ int16_t*)(view_root1611 + 0), (__gm__ int16_t*)(root1615 + 0), 32, 0, 40, 6, 0, false);
+            asc_copy_gm2l1_nd2nz((__cbuf__ int16_t*)(view_root1611 + 0), (__gm__ int16_t*)(root1615 + 0), 32, 0, 40, kResM, 0, false);
             asc_unlock(PIPE_MTE2, 1);
             __cbuf__ fp8_e8m0_t* view_root1616 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1361) + 0);
             int64_t t1617 = (int64_t)((uint64_t)s1605 * (uint64_t)71680);
@@ -17820,7 +18123,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                 iter1624 = iter1648;
                 iter1625 = t1643;
             }
-            int64_t t1690 = t1606 * 10752;
+            int64_t t1690 = t1606 * (ca_m::kM * 1792);
             int64_t t1691 = (int64_t)((uint64_t)t1607 * (uint64_t)112);
             int64_t t1692 = (int64_t)((uint64_t)t1690 + (uint64_t)t1691);
             int64_t t1693 = (int64_t)((uint64_t)t1692 * (uint64_t)4);
@@ -17830,14 +18133,14 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             int32_t t1697 = (int32_t)iter1622;
             int64_t t1698 = t1695;
             asc_set_l0c2gm_nz2nd(1, 0, 0);
-            ca_prim::asc_copy_l0c2gm(gm6 + t1698, selected_root1696, t1697, 6, 1792, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+            ca_prim::asc_copy_l0c2gm(gm6 + t1698, selected_root1696, t1697, kResM, 1792, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
             }
             __cbuf__ bfloat16_t* view_root1699 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1359) + 0);
             int64_t t1700 = (int64_t)((uint64_t)t1607 * (uint64_t)320);
             asc_lock(PIPE_MTE2, 12);
             int64_t t1701 = t1700;
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_nd2nz(view_root1699 + 0, gm9 + t1701, 10240, 0, 6, 320, 0, false);
+            asc_copy_gm2l1_nd2nz(view_root1699 + 0, gm9 + t1701, 10240, 0, kResM, 320, 0, false);
             asc_unlock(PIPE_MTE2, 12);
             __cbuf__ bfloat16_t* view_root1702 = reinterpret_cast<__cbuf__ bfloat16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1358) + 0);
             int64_t t1703 = t1606 * 16;
@@ -17891,12 +18194,12 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                     asc_unlock(PIPE_M, 14);
                 }
             }
-            int64_t t1725 = (int64_t)((uint64_t)t1607 * (uint64_t)192);
+            int64_t t1725 = (int64_t)((uint64_t)t1607 * (uint64_t)(ca_m::kM * 32));
             int64_t t1726 = t1725;
             int64_t t1727 = t1726 + t1704;
             __cc__ float* selected_root1728 = (__cc__ float*)(uintptr_t)(uint64_t)(reinterpret_cast<uint64_t>(buf1360));
             asc_set_l0c2gm_nz2nd(1, 0, 0);
-            ca_prim::asc_copy_l0c2gm(gm13 + t1727, selected_root1728, 16, 6, 32, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
+            ca_prim::asc_copy_l0c2gm(gm13 + t1727, selected_root1728, 16, kResM, 32, 16, 0, 0, 3, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, 0, false, false, false, false);
             ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(8, 0));
             asc_sync_block_wait(PIPE_FIX, 8);
             ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(8, 2));
@@ -17923,12 +18226,12 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             asc_sync_block_wait(PIPE_S, 9);
             __cbuf__ fp8_e4m3fn_t* view_root1734 = reinterpret_cast<__cbuf__ fp8_e4m3fn_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1349) + 0);
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(16) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root1734 + 0), (__gm__ int8_t*)(gm8 + 0), 1280, 0, 6, 1280, 0, false);
+            asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(view_root1734 + 0), (__gm__ int8_t*)(gm8 + 0), 1280, 0, kResM, 1280, 0, false);
             __cbuf__ fp8_e8m0_t* view_root1735 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1348) + 0);
             asc_lock(PIPE_MTE2, 1);
             __gm__ fp8_e8m0_t* view_root1736 = reinterpret_cast<__gm__ fp8_e8m0_t*>(reinterpret_cast<__gm__ uint8_t*>(gm7) + 0);
             set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(20) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-            asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root1735 + 0), (__gm__ int16_t*)(view_root1736 + 0), 64, 0, 20, 6, 0, false);
+            asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root1735 + 0), (__gm__ int16_t*)(view_root1736 + 0), 64, 0, 20, kResM, 0, false);
             asc_unlock(PIPE_MTE2, 1);
             int64_t iter1739 = 0;
             #pragma unroll 5
@@ -18015,9 +18318,9 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                     ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(1, 0));
                     asc_sync_block_wait(PIPE_S, 1);
                     ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(2, 2));
-                    int64_t t1821 = s1605 % 5;
-                    int64_t t1822 = s1605 / 5;
-                    bool cmp1823 = s1605 < 30;
+                    int64_t t1821 = s1605 % ca_m::kQliPerTok;
+                    int64_t t1822 = s1605 / ca_m::kQliPerTok;
+                    bool cmp1823 = s1605 < ca_m::kQliActiveGt32k;
                     int64_t t1824 = (int64_t)ld1818;
                     bool cmp1825 = t1822 < t1824;
                     bool sel1826 = cmp1823 ? cmp1825 : false;
@@ -18032,7 +18335,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         int32_t t1834 = t1829 / 16;
                         int32_t t1835 = (int32_t)(uint8_t)t1833;
                         int32_t t1836 = (int32_t)((uint32_t)t1834 - (uint32_t)t1835);
-                        int64_t t1837 = (t1822 < 4 ? t1822 : 4);
+                        int64_t t1837 = (t1822 < ca_m::kQliClamp ? t1822 : ca_m::kQliClamp);
                         int64_t t1838 = (int64_t)((uint64_t)t1837 * (uint64_t)32);
                         __cbuf__ uint8_t* view_root1839 = reinterpret_cast<__cbuf__ uint8_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1345) + 0);
                         int64_t t1840 = (int64_t)((uint64_t)t1838 / (uint64_t)8);
@@ -18062,7 +18365,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         int64_t t1852 = (int64_t)t1836;
                         int64_t iter1853 = 0;
                         #pragma unroll 1
-                        for (int64_t i1854 = t1821; i1854 < t1852; i1854 = (int64_t)((uint64_t)i1854 + (uint64_t)5)) {
+                        for (int64_t i1854 = t1821; i1854 < t1852; i1854 = (int64_t)((uint64_t)i1854 + (uint64_t)ca_m::kQliPerTok)) {
                             int64_t t1855 = (int64_t)((uint64_t)t1851 + (uint64_t)i1854);
                             int64_t t1856 = (int64_t)((uint64_t)t1855 * (uint64_t)8704);
                             int64_t t1857 = (int64_t)((uint64_t)t1856 + (uint64_t)8192);
@@ -18159,11 +18462,11 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         }
                     }
                 } else {
-                    int64_t t1914 = s1605 % 10;
-                    int64_t t1915 = s1605 / 10;
+                    int64_t t1914 = s1605 % ca_m::kQliPerPair;
+                    int64_t t1915 = s1605 / ca_m::kQliPerPair;
                     int64_t t1916 = (int64_t)((uint64_t)t1915 * (uint64_t)2);
-                    int64_t t1917 = (t1916 < 4 ? t1916 : 4);
-                    bool cmp1918 = s1605 < 30;
+                    int64_t t1917 = (t1916 < ca_m::kQliClamp ? t1916 : ca_m::kQliClamp);
+                    bool cmp1918 = s1605 < ca_m::kQliActive32k;
                     int64_t t1919 = (int64_t)ld1818;
                     bool cmp1920 = t1917 < t1919;
                     bool sel1921 = cmp1918 ? cmp1920 : false;
@@ -18198,7 +18501,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         int64_t t1937 = (int64_t)t1936;
                         int64_t iter1938 = 0;
                         #pragma unroll 1
-                        for (int64_t i1939 = t1914; i1939 < t1937; i1939 = (int64_t)((uint64_t)i1939 + (uint64_t)10)) {
+                        for (int64_t i1939 = t1914; i1939 < t1937; i1939 = (int64_t)((uint64_t)i1939 + (uint64_t)ca_m::kQliPerPair)) {
                             int64_t t1940 = i1939;
                             int32_t ld1941 = gm18[t1940];
                             int64_t t1942 = (int64_t)ld1941;
@@ -18319,7 +18622,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             int32_t ld2064 = gm20[0];
             int64_t t2065 = (int64_t)((uint64_t)s2002 * (uint64_t)2);
             int64_t t2066 = (int64_t)((uint64_t)t2065 + (uint64_t)s2003);
-            bool cmp2067 = t2066 < 6;
+            bool cmp2067 = t2066 < ca_m::kM;
             if (cmp2067) {
                 int32_t ld2068 = gm19[1];
                 int64_t t2069 = (int64_t)ld2068;
@@ -18371,13 +18674,13 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             bool sel2099 = cmp2096 ? true : cmp2098;
             if (sel2099) {
                 {
-                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1420 + 0), (__gm__ float*)((__gm__ uint8_t*)gm25 + 0), 1, 1536, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1420 + 0), (__gm__ float*)((__gm__ uint8_t*)gm25 + 0), 1, static_cast<int64_t>(ca_m::kM * 256), 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 }
                 {
-                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1421 + 0), (__gm__ float*)((__gm__ uint8_t*)gm26 + 0), 1, 1536, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1421 + 0), (__gm__ float*)((__gm__ uint8_t*)gm26 + 0), 1, static_cast<int64_t>(ca_m::kM * 256), 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 }
             }
-            bool cmp2100 = s2092 < 6;
+            bool cmp2100 = s2092 < ca_m::kM;
             bool sel2101 = cmp2096 ? cmp2100 : false;
             int64_t t2102 = (int64_t)(uint8_t)sel2101;
             {
@@ -18404,7 +18707,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                 {
                     ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1424 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t2106), 1, 5120, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                 }
-                int64_t t2107 = (int64_t)((uint64_t)s2092 + (uint64_t)6);
+                int64_t t2107 = (int64_t)((uint64_t)s2092 + (uint64_t)ca_m::kM);
                 int64_t t2108 = (int64_t)((uint64_t)t2107 * (uint64_t)7168);
                 {
                     ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1425 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t2108), 1, 5120, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
@@ -18441,7 +18744,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                     {
                         ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1433 + 0), (__gm__ float*)((__gm__ uint8_t*)gm6 + t2125), 1, 2048, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
                     }
-                    int64_t t2126 = (int64_t)((uint64_t)s2092 + (uint64_t)6);
+                    int64_t t2126 = (int64_t)((uint64_t)s2092 + (uint64_t)ca_m::kM);
                     int64_t t2127 = (int64_t)((uint64_t)t2126 * (uint64_t)1792);
                     int64_t t2128 = (int64_t)((uint64_t)t2127 + (uint64_t)1280);
                     int64_t t2129 = (int64_t)((uint64_t)t2128 * (uint64_t)4);
@@ -18466,14 +18769,14 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                 }
             }
             bool cmp2140 = s2092 >= 8;
-            bool cmp2141 = s2092 < 11;
+            bool cmp2141 = s2092 < 8 + (ca_m::kM / 2);
             bool sel2142 = cmp2140 ? cmp2141 : false;
             bool sel2143 = cmp2103 ? sel2142 : false;
             if (sel2143) {
                 int64_t t2144 = (int64_t)((uint64_t)s2092 - (uint64_t)8);
                 int64_t t2145 = (int64_t)((uint64_t)t2144 * (uint64_t)256);
                 {
-                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1438 + 0), (__gm__ float*)((__gm__ uint8_t*)gm13 + t2145), 16, 256, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)768, 256);
+                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1438 + 0), (__gm__ float*)((__gm__ uint8_t*)gm13 + t2145), 16, 256, 0, 0, false, static_cast<uint8_t>(0), static_cast<uint64_t>(ca_m::kM * 128), 256);
                 }
                 asc_sync();
                 dsv41_w9_ca_3_v1_kernel_vf6((__ubuf__ float*)buf1438, (__ubuf__ float*)buf1439);
@@ -18495,13 +18798,13 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                 int64_t t2153 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm31) + (uint64_t)t2152);
                 __gm__ uint8_t* root2154 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2153);
                 __ubuf__ uint8_t* view_root2155 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1440) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2154 + 0, (__ubuf__ uint8_t*)view_root2155 + 0, 6, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
+                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2154 + 0, (__ubuf__ uint8_t*)view_root2155 + 0, kResM, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
                 int64_t t2156 = (int64_t)((uint64_t)s2092 * (uint64_t)32);
                 int64_t t2157 = (int64_t)((uint64_t)t2156 / (uint64_t)8);
                 int64_t t2158 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm32) + (uint64_t)t2157);
                 __gm__ uint8_t* root2159 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2158);
                 __ubuf__ uint8_t* view_root2160 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1442) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2159 + 0, (__ubuf__ uint8_t*)view_root2160 + 0, 6, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
+                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2159 + 0, (__ubuf__ uint8_t*)view_root2160 + 0, kResM, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
             }
             asc_set_ctrl(static_cast<uint64_t>(s2094));
             asc_sync();
@@ -18522,7 +18825,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                     int64_t t2171 = (int64_t)((uint64_t)s2092 * (uint64_t)2);
                     int64_t t2172 = (int64_t)((uint64_t)t2171 + (uint64_t)s2093);
                     #pragma unroll 1
-                    for (int64_t i2173 = t2172; i2173 < 768; i2173 = (int64_t)((uint64_t)i2173 + (uint64_t)64)) {
+                    for (int64_t i2173 = t2172; i2173 < ca_m::kM * 128; i2173 = (int64_t)((uint64_t)i2173 + (uint64_t)64)) {
                         int64_t t2174 = i2173 % 128;
                         int64_t t2175 = i2173 / 128;
                         int64_t t2176 = (int64_t)ld2168;
@@ -18607,9 +18910,9 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                     ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(1, 0));
                     asc_sync_block_wait(PIPE_S, 1);
                     asc_sync_block_wait(PIPE_S, 2);
-                    int64_t t2230 = s2092 % 5;
-                    int64_t t2231 = s2092 / 5;
-                    bool cmp2232 = s2092 < 30;
+                    int64_t t2230 = s2092 % ca_m::kQliPerTok;
+                    int64_t t2231 = s2092 / ca_m::kQliPerTok;
+                    bool cmp2232 = s2092 < ca_m::kQliActiveGt32k;
                     int64_t t2233 = (int64_t)ld2168;
                     bool cmp2234 = t2231 < t2233;
                     bool sel2235 = cmp2232 ? cmp2234 : false;
@@ -18624,7 +18927,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         int32_t t2243 = t2238 / 16;
                         int32_t t2244 = (int32_t)(uint8_t)t2242;
                         int32_t t2245 = (int32_t)((uint32_t)t2243 - (uint32_t)t2244);
-                        int64_t t2246 = (t2231 < 4 ? t2231 : 4);
+                        int64_t t2246 = (t2231 < ca_m::kQliClamp ? t2231 : ca_m::kQliClamp);
                         int64_t t2247 = (int64_t)((uint64_t)t2231 - (uint64_t)t2246);
                         int64_t t2248 = (int64_t)((uint64_t)t2231 * (uint64_t)128);
                         asc_lock(PIPE_MTE2, 2);
@@ -18638,7 +18941,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         int64_t t2249 = (int64_t)t2245;
                         int64_t iter2250 = 0;
                         #pragma unroll 1
-                        for (int64_t i2251 = t2230; i2251 < t2249; i2251 = (int64_t)((uint64_t)i2251 + (uint64_t)5)) {
+                        for (int64_t i2251 = t2230; i2251 < t2249; i2251 = (int64_t)((uint64_t)i2251 + (uint64_t)ca_m::kQliPerTok)) {
                             bool cmp2252 = iter2250 == 2;
                             bool cmp2253 = iter2250 == 1;
                             bool cmp2254 = iter2250 == 0;
@@ -18687,12 +18990,12 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         }
                     }
                 } else {
-                    int64_t t2286 = s2092 % 10;
-                    int64_t t2287 = s2092 / 10;
+                    int64_t t2286 = s2092 % ca_m::kQliPerPair;
+                    int64_t t2287 = s2092 / ca_m::kQliPerPair;
                     int64_t t2288 = (int64_t)((uint64_t)t2287 * (uint64_t)2);
-                    int64_t t2289 = (t2288 < 4 ? t2288 : 4);
+                    int64_t t2289 = (t2288 < ca_m::kQliClamp ? t2288 : ca_m::kQliClamp);
                     int64_t t2290 = (int64_t)((uint64_t)t2289 + (uint64_t)s2093);
-                    bool cmp2291 = s2092 < 30;
+                    bool cmp2291 = s2092 < ca_m::kQliActive32k;
                     int64_t t2292 = (int64_t)ld2168;
                     bool cmp2293 = t2289 < t2292;
                     bool sel2294 = cmp2291 ? cmp2293 : false;
@@ -18711,7 +19014,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                         int64_t t2298 = (int64_t)t2297;
                         int64_t iter2299 = 0;
                         #pragma unroll 1
-                        for (int64_t i2300 = t2286; i2300 < t2298; i2300 = (int64_t)((uint64_t)i2300 + (uint64_t)10)) {
+                        for (int64_t i2300 = t2286; i2300 < t2298; i2300 = (int64_t)((uint64_t)i2300 + (uint64_t)ca_m::kQliPerPair)) {
                             bool cmp2301 = iter2299 == 2;
                             bool cmp2302 = iter2299 == 1;
                             bool cmp2303 = iter2299 == 0;
@@ -18765,7 +19068,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             }
             int64_t t2335 = (int64_t)((uint64_t)s2092 * (uint64_t)2);
             int64_t t2336 = (int64_t)((uint64_t)t2335 + (uint64_t)s2093);
-            bool cmp2337 = t2336 < 6;
+            bool cmp2337 = t2336 < ca_m::kM;
             if (cmp2337) {
                 int64_t t2338 = (int64_t)ld2168;
                 bool cmp2339 = t2336 < t2338;

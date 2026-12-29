@@ -12,14 +12,16 @@ def source_indices(slots: torch.Tensor, flat: torch.Tensor) -> tuple[torch.Tenso
     from .._internal.vector import index, launch
 
     if (
-        slots.shape != (6, 2)
+        slots.shape not in ((6, 2), (8, 2))
         or flat.ndim != 1
-        or flat.numel() < 6
+        or flat.numel() < slots.shape[0]
         or not slots.is_contiguous()
         or not flat.is_contiguous()
     ):
         raise ValueError("Expected contiguous source pairs and six flat indices")
-    flat = flat[:6]
+    flat = flat[: slots.shape[0]]
+    if slots.shape[0] == 8:
+        return slots.int(), flat.int()
     pairs = slots if slots.dtype == torch.int32 else slots.new_empty(slots.shape, dtype=torch.int32)
     linear = flat if flat.dtype == torch.int32 else flat.new_empty(flat.shape, dtype=torch.int32)
     if pairs is not slots or linear is not flat:
@@ -34,9 +36,9 @@ def c2_reindex_specs(specs):
 
 @cache
 def compile_source_cache(
-    stride, rows, folded, ratio, ring_pages, index64, flat64, reindex_layout=None, ub_publish=False
+    stride, rows, folded, ratio, ring_pages, index64, flat64, reindex_layout=None, ub_publish=False, tokens=6
 ):
-    if stride in (6, 32) and not index64 and not flat64 and not ub_publish:
+    if tokens in (6, 8) and stride in (tokens, 32) and not index64 and not flat64 and not ub_publish:
         from .._internal import ascendc
 
         tag = None
@@ -48,21 +50,21 @@ def compile_source_cache(
         elif ratio == 1 and rows == 128 and folded and reindex_layout is None:
             tag = f"src_cache_c1_folded_s{stride}"
         if tag is not None:
-            return ascendc.program(tag)
+            return ascendc.program(tag + ("_t8" if tokens == 8 else ""))
     raise RuntimeError("Unsupported AscendC AOT specialization for compile_source_cache")
 
 
 @cache
-def compile_l20_source(stride: int, rows: int, folded: bool, index64: bool, flat64: bool, *, ub_publish: bool = True):
+def compile_l20_source(stride: int, rows: int, folded: bool, index64: bool, flat64: bool, *, ub_publish: bool = True, tokens=6):
     """Return the short C1 SOURCE kernel with output publication at the tail.
 
     The caller provides the seven QLI tensors after the regular SOURCE
     arguments. Select only for six live rows with at most 512 visible tokens.
     """
-    if stride in (6, 32) and rows == 128 and folded and not index64 and not flat64 and ub_publish:
+    if tokens in (6, 8) and stride in (tokens, 32) and rows == 128 and folded and not index64 and not flat64 and ub_publish:
         from .._internal import ascendc
 
-        return ascendc.program(f"src_l20_short_s{stride}")
+        return ascendc.program(f"src_l20_short_s{stride}" + ("_t8" if tokens == 8 else ""))
     raise RuntimeError("Unsupported AscendC AOT specialization for compile_l20_source")
 
 
@@ -84,7 +86,8 @@ def run_source_cache_publish(
     For short L20, the caller must provide visibility for six active rows
     bounded by 512 before replay. It owns the candidate plan and all outputs.
     """
-    if projection_stride not in (6, 32) or cache_page_rows <= 0 or ratio not in (1, 2):
+    tokens = args[0].shape[0]
+    if tokens not in (6, 8) or projection_stride not in (tokens, 32) or cache_page_rows <= 0 or ratio not in (1, 2):
         raise ValueError("Unsupported source projection layout")
     stream_grid(torch.npu.current_stream(), TRACK_F_GRID)
     if ub_publish is None:
@@ -99,6 +102,7 @@ def run_source_cache_publish(
             index64,
             flat64,
             ub_publish=ub_publish,
+            tokens=tokens,
         )
     else:
         if ratio == 2 and ring_pages <= 0:
@@ -113,5 +117,6 @@ def run_source_cache_publish(
             flat64,
             reindex_layout,
             ub_publish,
+            tokens=tokens,
         )
     program(*args)

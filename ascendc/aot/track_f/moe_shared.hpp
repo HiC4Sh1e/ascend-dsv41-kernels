@@ -9,7 +9,7 @@ using Fp8 = fp8_e4m3fn_t;
 // The FP32 partials retain their 3072-element physical row pitch.
 template<class Args> __aicore__ inline void logits(const Args &a, int core) {
     constexpr int Tokens = Args::rows, Experts = Args::experts;
-    constexpr int Splits = Tokens == 5 ? 8 : 4, K = Hidden / Splits, Width = Experts * Splits / 32;
+    constexpr int Splits = Experts == 128 ? 8 : 4, K = Hidden / Splits, Width = Experts * Splits / 32;
     asc_sync_block_wait(PIPE_MTE2, 0);
     for (int owner = core; owner < 32; owner += Args::cubes) {
         int k = owner % Splits * K, col = owner / Splits * Width;

@@ -62,21 +62,21 @@ def try_tp8_mix_lmhead_projection(
         return None
     grid = stream_grid(torch.npu.current_stream())
 
+    rows = x.shape[0]
     identity = weight_identity(weight)
     cached = cache_for(cache_owner).get("dsv41_lmhead")
     capturing = torch.npu.is_current_stream_capturing()
     if cached is not None and cached[0] == identity and not capturing:
         if replay_cache is not None:
-            entry = replay_cache.get((grid, greedy, identity, float(norm_eps)))
+            entry = replay_cache.get((grid, rows, aux_inputs is not None, greedy, identity, float(norm_eps)))
             if entry is not None:
                 fn, call_args, out_t, pairs_t, aux_outs = entry
                 fn(*call_args)
                 return out_t, pairs_t, aux_outs
 
-    rows = x.shape[0] if x.ndim == 2 else 0
     if (
-        rows not in (5, 6)
-        or (greedy and rows != 6)
+        rows not in (5, 6, 7, 8)
+        or (greedy and rows not in (6, 8))
         or x.shape != (rows, 5120)
         or residual.shape != (rows, 4, 5120)
         or post.shape != (rows, 4)
@@ -118,7 +118,7 @@ def try_tp8_mix_lmhead_projection(
         norm_gm = x.new_empty((rows, 5120))
         rms_scr = x.new_empty((rows * 16 * 8,), dtype=torch.float32)
         out_t = x.new_empty((rows, 16160))
-        pairs_t = x.new_empty((1, 96), dtype=torch.float32) if greedy else None
+        pairs_t = x.new_empty((1, rows * 16), dtype=torch.float32) if greedy else None
         call_args: list[Any] = [
             x,
             residual,
@@ -142,7 +142,7 @@ def try_tp8_mix_lmhead_projection(
         fn(*call_args)
         cached[2].add(key)
         if replay_cache is not None:
-            replay_cache[grid, greedy, identity, float(norm_eps)] = (fn, tuple(call_args), out_t, pairs_t, aux_outs)
+            replay_cache[grid, rows, aux_inputs is not None, greedy, identity, float(norm_eps)] = (fn, tuple(call_args), out_t, pairs_t, aux_outs)
         return out_t, pairs_t, aux_outs
 
     result = run_tp8_mix_lmhead(
@@ -197,9 +197,10 @@ def try_project_draft_context(
 ) -> torch.Tensor | None:
     """Validate draft context projection tensors, pack FC if eligible, and launch fused kernel."""
     if (
-        norm_eps != 1e-20
-        or aux.shape != (6, 15360)
-        or dest.shape != (6, 5120)
+        aux.shape[0] not in (6, 8)
+        or norm_eps != 1e-20
+        or aux.shape != (aux.shape[0], 15360)
+        or dest.shape != (aux.shape[0], 5120)
         or norm_weight.shape != (5120,)
         or any(
             t.device != dest.device or t.dtype != torch.bfloat16 or not t.is_contiguous() or _is_internal_npu_format(t)
@@ -241,9 +242,9 @@ def try_project_draft_context(
             or _is_internal_npu_format(x)
         ):
             return None
-    kv = dest.new_empty((6, 1536))
+    kv = dest.new_empty((aux.shape[0], 1536))
     run_draft_context_fused(x, norm_weight.detach(), *layout, dest, kv, eps=norm_eps, **fc)
-    return kv.view(6, 3, 512)
+    return kv.view(aux.shape[0], 3, 512)
 
 
 def try_store_draft_context_kv(
@@ -264,9 +265,10 @@ def try_store_draft_context_kv(
 
     if (
         vector_cores != 64
-        or not matches(positions, (6,), torch.int64)
+        or positions.numel() not in (6, 8)
+        or not matches(positions, (positions.numel(),), torch.int64)
         or slots[0].dtype not in (torch.int32, torch.int64)
-        or any(not matches(s, (6,), slots[0].dtype) for s in slots)
+        or any(not matches(s, (positions.numel(),), slots[0].dtype) for s in slots)
         or any(not matches(w, (512,), torch.bfloat16) for w in kv_norm_weights)
     ):
         return False
@@ -429,7 +431,10 @@ def validate_decode_graph_outputs(
         for x in current + buffers
     ):
         return None
-    if any(x.shape[0] != 6 or x._base is not None or x.storage_offset() for x in current):
+    rows = current[0].shape[0]
+    if rows not in (6, 8) or any(x.shape[0] < rows for x in buffers):
+        return None
+    if any(x.shape[0] != rows or x._base is not None or x.storage_offset() for x in current):
         return None
     if len({x.untyped_storage().data_ptr() for x in current + buffers}) != 8:
         return None

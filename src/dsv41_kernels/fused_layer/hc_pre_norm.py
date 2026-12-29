@@ -16,7 +16,7 @@ import torch
 
 from .._internal.core_grid import TRACK_F_GRID, CoreGrid, stream_grid
 
-SUPPORTED_TOKENS = (5, 6)
+SUPPORTED_TOKENS = (5, 6, 7, 8)
 R_FIXED = 4
 H_FIXED = 5120
 K_FIXED = R_FIXED * H_FIXED  # 20480
@@ -31,6 +31,11 @@ PART_STRIDE = 32
 MAX_T = 6
 RMS_OFF_FLOATS = MAX_T * NUM_WORKERS * PART_STRIDE  # 7680
 SCRATCH_FLOATS = RMS_OFF_FLOATS + NUM_WORKERS * 8 + 64  # 8064 (~32 KB)
+SCRATCH_FLOATS_WIDE = 8 * NUM_WORKERS * PART_STRIDE + NUM_WORKERS * 8 + 64  # 10624 (~42 KB)
+
+
+def scratch_floats(num_tokens: int) -> int:
+    return SCRATCH_FLOATS_WIDE if num_tokens > 6 else SCRATCH_FLOATS
 
 GEMM_SF_UB_STRIDE = 32
 GEMM_SF_COLS = H_FIXED // 64  # 80
@@ -54,7 +59,7 @@ def compile_initial_hc_pre_norm(
 
     if initial == 0 and not emit_qkv:
         return ascendc.program(f"hc_pre_t{t_dim}")
-    if emit_qkv and ((t_dim == 6 and initial in (1, 3)) or (t_dim == 5 and initial == 2)):
+    if emit_qkv and ((t_dim in (6, 8) and initial in (1, 3)) or (t_dim in (5, 7) and initial == 2)):
         return ascendc.program(f"hc_boot_t{t_dim}_m{initial}_{'i64' if wide else 'i32'}")
     raise RuntimeError("Unsupported AscendC AOT specialization for compile_initial_hc_pre_norm")
 

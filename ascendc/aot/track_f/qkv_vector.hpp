@@ -182,7 +182,7 @@ __simd_vf__ inline void queryRow(__ubuf__ float* first, __ubuf__ float* second, 
                                   __ubuf__ Bf* values, float epsilon, __ubuf__ uint8_t* output,
                                   __ubuf__ uint8_t* groups, __ubuf__ uint8_t* scales) {
     normalize<Query>(first, second, gamma, values, epsilon);
-    encodeFp8<Query, Tokens == 5>(values, output, groups, scales);
+    encodeFp8<Query, Tokens == 5 || Tokens == 7>(values, output, groups, scales);
 }
 
 // The key and main head rotate pairs with a shared even-lane coefficient.

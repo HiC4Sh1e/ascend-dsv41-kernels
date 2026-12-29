@@ -1,4 +1,4 @@
-"""Check raw JSON against SHA-256 fingerprints of the 188 ABI strings."""
+"""Check raw JSON against SHA-256 fingerprints of the checked-in ABI strings."""
 
 import ctypes
 import hashlib
@@ -11,7 +11,7 @@ def check(library):
     lib = ctypes.CDLL(str(library.resolve()))
     baseline = {name: digest for digest, name in map(str.split, Path("abi.sha256").read_text().splitlines())}
     names = Path("build/names").read_text().splitlines()
-    if len(baseline) != 188 or not baseline.keys() <= set(names):
+    if len(baseline) != 308 or not baseline.keys() <= set(names):
         raise ValueError("Incomplete AOT ABI inventory")
     for name in names:
         abi = getattr(lib, name + "_abi")

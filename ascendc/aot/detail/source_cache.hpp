@@ -20,7 +20,7 @@ using Bf = bfloat16_t;
 using F = vector_float;
 using H = vector_bfloat16_t;
 using U = vector_uint16_t;
-constexpr int Rows = 6, Model = 5120, Latent = 512, Index = 128, Rope = 64;
+constexpr int Rows = ProjectionRows, Model = 5120, Latent = 512, Index = 128, Rope = 64;
 constexpr int Lanes = 64, Group = 16, History = 32;
 constexpr int CompressedBytes = Latent / 2 + Latent / Group * sizeof(Bf);
 constexpr int IndexBytes = Index / 2, ScaleBytes = Index / 32;

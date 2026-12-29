@@ -10,7 +10,7 @@ from typing import Any, Protocol
 import torch
 from torch import Tensor
 
-FRAMEWORK_CONTRACT = 1
+FRAMEWORK_CONTRACT = 2
 
 
 def npu() -> Any:

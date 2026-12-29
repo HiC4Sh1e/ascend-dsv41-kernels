@@ -35,7 +35,7 @@ def test_track_f_native_sources():
 def test_mix_template_is_clean_and_idempotent():
     assert not list(GENERATED.glob("mix_*_aic*.asc"))
     src = (ROOT / "ascendc/aot/lmhead_mix.asc").read_text(encoding="utf-8")
-    assert src.count('extern "C" __attribute__((visibility("default"))) void dsv41_mix_') == 15
+    assert src.count('extern "C" __attribute__((visibility("default"))) void dsv41_mix_') == 30
     opt, rep = optimize_asc.optimize_source(src)
     assert opt == src
     assert rep["cleared_unroll_warns"] == 0

@@ -10,12 +10,15 @@ from .fp4_moe import (
 )
 
 
-def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, grid: CoreGrid = TRACK_F_GRID):
+def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, rows: int | None = None, grid: CoreGrid = TRACK_F_GRID):
     """Submit padded six-row groups with AscendC. The stream orders full kernel launches."""
     if config == FP4MoEConfig(pramp_mode=0):
         from .._internal import ascendc
 
-        aot = ascendc.program(f"local_fp4_{'draft' if draft else 'target'}", grid)
+        if rows is not None and rows not in ((5, 7) if draft else (6, 8)):
+            raise ValueError("Invalid local MoE row count")
+        suffix = f"_t{rows}" if rows in (7, 8) else ""
+        aot = ascendc.program(f"local_fp4_{'draft' if draft else 'target'}{suffix}", grid)
         if aot is not None:
             if not batched:
                 return lambda *args: aot(*args, 0)
