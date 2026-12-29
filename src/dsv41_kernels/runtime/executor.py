@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
@@ -62,7 +63,37 @@ class TargetSpecializedDecoder:
         self.model = model
         self.pending_tail: DeferredTail | None = None
         self.defer_tail = False
+        self.submit_metadata: Callable[[], None] | None = None
         self._strategy = FusedDecodeLayerStrategy(hooks, draft=False)
+
+    def resident_weights(self, weights):
+        """Keep only the three MTP boundary tensors skipped by the target loader."""
+        model = self.model
+        if (
+            model.start_layer != 0
+            or model.end_layer != 40
+            or not getattr(model.layers[0].mlp.experts.routed_experts, "resident_verify", False)
+        ):
+            yield from weights
+            return
+        self._tail = {}
+        for name, tensor in weights:
+            key = name.removeprefix("model.")
+            if key in ("mtp.0.hc_attn_fn", "mtp.0.hc_attn_scale", "mtp.0.hc_attn_base"):
+                self._tail[key] = tensor.to(model.norm.weight.device, copy=True)
+            yield name, tensor
+
+    def install_resident(self, tp):
+        """Bind the post-load planes before memory profiling and capture."""
+        if not hasattr(self, "_tail"):
+            return
+        from .resident_verify import ResidentVerify
+
+        tail = [self._tail["mtp.0.hc_attn_" + suffix] for suffix in ("fn", "scale", "base")]
+        self.resident = ResidentVerify(
+            self.model, tp.device_communicator.ubmem_ctx, tp.device_group, tp.cpu_group, tail
+        )
+        del self._tail
 
     def try_forward(
         self,
@@ -91,15 +122,21 @@ class TargetSpecializedDecoder:
             or model.start_layer != 0
             or model.end_layer <= 0
         ):
+            if self.submit_metadata is not None:
+                self.submit_metadata()
             return None
         replay = model.decoder_replay_layers
         if replay is not None and (
             replay.rows is not None or replay.context_factory is not None or replay.skip_decoder
         ):
+            if self.submit_metadata is not None:
+                self.submit_metadata()
             return None
         # Exclude 6-row chunked prefill tails that share the T=6 token shape.
         runtime = self._strategy.hooks.services.metadata(model.layers[0])
         if runtime is None or runtime[1].swa.num_actual_tokens != rows:
+            if self.submit_metadata is not None:
+                self.submit_metadata()
             return None
 
         hidden_states = inputs_embeds if inputs_embeds is not None else model.embed_input_ids(input_ids)
@@ -123,6 +160,22 @@ class TargetSpecializedDecoder:
             hidden_states=hidden_states,
             inputs_embeds=inputs_embeds,
         )
+        resident = getattr(self, "resident", None)
+        if (
+            resident is not None
+            and initial is not None
+            and not model.engram_rotated
+            and model.aux_hidden_state_layers == (37, 38, 39)
+            and engram_pending is None
+            and all(
+                isinstance(lookups.get(j), torch.Tensor) and lookups[j].shape in ((6, 6144), (6, 768)) for j in (1, 14)
+            )
+        ):
+            return resident.run(model, self._strategy.hooks, initial, positions, lookups, self)
+        if self.submit_metadata is not None:
+            self.submit_metadata()
+        if resident is not None:
+            lookups = resident.expand_lookups(lookups)
         if initial is None:
             hidden_states = hidden_states.unsqueeze(1).repeat(1, model.hc_mult, 1)
             pre_mix = hidden_states.new_zeros(rows, model.hc_mult, dtype=torch.float32)

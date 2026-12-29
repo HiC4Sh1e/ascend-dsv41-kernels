@@ -9,6 +9,7 @@ OBJECTS := $(patsubst %.asc,build/%.o,$(SOURCES))
 
 .PHONY: all check check-vector install clean
 all: $(LIB)
+include resident_bs1/verify/build.mk
 
 $(filter build/aot/%,$(OBJECTS)): $(wildcard aot/*.hpp aot/detail/*.hpp)
 build/aot/decoder_layer.o: dsv41_ascendc_aot.h $(wildcard aot/decoder_layer/*.hpp)
@@ -37,8 +38,8 @@ $(DEVICE): build/%.device.o: %.asc Makefile $(wildcard vector/*.hpp vector/*/*.h
 check-vector: $(DEVICE)
 	python3 vector/audit.py $^
 
-$(LIB): $(OBJECTS) Makefile
-	$(BISHENG) $(FLAGS) -shared -o $@ $(OBJECTS) -lm
+$(LIB): $(OBJECTS) build/resident_launch.o build/resident_bridge.o Makefile
+	$(BISHENG) $(FLAGS) -shared -o $@ $(OBJECTS) build/resident_launch.o build/resident_bridge.o -L$(ASCEND_HOME_PATH)/lib64 -lascendcl -lm
 
 check: $(LIB) dsv41_ascendc_aot.h
 	@deps="$$(readelf -d $<)" && ! echo "$$deps" | grep -i cannbot
@@ -48,7 +49,7 @@ check: $(LIB) dsv41_ascendc_aot.h
 	@grep -hoE '__global__ __aicore__ void [[:alnum:]_]+[(]' $(SPEC)/*.asc | sed 's/.* void \(.*\)(/dsv41_\1_v1/' >> build/names
 	@awk '{print; print $$0 "_abi"}' build/names | LC_ALL=C sort > build/expected
 	@nm -D --defined-only $< | awk '$$2 == "T" && $$3 ~ /^dsv41_.*_v1(_abi)?$$/ {print $$3}' | LC_ALL=C sort > build/actual
-	@test "$$(sort -u build/names | wc -l)" = 215
+	@test "$$(sort -u build/names | wc -l)" = 231
 	diff -u build/expected build/actual
 	python3 check_abi.py $<
 	python3 vector/spec_decode/audit.py $(OBJECTS) $<
@@ -57,4 +58,4 @@ install: check
 	install -Dm755 $(LIB) $(DESTDIR)/$(LIB)
 
 clean:
-	$(RM) $(DEVICE) $(OBJECTS) $(patsubst $(SPEC)/%,build/$(SPEC)/%,$(wildcard $(SPEC)/*.asc)) $(LIB) build/names build/actual build/expected
+	$(RM) build/resident_verify.o build/resident_verify.o.rel build/resident_launch.o build/resident_bridge.o $(DEVICE) $(OBJECTS) $(patsubst $(SPEC)/%,build/$(SPEC)/%,$(wildcard $(SPEC)/*.asc)) $(LIB) build/names build/actual build/expected

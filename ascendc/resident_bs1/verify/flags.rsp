@@ -1,0 +1,11 @@
+-mllvm
+-cce-vf-enable-auto-postupdate=false
+-DW6_NUM_RANKS=8
+-DW6_CA_MODE_CONST=0x7fdcc811
+-DW26_W13_W2_TWO_RELEASE=3
+-DTP8_W2_AHEAD=6
+-mllvm
+-unroll-threshold=45
+-DW34_PAD_POST_CUBE_N=103
+-DW34_PAD_VEC_N=256
+-Wno-deprecated-declarations

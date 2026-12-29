@@ -3,13 +3,15 @@
 
 import torch
 
+from .._internal import ascendc
+from .._internal.core_grid import CoreGrid
 from .._internal.vector import launch
 from .fp4_moe import KP, N_UP, TARGET_EXPERTS, TARGET_ROUTES, TARGET_TOKENS, TARGET_TOPK, H
 from .prefill_cube import CHUNK_TOKENS, SLICES, compile_grouped_fp4
 from .prefill_vector import compile_prefill_vector
 
 
-def _prefill_chunk(x, ids, prob, weights, factor, output, cores):
+def _prefill_chunk(x, ids, prob, weights, factor, output, cores, rank=None):
     import torch_npu
 
     tokens = x.shape[0]
@@ -39,18 +41,37 @@ def _prefill_chunk(x, ids, prob, weights, factor, output, cores):
         data = plane.view(torch.int32).view(tokens, -1)
         return data.index_select(0, token_idx).view(torch.uint8).view(routes * SLICES, -1)
 
-    gu = alloc(routes * SLICES, N_UP, dtype=torch.bfloat16)
-    compile_grouped_fp4(cores, False)(expand(q), expand(sf), weights.w13, weights.s13, ends, gu)
+    if rank is None:
+        up = compile_grouped_fp4(cores, False)
+        gate = compile_prefill_vector(cores * 2, True)
+        down_proj = compile_grouped_fp4(cores, True)
+    else:
+        grid = CoreGrid(cores, 2 * cores)
+        up = ascendc.program("prefill_native_cube_up", grid)
+        parity = "odd" if rank & 1 else "even"
+        gate = ascendc.program(f"prefill_native_gate_{parity}", grid)
+        down_proj = ascendc.program("prefill_native_cube_down", grid)
+    gu = alloc(routes * SLICES, N_UP if rank is None else 640, dtype=torch.bfloat16)
+    up(expand(q), expand(sf), weights.w13, weights.s13, ends, gu)
     dq = alloc(routes * SLICES, KP // 2)
     dsf = alloc(routes * SLICES, 32)
-    compile_prefill_vector(cores * 2, True)(gu, ordered_prob, counts, dq, dsf, float(factor))
+    gate(gu, ordered_prob, counts, dq, dsf, float(factor))
     del gu, q, sf
+    if rank is not None and tokens > 1026:
+        # Split the output dimension only. Each half visits all routes in the
+        # same order and reuses the same workspace without repeating UP or Gate.
+        half = ascendc.program("prefill_half_down", grid)
+        down = alloc(routes * SLICES, H // 2, dtype=torch.float32)
+        for part in range(2):
+            half(dq, dsf, weights.w2, weights.s2, ends, down, part)
+            launch("moe_combine_half", down, plan, output[:, part * (H // 2) :], tokens)
+        return
     down = alloc(routes * SLICES, H, dtype=torch.float32)
-    compile_grouped_fp4(cores, True)(dq, dsf, weights.w2, weights.s2, ends, down)
+    down_proj(dq, dsf, weights.w2, weights.s2, ends, down)
     launch("moe_combine", down, plan, output, tokens)
 
 
-def run_prefill(hidden, ids, probabilities, weights, factor, cores):
+def run_prefill(hidden, ids, probabilities, weights, factor, cores, *, rank=None):
     """Bound scratch independently of prompt length, never split an original six-token group."""
     from .local_fp4 import pad_local_ids
 
@@ -66,5 +87,8 @@ def run_prefill(hidden, ids, probabilities, weights, factor, cores):
     out = torch.empty_like(hidden)
     for first in range(0, tokens, CHUNK_TOKENS):
         chunk = slice(first, first + CHUNK_TOKENS)
-        _prefill_chunk(hidden[chunk], ids[chunk], probabilities[chunk], weights, factor, out[chunk], cores)
+        if rank is None:
+            _prefill_chunk(hidden[chunk], ids[chunk], probabilities[chunk], weights, factor, out[chunk], cores)
+        else:
+            _prefill_chunk(hidden[chunk], ids[chunk], probabilities[chunk], weights, factor, out[chunk], cores, rank)
     return out[:tokens]

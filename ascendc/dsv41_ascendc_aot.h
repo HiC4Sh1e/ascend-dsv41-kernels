@@ -3104,6 +3104,231 @@ void dsv41_prefill_vec_gate_aic36_v1(
     void* stream
 ) DSV41_NOEXCEPT;
 
+const char* dsv41_prefill_half_down_aic28_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_half_down_aic28_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    int32_t part,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_half_down_aic32_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_half_down_aic32_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    int32_t part,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_half_down_aic36_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_half_down_aic36_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    int32_t part,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_cube_down_aic28_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_cube_down_aic28_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_cube_down_aic32_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_cube_down_aic32_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_cube_down_aic36_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_cube_down_aic36_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_cube_up_aic28_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_cube_up_aic28_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_cube_up_aic32_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_cube_up_aic32_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_cube_up_aic36_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_cube_up_aic36_v1(
+    void* x,
+    int64_t x_shape0,
+    void* sx,
+    int64_t sx_shape0,
+    void* w,
+    void* sw,
+    void* ends,
+    void* dst,
+    int64_t dst_shape0,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_gate_even_aic28_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_gate_even_aic28_v1(
+    void* gu,
+    int64_t gu_shape0,
+    void* probabilities,
+    int64_t probabilities_shape0,
+    void* counts,
+    int64_t counts_shape0,
+    void* q4,
+    int64_t q4_shape0,
+    void* sf4,
+    int64_t sf4_shape0,
+    float mult,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_gate_even_aic32_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_gate_even_aic32_v1(
+    void* gu,
+    int64_t gu_shape0,
+    void* probabilities,
+    int64_t probabilities_shape0,
+    void* counts,
+    int64_t counts_shape0,
+    void* q4,
+    int64_t q4_shape0,
+    void* sf4,
+    int64_t sf4_shape0,
+    float mult,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_gate_even_aic36_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_gate_even_aic36_v1(
+    void* gu,
+    int64_t gu_shape0,
+    void* probabilities,
+    int64_t probabilities_shape0,
+    void* counts,
+    int64_t counts_shape0,
+    void* q4,
+    int64_t q4_shape0,
+    void* sf4,
+    int64_t sf4_shape0,
+    float mult,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_gate_odd_aic28_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_gate_odd_aic28_v1(
+    void* gu,
+    int64_t gu_shape0,
+    void* probabilities,
+    int64_t probabilities_shape0,
+    void* counts,
+    int64_t counts_shape0,
+    void* q4,
+    int64_t q4_shape0,
+    void* sf4,
+    int64_t sf4_shape0,
+    float mult,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_gate_odd_aic32_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_gate_odd_aic32_v1(
+    void* gu,
+    int64_t gu_shape0,
+    void* probabilities,
+    int64_t probabilities_shape0,
+    void* counts,
+    int64_t counts_shape0,
+    void* q4,
+    int64_t q4_shape0,
+    void* sf4,
+    int64_t sf4_shape0,
+    float mult,
+    void* stream
+) DSV41_NOEXCEPT;
+
+const char* dsv41_prefill_native_gate_odd_aic36_v1_abi(void) DSV41_NOEXCEPT;
+void dsv41_prefill_native_gate_odd_aic36_v1(
+    void* gu,
+    int64_t gu_shape0,
+    void* probabilities,
+    int64_t probabilities_shape0,
+    void* counts,
+    int64_t counts_shape0,
+    void* q4,
+    int64_t q4_shape0,
+    void* sf4,
+    int64_t sf4_shape0,
+    float mult,
+    void* stream
+) DSV41_NOEXCEPT;
+
 const char* dsv41_prefill_vec_x_aic28_v1_abi(void) DSV41_NOEXCEPT;
 void dsv41_prefill_vec_x_aic28_v1(
     void* x,

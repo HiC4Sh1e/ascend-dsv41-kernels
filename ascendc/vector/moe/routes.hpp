@@ -107,6 +107,7 @@ struct Plan {
 };
 
 #ifndef DSV41_HOST_TEST
+template<int Tile>
 __simd_vf__ inline void clearLanes(__ubuf__ float* acc) {
     vector_bool mask = asc_create_mask_b32(PAT_ALL);
     vector_float zero;
@@ -114,7 +115,7 @@ __simd_vf__ inline void clearLanes(__ubuf__ float* acc) {
     for (uint16_t i = 0; i < 4 * Tile / 64; ++i) asc_storealign(acc + i * 64, zero, mask);
 }
 
-template<int Count>
+template<int Count, int Tile>
 __simd_vf__ inline void addRoute(__ubuf__ float* acc, __ubuf__ float* x) {
     vector_bool mask = asc_create_mask_b32(PAT_ALL);
     for (uint16_t i = 0; i < Tile / 64; ++i) {
@@ -137,6 +138,7 @@ __simd_vf__ inline void addRoute(__ubuf__ float* acc, __ubuf__ float* x) {
     }
 }
 
+template<int Tile>
 __simd_vf__ inline void finishTile(__ubuf__ BFloat* out, __ubuf__ float* acc) {
     vector_bool mask = asc_create_mask_b32(PAT_ALL);
     for (uint16_t i = 0; i < Tile / 64; ++i) {
@@ -156,7 +158,8 @@ __simd_vf__ inline void finishTile(__ubuf__ BFloat* out, __ubuf__ float* acc) {
 }
 #endif
 
-struct Combine {
+template<int Width, int Tile>
+struct CombineColumns {
     Address down, plan, result;
     int tiles;
     constexpr int blocks() const { return tiles < 64 ? tiles : 64; }
@@ -171,46 +174,46 @@ struct Combine {
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
 #endif
         for (int tile = block; tile < tiles; tile += 64) {
-            int token = tile / (Hidden / Tile), col = tile % (Hidden / Tile) * Tile;
+            int token = tile / (Width / Tile), col = tile % (Width / Tile) * Tile;
 #ifdef DSV41_HOST_TEST
             for (int j = 0; j < Tile; ++j) {
                 float acc[4]{};
                 for (int i = 0; i < TopK; ++i) {
                     int code = gm<int32_t>(plan)[token * TopK + i];
-                    auto x = gm<float>(down) + (code / RowScale) * Slices * Hidden + col + j;
-                    float sum = x[0] + x[Hidden];
-                    if ((code & 3) == 2) sum += x[2 * Hidden] + x[3 * Hidden];
-                    if ((code & 3) == 1) sum += x[2 * Hidden];
+                    auto x = gm<float>(down) + (code / RowScale) * Slices * Width + col + j;
+                    float sum = x[0] + x[Width];
+                    if ((code & 3) == 2) sum += x[2 * Width] + x[3 * Width];
+                    if ((code & 3) == 1) sum += x[2 * Width];
                     acc[(code >> 2) & 3] += sum;
                 }
                 float y = widen(bf16(acc[0])) + widen(bf16(acc[1]));
                 y += widen(bf16(acc[2]));
-                gm<BFloat>(result)[tile * Tile + j] = bf16(y + widen(bf16(acc[3])));
+                gm<BFloat>(result)[token * Hidden + col + j] = bf16(y + widen(bf16(acc[3])));
             }
 #else
-            clearLanes(acc);
+            clearLanes<Tile>(acc);
             #pragma unroll
             for (int i = 0; i < TopK; ++i) {
                 unsigned code = gm<int32_t>(plan)[token * TopK + i];
-                auto x = gm<float>(down) + (code / RowScale) * Slices * Hidden + col;
+                auto x = gm<float>(down) + (code / RowScale) * Slices * Width + col;
                 auto buf = ping + (i & 1) * Slices * Tile;
                 auto dst = acc + ((code >> 2) & 3) * Tile;
                 auto event = (i & 1) ? EVENT_ID1 : EVENT_ID0;
                 int count = 2 + (code & 3);
                 wait_flag(PIPE_V, PIPE_MTE2, event);
-                copy_gm_to_ubuf_align_v2(buf, x, 0, count, Tile * 4, 0, 0, false, 0, Hidden * 4, Tile * 4);
+                copy_gm_to_ubuf_align_v2(buf, x, 0, count, Tile * 4, 0, 0, false, 0, Width * 4, Tile * 4);
                 set_flag(PIPE_MTE2, PIPE_V, event);
                 wait_flag(PIPE_MTE2, PIPE_V, event);
-                if (count == 2) addRoute<2>(dst, buf);
-                else if (count == 3) addRoute<3>(dst, buf);
-                else addRoute<4>(dst, buf);
+                if (count == 2) addRoute<2, Tile>(dst, buf);
+                else if (count == 3) addRoute<3, Tile>(dst, buf);
+                else addRoute<4, Tile>(dst, buf);
                 set_flag(PIPE_V, PIPE_MTE2, event);
             }
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-            finishTile(out, acc);
+            finishTile<Tile>(out, acc);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
             wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            copy_ubuf_to_gm_align_v2((__gm__ void*)(gm<BFloat>(result) + tile * Tile),
+            copy_ubuf_to_gm_align_v2((__gm__ void*)(gm<BFloat>(result) + token * Hidden + col),
                                      (__ubuf__ void*)out, 0, 1, Tile * 2, 0, 0, 0);
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
 #endif
@@ -222,4 +225,5 @@ struct Combine {
 #endif
     }
 };
+using Combine = CombineColumns<Hidden, Tile>;
 } // namespace dsv41::vector::moe

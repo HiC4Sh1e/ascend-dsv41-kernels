@@ -147,16 +147,19 @@ __simd_vf__ inline void quantizeStripe(__ubuf__ bfloat16_t *src, __ubuf__ bfloat
 }
 
 // Accumulate four BF16 slices in their original left-to-right order.
+template <int Layout>
 __simd_callee__ inline void swiglu(Float &result, __ubuf__ bfloat16_t *src, Float weight, Float zero) {
     auto all = asc_create_mask_b32(PAT_ALL);
+    constexpr int Up = Layout ? 64 : 288;
+    constexpr int Width = Layout ? 640 : 576;
     Float gate, up;
     loadBf(gate, src);
-    loadBf(up, src + 288);
+    loadBf(up, src + Up);
 #pragma unroll 3
     for (int slice = 1; slice < 4; ++slice) {
         Float gateSlice, upSlice;
-        loadBf(gateSlice, src + slice * 576);
-        loadBf(upSlice, src + slice * 576 + 288);
+        loadBf(gateSlice, src + slice * Width);
+        loadBf(upSlice, src + slice * Width + Up);
         asc_add(gate, gate, gateSlice, all);
         asc_add(up, up, upSlice, all);
     }
@@ -171,7 +174,7 @@ __simd_callee__ inline void swiglu(Float &result, __ubuf__ bfloat16_t *src, Floa
     asc_mul(result, product, weight, all);
 }
 
-template <int Planes>
+template <int Planes, int Layout = 0>
 __simd_vf__ inline void quantizeGate(__ubuf__ float *probability, float multiplier, __ubuf__ bfloat16_t *src,
                                      __ubuf__ bfloat16_t *bf, __ubuf__ fp4x2_e2m1_t *tmp, __ubuf__ uint32_t *words,
                                      __ubuf__ uint8_t *q, __ubuf__ uint8_t *scales) {
@@ -180,12 +183,13 @@ __simd_vf__ inline void quantizeGate(__ubuf__ float *probability, float multipli
     asc_duplicate_scalar(zero, 0.f);
     asc_loadalign_brc(prob, probability);
     asc_mul_scalar(weight, prob, multiplier, asc_create_mask_b32(PAT_ALL));
-    swiglu(a, src, weight, zero);
-    swiglu(b, src + 64, weight, zero);
-    swiglu(c, src + 128, weight, zero);
-    swiglu(d, src + 192, weight, zero);
-    swiglu(tail, src + 256, weight, zero);
-    asc_select(tail, tail, zero, first);
+    swiglu<Layout>(a, src, weight, zero);
+    swiglu<Layout>(b, src + (Layout ? 128 : 64), weight, zero);
+    swiglu<Layout>(c, src + (Layout ? 256 : 128), weight, zero);
+    swiglu<Layout>(d, src + (Layout ? 384 : 192), weight, zero);
+    swiglu<Layout>(tail, src + (Layout ? 512 : 256), weight, zero);
+    if constexpr (Layout == 2) asc_select(a, zero, a, first);
+    else asc_select(tail, tail, zero, first);
     Bits upper, ea, eb, ec, ed, et, unit;
     upperLanes(upper);
     asc_duplicate_scalar(unit, 127);
@@ -193,8 +197,11 @@ __simd_vf__ inline void quantizeGate(__ubuf__ float *probability, float multipli
     normalize(b, eb, upper);
     normalize(c, ec, upper);
     normalize(d, ed, upper);
-    normalize<true>(tail, et, upper);
-    asc_select(tail, tail, zero, first);
+    normalize<Layout != 2>(tail, et, upper);
+    // The peer owns one 32-channel group. Keep its exponent neutral on every plane.
+    if constexpr (Layout == 2) asc_select(ea, unit, ea, first);
+    if constexpr (Layout == 2) asc_select(a, zero, a, first);
+    else asc_select(tail, tail, zero, first);
 
 // Nine live groups, one zero group with unit scale. DMA keeps 160 bytes
 // from the 192-byte scratch row after packing three 128-element blocks.
@@ -215,8 +222,12 @@ __simd_vf__ inline void quantizeGate(__ubuf__ float *probability, float multipli
         writeScale(scales + 32 * plane + 2, eb, upper);
         writeScale(scales + 32 * plane + 4, ec, upper);
         writeScale(scales + 32 * plane + 6, ed, upper);
-        asc_storealign_1st(scales + 32 * plane + 8, (vector_uint8_t &)et);
-        asc_storealign_1st(scales + 32 * plane + 9, (vector_uint8_t &)unit);
+        if constexpr (Layout == 2) {
+            writeScale(scales + 32 * plane + 8, et, upper);
+        } else {
+            asc_storealign_1st(scales + 32 * plane + 8, (vector_uint8_t &)et);
+            asc_storealign_1st(scales + 32 * plane + 9, (vector_uint8_t &)unit);
+        }
         if (plane + 1 < Planes) {
             unpack128(bf, ab);
             unpack128(bf + 128, cd);
@@ -228,7 +239,8 @@ __simd_vf__ inline void quantizeGate(__ubuf__ float *probability, float multipli
             residual(c, ec, bf + 128, shift);
             residual(d, ed, bf + 192, shift);
             residual(tail, et, bf + 256, shift);
-            asc_select(tail, tail, zero, first);
+            if constexpr (Layout == 2) asc_select(a, zero, a, first);
+            else asc_select(tail, tail, zero, first);
         }
     }
     asc_mem_bar(VST_VLD);

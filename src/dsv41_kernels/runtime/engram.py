@@ -130,8 +130,18 @@ class TP8DeviceEngramRuntime:
 
         first, second = tables
         shard = dict(start0=first.vocab_start_idx, start1=second.vocab_start_idx, head=first.head_start)
+        decoder = getattr(model, "_specialized_decoder", None)
+        use_shard = (
+            getattr(decoder, "resident", None) is not None
+            and not model.engram_rotated
+            and model.start_layer == 0
+            and model.end_layer == 40
+            and model.aux_hidden_state_layers == (37, 38, 39)
+        )
         if query.numel() == 5 and npu().is_current_stream_capturing():
             ctx = self.window()
+            # Verify exchanges the quantized local heads itself. Gathering
+            # BF16 here would serialize ranks before HC boot and page preparation.
             pair = run_engram_hash_and_lookup(
                 ids,
                 positions,
@@ -148,8 +158,10 @@ class TP8DeviceEngramRuntime:
                 pad_id=state.pad_id,
                 image_id=image,
                 image_pad_id=image_pad,
-                ubmem_ctx=ctx,
+                ubmem_ctx=None if use_shard else ctx,
             )
+            if use_shard:
+                return {1: pair[0].view(6, 768), 14: pair[1].view(6, 768)}, mask
             if ctx is not None:
                 return {
                     1: pair[0].view(self.shape.target_rows, 6144),
@@ -174,10 +186,16 @@ class TP8DeviceEngramRuntime:
                 blocked_mask=False,
             )
             local = lookup_pair(hashes, *storage, **shard)
-        rows = self.gather(local, dim=1).view(12, 6144)
+        if use_shard:
+            rows = local.view(12, 768)
+        else:
+            rows = self.gather(local, dim=1).view(12, 6144)
         return {1: rows[: self.shape.target_rows], 14: rows[self.shape.target_rows :]}, mask
 
     def _project_pair(self, model: TargetModelView, lookups: dict[int, torch.Tensor]) -> dict[int, torch.Event] | None:
+        # Verify consumes the two unprojected table rows in its own window.
+        if hasattr(getattr(model, "_specialized_decoder", None), "resident"):
+            return None
         if model.engram_rotated or model.start_layer != 0 or model.end_layer <= 14:
             return None
         weights = {i: engram_wkv_weights(model.layers[i].engram, lookups[i]) for i in (1, 14)}

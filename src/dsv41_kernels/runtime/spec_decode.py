@@ -647,6 +647,11 @@ def resolve_deferred_tail(tail: DeferredTail | None, hidden: torch.Tensor, norm:
     """Materialize a captured tail before the ordinary sampler reads its outputs."""
     if tail is None:
         return
+    if tail.aux_in is None and tail.aux_out is None:
+        # Resident Verify has already published its three auxiliary rows.
+        collapsed = (tail.pre.unsqueeze(-1) * tail.res.float()).sum(1).to(tail.res.dtype)
+        hidden.copy_(norm(collapsed))
+        return
     if tail.aux_in is None or tail.aux_out is None:
         raise RuntimeError("Captured target tail requires three auxiliary inputs and outputs")
     result = collapse_with_aux(*tail.operands, tail.aux_in, vector_cores=vector_cores)

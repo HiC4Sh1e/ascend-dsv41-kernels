@@ -73,7 +73,7 @@ def test_standalone_units():
         sources.append(code)
     declared = (ROOT / "dsv41_ascendc_aot.h").read_text(encoding="utf-8")
     actual = signatures("\n".join(sources))
-    assert len(actual) == 173
+    assert len(actual) == 188
     assert actual.keys() == baseline.keys()
     assert actual == signatures(declared)
     assert sorted(re.findall(r"const char\* (dsv41_\w+_v1)_abi\(", declared)) == sorted(actual)
