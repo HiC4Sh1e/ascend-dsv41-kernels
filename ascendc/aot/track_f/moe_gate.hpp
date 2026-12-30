@@ -131,10 +131,6 @@ template<bool W4A8 = false, class Args> __aicore__ inline void route(const Args 
         write(a.n1_prob + token * Top, weights, Top * 4);
         write(a.n1_ids + token * Top, ids, Top * 8);
     }
-    if constexpr (W4A8) {
-        releaseVector<6>();
-        return;
-    }
     ffts_cross_core_sync(PIPE_MTE3, ffts(9));
     asc_sync_block_wait(PIPE_S, 9);
     if (token == 0) {

@@ -24,15 +24,16 @@ __simd_vf__ inline void draftActivation(__ubuf__ bfloat16_t *gu) {
     asc_mem_bar(VST_VLD);
 }
 
-// One row per (token, top-3 lane). Reuse the larger W4A4 scratch planes.
-// HC has already published the quantized input used by the shared expert.
+// Before W2, part24 is free for 6 * (2560 + 160) bytes per token.
+// HC leaves each 1024-channel MXFP8 stripe in its producer's UB.
 template<class Args>
 __aicore__ inline void draftW4A8(const Args &a, int core, int lane) {
     using namespace experts;
-    constexpr int C = Args::cubes, R = Args::routes;
-    static_assert(Args::draft && R == Args::rows * 3 && (Args::rows == 5 || Args::rows == 7));
+    constexpr int C = Args::cubes, R = Args::routes, T = Args::rows;
+    static_assert(Args::draft && R == T * 3 && (T == 5 || T == 7));
     int worker = core * 2 + lane;
-    uint64_t ctrl = asc_get_ctrl();
+    auto x = (__gm__ uint8_t *)a.part24;
+    auto ctrl = asc_get_ctrl();
     if ASCEND_IS_AIC {
         logits(a, core);
         sharedProjection<true>(a, core);
@@ -40,44 +41,47 @@ __aicore__ inline void draftW4A8(const Args &a, int core, int lane) {
     }
     if ASCEND_IS_AIV {
         asc_set_ctrl(ctrl & ~(VectorControl | (1ULL << 56)));
+        if (worker < T * 5) {
+            auto stripe = (__ubuf__ uint8_t *)75936;
+            init_w4a8_lut((__ubuf__ uint8_t *)local_w4a8::Table);
+            fence<PIPE_S, PIPE_V>();
+            local_w4a8::publish<1024, T>(stripe, stripe + 1024, x, x + T * 6 * 2560, worker);
+        }
         route<true>(a, worker);
         asc_sync_block_wait(PIPE_S, 5);
         asc_set_ctrl(ctrl & ~VectorControl);
-        if (worker < Args::rows) sharedActivation(a, worker);
+        if (lane && core < T) sharedActivation(a, core);
+        // Wait for route publication before MTE2 reads the shared descriptor.
+        fence<PIPE_MTE3, PIPE_MTE2>();
         releaseVector<0>();
     }
-    local_w4a8::projectTiles<C, 5120, 640, 128, 256>(
-        a.n1_ids, R, 3, a.yfp8, a.ysf, a.w13, a.s13, a.gu4, Args::experts);
+    local_w4a8::grouped<C, T, 5120, 640, 128>(a.n1_meta, x, x + T * 6 * 2560, a.w13, a.s13, a.gu4, lane);
     if ASCEND_IS_AIC {
-        releaseCube<1>();
         sharedProjection<false>(a, core);
         asc_sync_block_wait(PIPE_S, 3);
     }
     if ASCEND_IS_AIV {
-        asc_sync_block_wait(PIPE_S, 1);
+        ffts_cross_core_sync(PIPE_MTE3, ffts(9));
+        asc_sync_block_wait(PIPE_S, 9);
         if (worker < R) {
-            // W2 prefetch can start on MTE2 before MTE3 retires q and sf.
-            // Keep the activation above both unpack buffers (end at 58368 B).
-            constexpr int Base = 64 * 1024;
-            auto gu = (__ubuf__ bfloat16_t *)Base;
-            auto q = (__ubuf__ mx::Data *)(Base + 1280);
-            auto sf = (__ubuf__ uint8_t *)(Base + 1600);
-            read(gu, a.gu4 + worker * 640, 1280);
+            int routeIndex = asc_load_dev(a.n1_meta + OrderedRoute + worker);
+            auto gu = (__ubuf__ bfloat16_t *)65536;
+            auto q = (__ubuf__ mx::Data *)66816;
+            auto sf = (__ubuf__ uint8_t *)67328;
+            read(gu, a.gu4 + routeIndex * 640, 1280);
             fence<PIPE_MTE2, PIPE_V>();
             draftActivation(gu);
             mx::encode<320>(gu, q, sf);
-            fence<PIPE_V, PIPE_MTE3>();
-            write(a.q4 + worker * 320, q, 320);
-            write(a.sf4 + worker * 10, sf, 10);
-            fence<PIPE_MTE3, PIPE_MTE2>();
+            local_w4a8::publish<320, R>((__ubuf__ uint8_t *)q, sf, a.q4, a.sf4, worker);
         }
         releaseVector<3>();
     }
-    local_w4a8::projectTiles<C, 320, 5120, 160, 320>(
-        a.n1_ids, R, 1, (__gm__ mx::Data *)a.q4, a.sf4, a.w2, a.s2, a.part24, Args::experts);
+    local_w4a8::grouped<C, T, 320, 5120, 160>(a.n1_meta, a.q4, a.sf4, a.w2, a.s2, a.part24, lane);
     if ASCEND_IS_AIC { releaseCube<5>(); }
     if ASCEND_IS_AIV {
         asc_sync_block_wait(PIPE_S, 5);
+        ffts_cross_core_sync(PIPE_MTE3, ffts(12));
+        asc_sync_block_wait(PIPE_S, 12);
         asc_set_ctrl(ctrl);
     }
 }

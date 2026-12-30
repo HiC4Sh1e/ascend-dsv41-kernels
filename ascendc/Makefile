@@ -14,6 +14,7 @@ include resident_bs1/verify/build.mk
 $(filter build/aot/%,$(OBJECTS)): $(wildcard aot/*.hpp aot/detail/*.hpp)
 build/aot/decoder_layer.o: dsv41_ascendc_aot.h $(wildcard aot/decoder_layer/*.hpp)
 build/aot/track_f_draft_w4a8.o: aot/track_f.asc
+build/aot/local_fp4_moe.o build/aot/track_f_draft_w4a8.o build/resident_verify_w4a8_m6.o build/resident_verify_w4a8_m8.o: w4a8_lut.hpp
 build/aot/track_f.o build/aot/track_f_draft_w4a8.o: dsv41_ascendc_aot.h $(wildcard aot/track_f/*.hpp)
 $(filter build/vector/%,$(OBJECTS)): $(wildcard vector/*.hpp vector/*/*.hpp vector/*/detail/*.hpp)
 build/vector/engram/%.o build/vector/moe/%.o build/vector/setup/%.o: EXTRA = -std=c++17 -ffp-contract=off

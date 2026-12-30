@@ -93,7 +93,30 @@ __aicore__ __forceinline__ void tp8_receive_w2_ids(
 }
 
 
-__aicore__ __forceinline__ void tp8_run_moe_w2_aic(
+#ifdef DSV41_W4A8_DIGITS
+// Per-slot NZ layout [pair, K/64, 16, 32]. A and its scales follow the B ring.
+constexpr unsigned kDigitRingSf = kTp8AllA + kTp8Slots * 7680;
+static_assert(kDigitRingSf + kTp8Slots * 512 <= 448 * 1024);
+__aicore__ __forceinline__ void tp8_digit_slot(unsigned s, unsigned n0,
+        __gm__ uint8_t* q, __gm__ int16_t* sf) {
+    const unsigned n = (s & 1) ? 9 - n0 : n0;
+    const unsigned t = 9*(s/2) + ((s & 1) ? n0 : 0);
+    const unsigned slot = s & kTp8Mask;
+    asc_copy_gm2l1_align(reinterpret_cast<__cbuf__ uint8_t*>(kTp8AllA + slot*7680),
+        q + t*512, 3, n*512, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+        kDigitTiles*512, n*512);
+    asc_copy_gm2l1_align(reinterpret_cast<__cbuf__ uint8_t*>(kDigitRingSf + slot*512),
+        reinterpret_cast<__gm__ uint8_t*>(sf + t*16), 3, n*32, 0, 0, false,
+        asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, kDigitTiles*32, n*32);
+}
+#endif
+
+#ifdef DSV41_W4A8_DIGITS
+__aicore__ __attribute__((noinline))
+#else
+__aicore__ __forceinline__
+#endif
+void tp8_run_moe_w2_aic(
     uint32_t bid, int32_t M, int32_t U, uint32_t lr,
     const uint16_t* tp8_eids,
     __gm__ uint8_t* moe_mid_q, __gm__ int16_t* moe_mid_sf,
@@ -169,6 +192,10 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
     constexpr int32_t  kW26RelP1Exp   = static_cast<int32_t>(kW26RelP1Pairs * 2u);
     const bool w26_two_rel = (T_tot > kW26RelTiles);
     const uint32_t T_p1 = w26_two_rel ? kW26RelP1Tiles : T_tot;
+#ifdef DSV41_W4A8_DIGITS
+    for (int s = 0; s < pre_b; ++s)
+        tp8_digit_slot(s, n0, moe_mid_q, moe_mid_sf);
+#else
     if (T_p1 > 0u) {
         const uint32_t tile_bytes = static_cast<uint32_t>(M) * 32u;
         asc_copy_gm2l1_align(reinterpret_cast<__cbuf__ uint8_t*>(kTp8AllA), moe_mid_q,
@@ -179,6 +206,7 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
                              1u, T_p1 * 32u, 0, 0, false,
                              asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 0u, 0u);
     }
+#endif
     for (int32_t s = 0; s < pre_b; ++s) {
         asc_sync_notify(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s & kTp8Mask));
     }
@@ -192,6 +220,7 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
             asc_sync_wait(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(nes));
             if (w26_two_rel && ns == kW26RelP1Exp) {
                 wait_intra_block(PIPE_MTE2, 0, 11);
+#ifndef DSV41_W4A8_DIGITS
                 const uint32_t T_p2 = T_tot - kW26RelP1Tiles;
                 const uint32_t tile_bytes = static_cast<uint32_t>(M) * 32u;
                 asc_copy_gm2l1_align(reinterpret_cast<__cbuf__ uint8_t*>(kTp8AllA + kW26RelP1Tiles * 512u),
@@ -202,7 +231,11 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
                                      reinterpret_cast<__gm__ uint8_t*>(moe_mid_sf) + static_cast<uint64_t>(kW26RelP1Tiles) * 32ull,
                                      1u, T_p2 * 32u, 0, 0, false,
                                      asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 0u, 0u);
+#endif
             }
+#ifdef DSV41_W4A8_DIGITS
+            tp8_digit_slot(ns, n0, moe_mid_q, moe_mid_sf);
+#endif
             tp8_load_b_slot(ns, bid, side, n0, tp8_eids, w2_q, w2_sf, routed_l2);
             asc_sync_notify(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(nes));
         }
@@ -225,6 +258,34 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
 
         // Single MN=160 MAD per expert (HALVES W2 MAD count: 64 -> 32 at U=32! 2x 25 KiB L0B <= 64 KiB!)
         {
+#ifdef DSV41_W4A8_DIGITS
+            constexpr unsigned rows = 2*kResM;
+            auto l0c_tile = l0c_full.as_mad_aligned(rows, 160u);
+            if (is_last) {
+                wait_intra_block(PIPE_FIX, 0, 4u);
+                wait_intra_block(PIPE_FIX, 1, 4u);
+            }
+            asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(l0_s));
+            const unsigned k = n_s*64;
+            auto b = l0b_ptr<float4_e2m1x2_t>(160, k, l0_s*32768)[0].as_mad_aligned(160, k);
+            if (s >= 2) {
+                copy_l1_to_l0b(b, l1_ptr<float4_e2m1x2_t, Major::K>(160, k, b_off)[0], 0, 0);
+                copy_l1_to_l0b_mx(b, l1_ptr<int16_t>(160, 5, sfb_off)[0], 0, d_off, k);
+            }
+            const l1_ptr<float4_e2m1x2_t, Major::K> data(16, k, kTp8AllA + es*7680);
+            const l1_ptr<int16_t> scale(16, 3*n_s, kDigitRingSf + es*512);
+            #pragma unroll
+            for (unsigned p = 0; p < 3; ++p) {
+                auto a = l0a_ptr<float4_e2m1x2_t>(16, k, (l0_s + 2*p)*4096)[0].as_mad_aligned(rows, k);
+                copy_l1_to_l0a(a, data[p], 0, 0);
+                copy_l1_to_l0a_mx(a, scale[0], 0, p*n_s, k);
+                asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(l0_s));
+                asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(l0_s));
+                mad(l0c_tile, a, b, rows, 160u, k,
+                    is_last && p == 2 ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::DISABLE,
+                    is_first && p == 0);
+            }
+#else
             auto l0c_tile = l0c_full.as_mad_aligned(static_cast<uint32_t>(M), 160u);
             if (is_last) {
                 wait_intra_block(PIPE_FIX, 0, 4u);
@@ -262,11 +323,16 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
                 mad(l0c_tile, a_t, b_t, static_cast<uint32_t>(M), 160u, 256u,
                     is_last ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::DISABLE, is_first);
             }
+#endif
             asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(l0_s));
             l0_s ^= 1u;
 
             if (is_last) {
+#ifdef DSV41_W4A8_DIGITS
+                copy_l0c_to_ub(ub_w2[0], l0c_tile, rows, 160u, asc_dual_dst_mode::DUAL_DST_SPLIT_N, 0);
+#else
                 copy_l0c_to_ub(ub_w2[0], l0c_tile, static_cast<uint32_t>(M), 160u, asc_dual_dst_mode::DUAL_DST_SPLIT_N, 0);
+#endif
                 set_intra_block(PIPE_FIX, 0, 4u);
                 set_intra_block(PIPE_FIX, 1, 4u);
             }
@@ -285,7 +351,7 @@ __aicore__ __forceinline__ void tp8_run_moe_w2_aic(
     asc_sync_wait(PIPE_FIX, PIPE_M, EVENT_ID7);
 }
 
-#ifdef DSV41_ROUTED_W4A8
+#if defined(DSV41_ROUTED_W4A8) && !defined(DSV41_W4A8_DIGITS)
 // M=6 (U<=36, 162 tiles): data fits in 1-slot kW7SlotMoeMid8 (62,208 B), scales at kW7SlotXFp8+40960 (5,184 B).
 // M=8 (U<=48, 216 tiles): kW7SlotMoeMid8 is 2-slot (128 KiB): data 110,592 B + scales 6,912 B at +114,688 B.
 constexpr uint32_t kTp8MaxMidTiles = 9u * (static_cast<uint32_t>(kResM) * 3u);

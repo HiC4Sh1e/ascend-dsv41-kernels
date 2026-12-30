@@ -508,8 +508,11 @@ class ResidentVerify:
         self.cos = cos = z(2 * m, 64, d=f)
         self.sin = sin = z(2 * m, 64, d=f)
         self.cs = z(2 * m, 64, d=f)
-        self.x = x = z(m, 5120)
-        self.xs = xs = z(2560)
+        # Match kProjectionCopies, kXBytes and kXScaleBytes in ep8_tp8_verify.asc.
+        # The bridge and indexer retain their original contiguous views of replica zero.
+        copies = 4
+        self.x = x = z(copies * 41472)[: m * 5120].view(m, 5120)
+        self.xs = xs = z(copies * 3584)[:2560]
         self.hidden = hidden = z(m, 5120, d=bf)
         self.res = res = z(m, 4, 5120, d=bf)
         self.comb = comb = z(m, 32, d=f)

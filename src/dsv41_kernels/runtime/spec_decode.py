@@ -609,7 +609,9 @@ def try_tp8_sample(
     table, cu = runner.req_states.draft_tokens, batch.cu_num_logits
     stage = None
     if not greedy and step.aux_hidden_states is not None and table.dtype == torch.int64 and cu.dtype == torch.int32:
-        stage = _build_draft_stage(hooks, runner, step.aux_hidden_states)
+        cand = _build_draft_stage(hooks, runner, step.aux_hidden_states)
+        if cand is not None and (cand.max_reqs, cand.max_tokens, cand.pad_slot_id) == (4, 2048, -1) and cand.max_len > 0:
+            stage = cand
     res = run_tp8_verify_and_sample(
         shard,
         batch.idx_mapping,

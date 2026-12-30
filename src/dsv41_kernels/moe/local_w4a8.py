@@ -8,19 +8,19 @@ from .._internal.core_grid import stream_grid
 
 
 def pack_local_w4a8(weight, scale, *, down):
-    """Convert checkpoint E2M1 bytes to K32 tiles and pre-bias E8M0 scales."""
+    """Convert checkpoint E2M1 bytes to K64 tiles, preserving the checkpoint E8M0 scales."""
     n, k, tile = (5120, 320, 160) if down else (640, 5120, 128)
     if weight.ndim != 3 or weight.shape[1:] != (n, k // 2) or scale.shape != (len(weight), n, k // 32):
         raise ValueError("Expected a padded TP8 W4A8 shard")
     if weight.element_size() != 1 or scale.element_size() != 1:
         raise TypeError("Expected byte-packed FP4 weights and E8M0 scales")
     e = len(weight)
-    w = weight.view(torch.uint8).reshape(e, n // tile, tile, k // 32, 16)
+    w = weight.view(torch.uint8).reshape(e, n // tile, tile, k // 64, 32)
     s = scale.view(torch.uint8).reshape(e, n // tile, tile, k // 64, 2)
-    if s.max().item() > 248:
-        raise ValueError("W4A8 scale +6 cannot be represented in E8M0")
+    if s.max().item() == 255:
+        raise ValueError("Invalid E8M0 NaN scale")
     return (w.transpose(2, 3).contiguous().view(e, -1),
-            (s + 6).transpose(2, 3).contiguous().view(e, -1))
+            s.transpose(2, 3).contiguous().view(e, -1))
 
 
 def project(ids, x, w, sw, *, down):

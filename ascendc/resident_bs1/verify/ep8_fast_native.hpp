@@ -436,7 +436,10 @@ __simd_vf__ __forceinline__ void vf_w7_unpack_fp4_to_fp8(
     }
 }
 
-template <bool Routed, int Rows>
+#ifdef DSV41_W4A8_DIGITS
+#include "w4a8_digits.hpp"
+#endif
+template <bool Routed, int Rows, bool Digits = false>
 __simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
     __ubuf__ float* ub_w13, __ubuf__ float* ub_w,
     __ubuf__ uint8_t* ub_q, __ubuf__ int16_t* ub_sf, int32_t M) {
@@ -462,7 +465,17 @@ __simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
         if (m >= M) continue;
         int32_t m1 = (m + 1 < M) ? (m + 1) : m;
         vector_float g0, u0, e0, y0, w0, g1, u1, e1, y1, w1;
-        asc_loadalign(g0, ub_w13 + m * 128); asc_loadalign(u0, ub_w13 + m * 128 + 64);
+        if constexpr (Digits) {
+            vector_float g, u;
+            auto row = ub_w13 + m * 256;
+            asc_loadalign(g0, row); asc_loadalign(u0, row + 64);
+            asc_loadalign(g, row + 128); asc_loadalign(u, row + 192);
+            asc_add(g0, g0, g, m_all); asc_add(u0, u0, u, m_all);
+            asc_mul_scalar(g0, g0, 0.00390625f, m_all);
+            asc_mul_scalar(u0, u0, 0.00390625f, m_all);
+        } else {
+            asc_loadalign(g0, ub_w13 + m * 128); asc_loadalign(u0, ub_w13 + m * 128 + 64);
+        }
         if constexpr (Routed) {
             vector_bfloat16_t bg0;
             asc_float2bfloat16_rn(bg0, g0, m_all, ASC_POSITION_EVEN);
@@ -477,9 +490,21 @@ __simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
         asc_min(u0, u0, v_cmax, m_all); asc_max(u0, u0, v_cmin, m_all);
         asc_exp_sub(e0, v_zero, g0, m_all); asc_add(e0, e0, v_one, m_all);
         asc_div(y0, g0, e0, m_all); asc_mul(y0, y0, u0, m_all);
-        asc_loadalign_brc_elem(w0, ub_w + m); asc_mul(y0, y0, w0, m_all);
+        asc_loadalign_brc_elem(w0, ub_w + m);
+        if constexpr (Digits) asc_mul_scalar(w0, w0, 0.00390625f, m_all);
+        asc_mul(y0, y0, w0, m_all);
 
-        asc_loadalign(g1, ub_w13 + m1 * 128); asc_loadalign(u1, ub_w13 + m1 * 128 + 64);
+        if constexpr (Digits) {
+            vector_float g, u;
+            auto row = ub_w13 + m1 * 256;
+            asc_loadalign(g1, row); asc_loadalign(u1, row + 64);
+            asc_loadalign(g, row + 128); asc_loadalign(u, row + 192);
+            asc_add(g1, g1, g, m_all); asc_add(u1, u1, u, m_all);
+            asc_mul_scalar(g1, g1, 0.00390625f, m_all);
+            asc_mul_scalar(u1, u1, 0.00390625f, m_all);
+        } else {
+            asc_loadalign(g1, ub_w13 + m1 * 128); asc_loadalign(u1, ub_w13 + m1 * 128 + 64);
+        }
         if constexpr (Routed) {
             vector_bfloat16_t bg1;
             asc_float2bfloat16_rn(bg1, g1, m_all, ASC_POSITION_EVEN);
@@ -494,7 +519,9 @@ __simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
         asc_min(u1, u1, v_cmax, m_all); asc_max(u1, u1, v_cmin, m_all);
         asc_exp_sub(e1, v_zero, g1, m_all); asc_add(e1, e1, v_one, m_all);
         asc_div(y1, g1, e1, m_all); asc_mul(y1, y1, u1, m_all);
-        asc_loadalign_brc_elem(w1, ub_w + m1); asc_mul(y1, y1, w1, m_all);
+        asc_loadalign_brc_elem(w1, ub_w + m1);
+        if constexpr (Digits) asc_mul_scalar(w1, w1, 0.00390625f, m_all);
+        asc_mul(y1, y1, w1, m_all);
 
         vector_bfloat16_t rb0, rb1;
         asc_float2bfloat16_rn(rb0, y0, m_all, ASC_POSITION_EVEN);
@@ -541,6 +568,18 @@ __simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
         vector_uint8_t e01, out_u8, tmp;
         asc_deintlv(e01, tmp, reinterpret_cast<vector_uint8_t&>(f0), reinterpret_cast<vector_uint8_t&>(f1));
         asc_deintlv(out_u8, tmp, e01, e01);
+#ifdef DSV41_W4A8_DIGITS
+        if constexpr (Digits) {
+            digit_pack(out_u8, ub_q + m * 64, 512, 64);
+            vector_uint8_t second;
+            vector_uint32_t idx;
+            vector_int32_t order;
+            asc_arange(order, 16);
+            idx = reinterpret_cast<vector_uint32_t&>(order);
+            asc_gather(reinterpret_cast<vector_uint32_t&>(second), reinterpret_cast<vector_uint32_t&>(out_u8), idx);
+            digit_pack(second, ub_q + m * 64 + 64, 512, 64);
+        } else
+#endif
         if constexpr (Routed)
             asc_storealign(ub_q + m * 64, out_u8, asc_create_mask_b8(PAT_VL128));
         else
@@ -548,6 +587,11 @@ __simd_callee__ __forceinline__ void w7_swiglu_quant_impl(
     }
     vector_uint16_t sf_ev, sf_od;
     asc_deintlv(sf_ev, sf_od, reinterpret_cast<vector_uint16_t&>(v_sf_u32), reinterpret_cast<vector_uint16_t&>(v_sf_u32));
+#ifdef DSV41_W4A8_DIGITS
+    if constexpr (Digits)
+        digit_scales(sf_ev, reinterpret_cast<__ubuf__ uint16_t*>(ub_sf), 16);
+    else
+#endif
     asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(ub_sf), sf_ev, m_b16);
 }
 
@@ -564,6 +608,14 @@ __simd_vf__ __forceinline__ void vf_w7_routed_swiglu(
     static_assert(Rows == 6 || Rows == 8 || Rows == 16);
     w7_swiglu_quant_impl<true, Rows>(ub_w13, ub_w, ub_q, ub_sf, M);
 }
+
+#ifdef DSV41_W4A8_DIGITS
+template<int Rows>
+__simd_vf__ __forceinline__ void vf_w4a8_routed_swiglu_digits(
+    __ubuf__ float* acc, __ubuf__ float* weight, __ubuf__ uint8_t* q, __ubuf__ int16_t* sf, int M) {
+    w7_swiglu_quant_impl<true, Rows, true>(acc, weight, q, sf, M);
+}
+#endif
 
 // Dual-AIV streaming producer: GM (packed FP4) -> UB (80..112 KiB) -> Vector unpack (112..176 KiB) -> L1
 __aicore__ __forceinline__ void w7_aiv_stream_unpack_b(
@@ -623,13 +675,91 @@ __aicore__ __forceinline__ void w7_preload_bf16_gate_b_aic(
                 1u, 327680u, 327680u, gate_l2);
 }
 
-// 100% Native Replicated Local BF16 Router Gate AIC (bid 0..11, BN=32 -> 384 rows locally, ZERO cross-rank barrier!)
+// 100% Native Replicated Local BF16 Router Gate AIC:
+//   kRouterSk2=false (M<=6): 12 AICs (bid 0..11, BN=32, K=5120, 320 KiB/AIC)
+//   kRouterSk2=true  (M>=8): 24 AICs (bid 0..23, BN=32, K=2560, 160 KiB/AIC, 3-burst 512+1024+1024 A load, zero WS13 overlap)
+template <bool kRouterSk2 = false>
 __aicore__ __attribute__((noinline)) void w7_run_bf16_gate_local_aic(
     uint32_t bid, int32_t M, uint32_t E, bool fast_gate, int32_t g_gen, uint64_t local_base,
     __gm__ const uint8_t* w_gate_bf16_nz, __gm__ float* gate_logits,
     uint64_t gate_flags_off, asc_load_l2_cache_mode gate_l2, bool b_preloaded = false) {
     using namespace deep_gemm;
     if ASCEND_IS_AIC {
+    if constexpr (kRouterSk2) {
+        constexpr uint32_t BM = 16, BN = 32, MK = 512, BK = 1024, kL0S = 2;
+        constexpr l1_ptr<bfloat16_t, Major::K> l1a0(BM, MK, 0u);             // [0, 16) KiB
+        constexpr l1_ptr<bfloat16_t, Major::K> l1a1(BM, BK, 16u * 1024u);    // [16, 80) KiB (2 x 32 KiB)
+        constexpr l1_ptr<bfloat16_t, Major::K> l1b(BN, 2560u, 80u * 1024u);  // [80, 240) KiB (160 KiB)
+        static_assert(l1b.offset(1) <= 352u * 1024u);
+        constexpr l0a_ptr<bfloat16_t> l0a(BM, MK);
+        constexpr l0b_ptr<bfloat16_t> l0b(BN, MK);
+        constexpr l0c_ptr<float> l0c(BM, BN);
+
+        const uint32_t n32_cnt = E / 32u;
+        const uint32_t sk      = bid / n32_cnt;
+        const uint32_t n32     = bid - sk * n32_cnt;
+
+        if (!b_preloaded) {
+            res_nz_copy(l1b.ptr<uint8_t>(),
+                        const_cast<__gm__ uint8_t*>(w_gate_bf16_nz) + static_cast<uint64_t>(n32) * 327680ull + static_cast<uint64_t>(sk) * 163840ull,
+                        1u, 163840u, 163840u, gate_l2);
+        }
+        {
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
+            auto b0_pre = l0b[0].as_mad_aligned(BN, MK);
+            auto b1_pre = l0b[1].as_mad_aligned(BN, MK);
+            copy_l1_to_l0b(b0_pre, l1b[0], 0, 0u);
+            copy_l1_to_l0b(b1_pre, l1b[0], 0, MK);
+        }
+        wait_intra_block(PIPE_MTE2, 0, 10);
+
+        const gm_ptr<bfloat16_t, Major::K> gm_a(5120u, static_cast<uintptr_t>(local_base + kW7SlotXBf16));
+        const uint32_t k0 = sk * 2560u;
+        copy_gm_to_l1(l1a0[0], gm_a.index(0, k0),         static_cast<uint32_t>(M), MK);
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        copy_gm_to_l1(l1a1[0], gm_a.index(0, k0 + 512u),  static_cast<uint32_t>(M), BK);
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+        copy_gm_to_l1(l1a1[1], gm_a.index(0, k0 + 1536u), static_cast<uint32_t>(M), BK);
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+
+        auto l0c_tile = l0c.as_mad_aligned(static_cast<uint32_t>(M), BN);
+        set_flags<PIPE_M, PIPE_MTE1, kL0S>();
+        #pragma unroll
+        for (uint32_t step = 0; step < 5u; ++step) {
+            if (step == 0u) asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            if (step == 1u) asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            if (step == 3u) asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+            const uint32_t l0_s = step & 1u;
+            auto a_t = l0a[l0_s].as_mad_aligned(static_cast<uint32_t>(M), MK);
+            auto b_t = l0b[l0_s].as_mad_aligned(BN, MK);
+            asc_sync_wait(PIPE_M, PIPE_MTE1, static_cast<event_t>(l0_s));
+            if (step == 0u)      copy_l1_to_l0a(a_t, l1a0[0], 0, 0u);
+            else if (step == 1u) copy_l1_to_l0a(a_t, l1a1[0], 0, 0u);
+            else if (step == 2u) copy_l1_to_l0a(a_t, l1a1[0], 0, MK);
+            else if (step == 3u) copy_l1_to_l0a(a_t, l1a1[1], 0, 0u);
+            else                 copy_l1_to_l0a(a_t, l1a1[1], 0, MK);
+            if (step >= 2u) copy_l1_to_l0b(b_t, l1b[0], 0, step * MK);
+            asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(l0_s));
+            asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(l0_s));
+            mad(l0c_tile, a_t, b_t, static_cast<uint32_t>(M), BN, MK,
+                (step == 4u) ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP, (step == 0u));
+            asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(l0_s));
+        }
+        copy_l0c_to_gm(gate_logits + static_cast<uint64_t>(sk * E + n32 * BN), l0c_tile,
+                       static_cast<uint32_t>(M), BN, 2ull * static_cast<uint64_t>(E));
+        wait_flags<PIPE_M, PIPE_MTE1, kL0S>();
+        asc_sync_notify(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        asc_sync_wait(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        if (fast_gate) {
+            asc_sync_notify(PIPE_FIX, PIPE_S, EVENT_ID6);
+            asc_sync_wait(PIPE_FIX, PIPE_S, EVENT_ID6);
+            asc_store_dev(reinterpret_cast<__gm__ int32_t*>(local_base + gate_flags_off + bid * 64u), g_gen);
+        } else {
+            pipe_barrier(PIPE_FIX);
+        }
+        return;
+    }
     constexpr uint32_t MK = 512;
     constexpr uint32_t BM = 16, BN = 32, BK = 1024, kL0S = 2;
     static_assert(2u * BM * MK * 2u <= 65536u && 2u * BN * MK * 2u <= 65536u);

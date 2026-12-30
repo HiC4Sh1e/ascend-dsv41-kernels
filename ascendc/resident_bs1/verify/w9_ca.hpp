@@ -25,6 +25,1063 @@ static constexpr uint64_t kUbShiftBody    = (kResM > 6) ? 1024ull : 0ull;
 static constexpr uint64_t kUbShiftSf      = (kResM > 6) ? 1280ull : 0ull;
 } // namespace ca_m
 
+namespace ca_tp8 {
+
+// Direct-UB Slot 58: 64 KiB private arena for Token-Owner TP8 Indexer self-tagged push.
+// Layout inside local_base + kTp8IdxBase:
+//   [0 .. 16383]     : Bank 0 (8 sender slots x 2048 B max; 1 KiB used for ctx<=16K, 2 KiB for >16K)
+//   [16384 .. 32767] : Bank 1 (8 sender slots x 2048 B max)
+//   [32768 + r*64]   : per-consumer-worker epoch counter (r = 0..7, 64B-aligned)
+//   [32768 + 8*64]   : owner push epoch counter (64B-aligned)
+static constexpr uint64_t kTp8IdxBase   = 58ull * 65536ull;
+static constexpr uint64_t kTp8BankBytes = 16384ull;
+static constexpr uint64_t kTp8EpBase    = kTp8IdxBase + 32768ull;
+static constexpr uint64_t kTp8OwnerEp   = kTp8EpBase + 8ull * 64ull;
+
+// Shared UB offsets inside shared_ca (143,520 B, all 256B-aligned):
+static constexpr uint64_t kUbScores  = 0ull;
+static constexpr uint64_t kUbRawIdx  = 32768ull;
+static constexpr uint64_t kUbBitmap  = 65536ull;
+static constexpr uint64_t kUbSorted  = 98304ull;
+static constexpr uint64_t kUbOutI32  = 102400ull;
+static constexpr uint64_t kUbGidx    = 110592ull;
+static constexpr uint64_t kUbPacked  = 126976ull;
+static constexpr uint64_t kUbRx      = 129024ull;
+static constexpr uint64_t kUbZeros   = 131072ull;
+static constexpr uint64_t kUbFlag    = 133120ull;
+
+__aicore__ inline uint16_t ffts_cfg(uint16_t flagId, uint16_t mode) {
+    return static_cast<uint16_t>(0x1u + ((mode & 0x3u) << 4) + ((flagId & 0xfu) << 8));
+}
+
+__aicore__ inline int32_t vis_ratio1(
+    int32_t used, int32_t t_valid, const __gm__ int64_t* pos_gm, int32_t tok) {
+    if (tok >= t_valid) return 0;
+    int32_t p1 = static_cast<int32_t>(pos_gm[tok]) + 1;
+    int32_t u1 = used - t_valid + tok + 1;
+    int32_t v = (p1 < u1) ? p1 : u1;
+    return (v > 0) ? v : 0;
+}
+
+__aicore__ inline int32_t vis_ratio2(
+    int32_t used, int32_t residual, int32_t t_valid, const __gm__ int64_t* pos_gm, int32_t tok) {
+    if (tok >= t_valid) return 0;
+    int32_t u = (used * 2 + residual - t_valid + tok + 1) >> 1;
+    int32_t p = (static_cast<int32_t>(pos_gm[tok]) + 1) >> 1;
+    if (p > used) p = used;
+    if (p < 0) p = 0;
+    int32_t v = (u < p) ? u : p;
+    return (v > 0) ? v : 0;
+}
+
+// =========================================================================
+// 1-Token RoPE + MXFP4 Quantization (replaces M-token vf3/vf7 on owner ranks!)
+// Exact bit-for-bit match to ca1::vf3 / ca2::vf3 / ca3::vf7 for token `tok`.
+// =========================================================================
+__simd_vf__ inline void vf_rope_fp4_1tok(
+    __ubuf__ bfloat16_t* buf_q,
+    __ubuf__ float* buf_sin,
+    __ubuf__ float* buf_cos,
+    __ubuf__ uint8_t* buf_out_q,
+    __ubuf__ uint8_t* buf_out_sf,
+    int32_t tok) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_bool m16_8 = asc_create_mask_b16(PAT_VL8);
+
+    // 1. RoPE on token `tok` dims [64..127] (1 iteration instead of kResM!)
+    vector_int32_t lane; asc_arange(lane, 0);
+    vector_int32_t v_one_i; asc_duplicate_scalar(v_one_i, 1, m32);
+    vector_int32_t v_xor; asc_xor(v_xor, lane, v_one_i, m32);
+    vector_int32_t v_odd; asc_and(v_odd, lane, v_one_i, m32);
+    vector_float v_p1; asc_duplicate_scalar(v_p1, 1.0f, m32);
+    vector_float v_m1; asc_duplicate_scalar(v_m1, -1.0f, m32);
+    vector_int32_t v_z0; asc_duplicate_scalar(v_z0, 0, m32);
+    vector_bool m_odd; asc_ne(m_odd, v_odd, v_z0, m32);
+    vector_float v_sign; asc_select(v_sign, v_p1, v_m1, m_odd);
+
+    int32_t q_off = tok * 128 + 64;
+    int32_t cs_off = tok * 64;
+    vector_float v_bfu, v_f32;
+    asc_loadalign_unpack(*reinterpret_cast<vector_bfloat16_t*>(&v_bfu), buf_q + q_off);
+    asc_bfloat162float(v_f32, *reinterpret_cast<vector_bfloat16_t*>(&v_bfu), m32);
+    vector_int32_t v_swp;
+    asc_gather(v_swp, reinterpret_cast<vector_int32_t&>(v_f32), reinterpret_cast<vector_uint32_t&>(v_xor));
+    vector_float v_rot;
+    asc_mul(v_rot, reinterpret_cast<vector_float&>(v_swp), v_sign, m32);
+    vector_float v_sin, v_cos, v_qc;
+    asc_loadalign(v_sin, buf_sin + cs_off);
+    asc_loadalign(v_cos, buf_cos + cs_off);
+    asc_mul(v_qc, v_f32, v_cos, m32);
+    asc_madd(v_rot, v_sin, v_qc, m32);
+    vector_bfloat16_t v_rq;
+    asc_float2bfloat16_rn(v_rq, v_rot, m32, ASC_POSITION_EVEN);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ uint32_t*>(buf_q + q_off),
+                        *reinterpret_cast<vector_uint32_t*>(&v_rq), m32);
+    asc_mem_bar(VST_VLD);
+
+    // 2. MXFP4 quant on single 2-token pair (pair = tok & ~1) instead of kResM/2 pairs!
+    int32_t pair_off = (tok & ~1) * 128;
+    vector_uint16_t v_7fff; asc_duplicate_scalar(v_7fff, static_cast<uint16_t>(32767), m16);
+    vector_bfloat16_t ve, vo;
+    asc_loadalign_deintlv(ve, vo, buf_q + pair_off);
+    vector_uint16_t& re = reinterpret_cast<vector_uint16_t&>(ve);
+    vector_uint16_t& ro = reinterpret_cast<vector_uint16_t&>(vo);
+    vector_uint16_t ae, ao, amax, dbmax;
+    asc_and(ae, re, v_7fff, m16);
+    asc_and(ao, ro, v_7fff, m16);
+    asc_max(amax, ae, ao, m16);
+    asc_reduce_max_datablock(dbmax, amax, m16);
+
+    vector_uint16_t v_63;  asc_duplicate_scalar(v_63,  static_cast<uint16_t>(63),  m16);
+    vector_uint16_t v_3;   asc_duplicate_scalar(v_3,   static_cast<uint16_t>(3),   m16);
+    vector_uint16_t v_2;   asc_duplicate_scalar(v_2,   static_cast<uint16_t>(2),   m16);
+    vector_uint16_t v_254; asc_duplicate_scalar(v_254, static_cast<uint16_t>(254), m16);
+    vector_uint16_t v_add, v_exp, v_clmp, v_sf, v_inv_e, v_inv_bf;
+    asc_add(v_add, dbmax, v_63, m16);
+    asc_shiftright_scalar(v_exp, v_add, 7, m16);
+    asc_max(v_clmp, v_exp, v_3, m16);
+    asc_sub(v_sf, v_clmp, v_2, m16);
+    asc_sub(v_inv_e, v_254, v_sf, m16);
+    asc_shiftleft_scalar(v_inv_bf, v_inv_e, 7, m16);
+
+    vector_uint16_t ar16, idx16, brc_inv;
+    asc_arange(reinterpret_cast<vector_int16_t&>(ar16), static_cast<int16_t>(0));
+    asc_shiftright_scalar(idx16, ar16, 4, m16);
+    asc_gather(brc_inv, v_inv_bf, idx16);
+    vector_bfloat16_t& r_inv = reinterpret_cast<vector_bfloat16_t&>(brc_inv);
+
+    vector_uint16_t v_1;   asc_duplicate_scalar(v_1,   static_cast<uint16_t>(1),   m16);
+    vector_uint16_t v_0;   asc_duplicate_scalar(v_0,   static_cast<uint16_t>(0),   m16);
+    vector_uint16_t v_31;  asc_duplicate_scalar(v_31,  static_cast<uint16_t>(31),  m16);
+    vector_uint16_t v_252; asc_duplicate_scalar(v_252, static_cast<uint16_t>(252), m16);
+    vector_uint16_t v_8;   asc_duplicate_scalar(v_8,   static_cast<uint16_t>(8),   m16);
+
+    // Even lane quant
+    vector_bfloat16_t se; asc_mul(se, ve, r_inv, m16);
+    vector_uint16_t me; asc_and(me, reinterpret_cast<vector_uint16_t&>(se), v_7fff, m16);
+    vector_bool mgt1, mgt2, mlt3, msgn;
+    vector_uint16_t q1, q2, q3, q4, q5, q6, qe, qo;
+    asc_gt_scalar(mgt1, me, static_cast<uint16_t>(16000), m16); asc_select(q1, v_1, v_0, mgt1);
+    asc_gt_scalar(mgt2, me, static_cast<uint16_t>(16192), m16); asc_select(q2, v_2, q1, mgt2);
+    asc_add(q3, me, v_31, m16); asc_shiftright_scalar(q4, q3, 6, m16); asc_sub(q5, q4, v_252, m16);
+    asc_lt_scalar(mlt3, me, static_cast<uint16_t>(16256), m16); asc_select(q6, q2, q5, mlt3);
+    asc_gt_scalar(msgn, re, static_cast<uint16_t>(32768), m16);
+    asc_or(qe, q6, v_8, m16); asc_select(qe, qe, q6, msgn);
+
+    // Odd lane quant
+    vector_bfloat16_t so; asc_mul(so, vo, r_inv, m16);
+    vector_uint16_t mo; asc_and(mo, reinterpret_cast<vector_uint16_t&>(so), v_7fff, m16);
+    asc_gt_scalar(mgt1, mo, static_cast<uint16_t>(16000), m16); asc_select(q1, v_1, v_0, mgt1);
+    asc_gt_scalar(mgt2, mo, static_cast<uint16_t>(16192), m16); asc_select(q2, v_2, q1, mgt2);
+    asc_add(q3, mo, v_31, m16); asc_shiftright_scalar(q4, q3, 6, m16); asc_sub(q5, q4, v_252, m16);
+    asc_lt_scalar(mlt3, mo, static_cast<uint16_t>(16256), m16); asc_select(q6, q2, q5, mlt3);
+    asc_gt_scalar(msgn, ro, static_cast<uint16_t>(32768), m16);
+    asc_or(qo, q6, v_8, m16); asc_select(qo, qo, q6, msgn);
+
+    vector_uint16_t qo_hi, q_pk;
+    asc_shiftleft_scalar(qo_hi, qo, 4, m16);
+    asc_or(q_pk, qe, qo_hi, m16);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(buf_out_q), q_pk, m16);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(buf_out_sf), v_sf, m16_8);
+    asc_mem_bar(VST_VLD);
+}
+
+// =========================================================================
+// Fast 1 KiB 14-bit Self-Tagged Packing (0x8080, used <= 16384 && vis >= 512)
+// Self-tagged 14-bit encoding: 0x8080 | (id & 0x7F) | ((id & 0x3F80) << 1)
+// =========================================================================
+__simd_vf__ inline void vf_pack_14b_u16(
+    const __ubuf__ int32_t* in_i32, __ubuf__ uint16_t* out_u16) {
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t v_tag; asc_duplicate_scalar(v_tag, static_cast<uint16_t>(0x8080u), m16);
+    vector_uint16_t v_lo;  asc_duplicate_scalar(v_lo,  static_cast<uint16_t>(0x007Fu), m16);
+    vector_uint16_t v_hi;  asc_duplicate_scalar(v_hi,  static_cast<uint16_t>(0x3F80u), m16);
+    #pragma unroll 4
+    for (int32_t j = 0; j < 4; ++j) {
+        vector_int32_t a, b;
+        asc_loadalign(a, const_cast<__ubuf__ int32_t*>(in_i32) + j * 128);
+        asc_loadalign(b, const_cast<__ubuf__ int32_t*>(in_i32) + j * 128 + 64);
+        vector_uint16_t v, unused;
+        asc_deintlv(v, unused, reinterpret_cast<vector_uint16_t&>(a), reinterpret_cast<vector_uint16_t&>(b));
+        vector_uint16_t x, y, c;
+        asc_and(x, v, v_lo, m16);
+        asc_and(y, v, v_hi, m16);
+        asc_shiftleft_scalar(y, y, 1, m16);
+        asc_or(c, x, y, m16);
+        asc_or(c, c, v_tag, m16);
+        asc_storealign(out_u16 + j * 128, c, m16);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_check_ready_14b_u16(
+    const __ubuf__ uint16_t* in_u16, __ubuf__ uint16_t* ub_flag) {
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t acc; asc_duplicate_scalar(acc, static_cast<uint16_t>(0x8080u), m16);
+    #pragma unroll 4
+    for (int32_t j = 0; j < 4; ++j) {
+        vector_uint16_t w; asc_loadalign(w, const_cast<__ubuf__ uint16_t*>(in_u16) + j * 128);
+        asc_and(acc, acc, w, m16);
+    }
+    vector_uint16_t rmin; asc_reduce_min(rmin, acc, m16);
+    asc_storealign_1st(ub_flag, rmin);
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_unpack_14b_u16(
+    const __ubuf__ uint16_t* in_u16, __ubuf__ int32_t* out_i32) {
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint16_t v_lo; asc_duplicate_scalar(v_lo, static_cast<uint16_t>(0x007Fu), m16);
+    vector_uint16_t v_hi; asc_duplicate_scalar(v_hi, static_cast<uint16_t>(0x3F80u), m16);
+    vector_uint16_t v_z;  asc_duplicate_scalar(v_z,  static_cast<uint16_t>(0), m16);
+    #pragma unroll 4
+    for (int32_t j = 0; j < 4; ++j) {
+        vector_uint16_t c, lo, hi, u;
+        asc_loadalign(c, const_cast<__ubuf__ uint16_t*>(in_u16) + j * 128);
+        asc_and(lo, c, v_lo, m16);
+        asc_shiftright_scalar(hi, c, 1, m16);
+        asc_and(hi, hi, v_hi, m16);
+        asc_or(u, lo, hi, m16);
+        vector_uint16_t o0, o1;
+        asc_intlv(o0, o1, u, v_z);
+        asc_storealign(out_i32 + j * 128,      reinterpret_cast<vector_int32_t&>(o0), m32);
+        asc_storealign(out_i32 + j * 128 + 64, reinterpret_cast<vector_int32_t&>(o1), m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// =========================================================================
+// 2 KiB 28-bit Self-Tagged Packing (0x80808080u, ctx > 16384 up to 268M, or vis < 512)
+// =========================================================================
+__simd_vf__ inline void vf_pack_28b_u32(
+    const __ubuf__ int32_t* in_i32, __ubuf__ uint32_t* out_u32) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t v_tag; asc_duplicate_scalar(v_tag, 0x80808080u, m32);
+    vector_uint32_t v_m0;  asc_duplicate_scalar(v_m0,  0x0000007Fu, m32);
+    vector_uint32_t v_m1;  asc_duplicate_scalar(v_m1,  0x00003F80u, m32);
+    vector_uint32_t v_m2;  asc_duplicate_scalar(v_m2,  0x001FC000u, m32);
+    vector_uint32_t v_m3;  asc_duplicate_scalar(v_m3,  0x0FE00000u, m32);
+    #pragma unroll 8
+    for (int32_t j = 0; j < 8; ++j) {
+        vector_int32_t xi; asc_loadalign(xi, const_cast<__ubuf__ int32_t*>(in_i32) + j * 64);
+        vector_uint32_t u = reinterpret_cast<vector_uint32_t&>(xi);
+        vector_uint32_t b0, b1, b2, b3, c;
+        asc_and(b0, u, v_m0, m32);
+        asc_and(b1, u, v_m1, m32); asc_shiftleft_scalar(b1, b1, 1, m32);
+        asc_and(b2, u, v_m2, m32); asc_shiftleft_scalar(b2, b2, 2, m32);
+        asc_and(b3, u, v_m3, m32); asc_shiftleft_scalar(b3, b3, 3, m32);
+        asc_or(c, v_tag, b0, m32);
+        asc_or(c, c, b1, m32);
+        asc_or(c, c, b2, m32);
+        asc_or(c, c, b3, m32);
+        asc_storealign(out_u32 + j * 64, c, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_check_ready_28b_u32(
+    const __ubuf__ uint32_t* in_u32, __ubuf__ int32_t* ub_flag) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t acc; asc_duplicate_scalar(acc, 0x80808080u, m32);
+    #pragma unroll 8
+    for (int32_t j = 0; j < 8; ++j) {
+        vector_uint32_t w; asc_loadalign(w, const_cast<__ubuf__ uint32_t*>(in_u32) + j * 64);
+        asc_and(acc, acc, w, m32);
+    }
+    vector_uint32_t acc_s; asc_shiftright_scalar(acc_s, acc, 1, m32);
+    vector_int32_t rmin; asc_reduce_min(rmin, reinterpret_cast<vector_int32_t&>(acc_s), m32);
+    asc_storealign_1st(ub_flag, rmin);
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_unpack_28b_u32(
+    const __ubuf__ uint32_t* in_u32, __ubuf__ int32_t* out_i32) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t v_m0;   asc_duplicate_scalar(v_m0,   0x0000007Fu, m32);
+    vector_uint32_t v_m1;   asc_duplicate_scalar(v_m1,   0x00003F80u, m32);
+    vector_uint32_t v_m2;   asc_duplicate_scalar(v_m2,   0x001FC000u, m32);
+    vector_uint32_t v_m3;   asc_duplicate_scalar(v_m3,   0x0FE00000u, m32);
+    vector_int32_t  v_sent; asc_duplicate_scalar(v_sent, 0x0FFFFFFF,  m32);
+    vector_int32_t  v_neg1; asc_duplicate_scalar(v_neg1, -1,          m32);
+    #pragma unroll 8
+    for (int32_t j = 0; j < 8; ++j) {
+        vector_uint32_t c; asc_loadalign(c, const_cast<__ubuf__ uint32_t*>(in_u32) + j * 64);
+        vector_uint32_t b0, b1, b2, b3, u;
+        asc_and(b0, c, v_m0, m32);
+        asc_shiftright_scalar(b1, c, 1, m32); asc_and(b1, b1, v_m1, m32);
+        asc_shiftright_scalar(b2, c, 2, m32); asc_and(b2, b2, v_m2, m32);
+        asc_shiftright_scalar(b3, c, 3, m32); asc_and(b3, b3, v_m3, m32);
+        asc_or(u, b0, b1, m32);
+        asc_or(u, u,  b2, m32);
+        asc_or(u, u,  b3, m32);
+        vector_int32_t ui = reinterpret_cast<vector_int32_t&>(u);
+        vector_bool m_neg; asc_eq(m_neg, ui, v_sent, m32);
+        vector_int32_t res; asc_select(res, v_neg1, ui, m_neg);
+        asc_storealign(out_i32 + j * 64, res, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_zero_2048b(__ubuf__ uint32_t* dst) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t z; asc_duplicate_scalar(z, 0u, m32);
+    #pragma unroll 8
+    for (int32_t j = 0; j < 8; ++j) {
+        asc_storealign(dst + j * 64, z, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_zero_u16_range(__ubuf__ uint16_t* dst, int32_t start, int32_t end) {
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t z; asc_duplicate_scalar(z, static_cast<uint16_t>(0), m16);
+    for (int32_t off = start; off < end; off += 128) {
+        asc_storealign(dst + off, z, m16);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_fill_identity_i32(__ubuf__ int32_t* dst, int32_t n_valid, int32_t n_total) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t v_neg1; asc_duplicate_scalar(v_neg1, -1, m32);
+    for (int32_t off = 0; off < n_total; off += 64) {
+        vector_int32_t idx; asc_arange(idx, off);
+        vector_bool m; asc_lt_scalar(m, idx, n_valid, m32);
+        vector_int32_t out; asc_select(out, idx, v_neg1, m);
+        asc_storealign(dst + off, out, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_w_f32_to_bf16(__ubuf__ float* w_f32, __ubuf__ bfloat16_t* w_bf16) {
+    uint32_t rem32 = 32u;
+    vector_bool m32 = asc_update_mask_b32(rem32);
+    vector_float vf; asc_loadalign(vf, w_f32);
+    vector_bfloat16_t vb; asc_float2bfloat16_rn(vb, vf, m32, ASC_POSITION_EVEN);
+    vector_uint16_t vp; asc_pack_to_low(vp, reinterpret_cast<vector_uint32_t&>(vb));
+    uint32_t rem16 = 32u;
+    vector_bool m16 = asc_update_mask_b16(rem16);
+    asc_storealign(w_bf16, reinterpret_cast<vector_bfloat16_t&>(vp), m16);
+    asc_mem_bar(VST_VLD);
+}
+
+template <bool USE_VIS_MASK, bool EMIT_BLK8>
+__simd_vf__ inline void vf_score_128(
+    __ubuf__ bfloat16_t* tile_bf16,
+    __ubuf__ bfloat16_t* w_bf16,
+    int64_t rem_vis,
+    __ubuf__ uint16_t* out_sc,
+    __ubuf__ uint16_t* out_blk) {
+    bfloat16_t zbf = __builtin_bit_cast(bfloat16_t, static_cast<uint16_t>(0));
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t vzero; asc_duplicate_scalar(vzero, zbf, m16);
+    vector_bfloat16_t acc = vzero;
+    #pragma unroll 4
+    for (int32_t h = 0; h < 32; ++h) {
+        vector_bfloat16_t s; asc_loadalign(s, tile_bf16 + h * 128);
+        vector_bfloat16_t r; asc_max_scalar(r, s, zbf, m16);
+        vector_bfloat16_t w; asc_loadalign_brc(w, w_bf16 + h);
+        ca_prim::ca_madd_bfloat16(r, w, acc, m16);
+        acc = r;
+    }
+    vector_bfloat16_t sum; asc_add(sum, acc, vzero, m16);
+    vector_uint16_t& ru = reinterpret_cast<vector_uint16_t&>(sum);
+    vector_uint16_t v_sign; asc_duplicate_scalar(v_sign, static_cast<uint16_t>(0x8000u), m16);
+    vector_uint16_t v_all1; asc_duplicate_scalar(v_all1, static_cast<uint16_t>(0xFFFFu), m16);
+    vector_uint16_t x_pos; asc_xor(x_pos, ru, v_sign, m16);
+    vector_uint16_t x_neg; asc_xor(x_neg, ru, v_all1, m16);
+    vector_bool m_pos; asc_lt(m_pos, ru, v_sign, m16);
+    vector_uint16_t ord; asc_select(ord, x_pos, x_neg, m_pos);
+    if constexpr (USE_VIS_MASK) {
+        if (rem_vis <= 0) {
+            asc_duplicate_scalar(ord, static_cast<uint16_t>(0), m16);
+        } else if (rem_vis < 128) {
+            vector_uint16_t vz; asc_duplicate_scalar(vz, static_cast<uint16_t>(0), m16);
+            vector_uint16_t ar; asc_arange(reinterpret_cast<vector_int16_t&>(ar), static_cast<int16_t>(0));
+            vector_bool mv; asc_lt_scalar(mv, ar, static_cast<int16_t>(rem_vis), m16);
+            asc_select(ord, ord, vz, mv);
+        }
+    }
+    asc_storealign(out_sc, ord, m16);
+    if constexpr (EMIT_BLK8) {
+        vector_uint16_t a0, b0, m0, a1, b1, m1, a2, b2, m2;
+        asc_deintlv(a0, b0, ord, ord); asc_max(m0, a0, b0, m16);
+        asc_deintlv(a1, b1, m0,  m0);  asc_max(m1, a1, b1, m16);
+        asc_deintlv(a2, b2, m1,  m1);  asc_max(m2, a2, b2, m16);
+        asc_storealign(out_blk, m2, m16);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_radix_topk_u16(
+    __ubuf__ uint16_t* ub_scores, int32_t n_256, int16_t k_thresh,
+    __ubuf__ uint16_t* ub_raw_idx, int32_t n_128) {
+    vector_store_unalign sua;
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_bool m8  = asc_create_mask_b8(PAT_ALL);
+    vector_uint16_t vz;   asc_duplicate_scalar(vz,   static_cast<uint16_t>(0),      m16);
+    vector_uint16_t vmax; asc_duplicate_scalar(vmax, static_cast<uint16_t>(0xFFFFu), m16);
+    vector_uint16_t h0 = vz, h1 = vz;
+    for (int32_t i = 0; i < n_256; ++i) {
+        vector_uint16_t s0, s1;
+        asc_loadalign(s0, ub_scores + i * 256);
+        asc_loadalign(s1, ub_scores + i * 256 + 128);
+        vector_uint8_t lo, hi;
+        asc_deintlv(lo, hi, reinterpret_cast<vector_uint8_t&>(s0), reinterpret_cast<vector_uint8_t&>(s1));
+        asc_cumulative_histogram_bin0(h0, hi, m8);
+        asc_cumulative_histogram_bin1(h1, hi, m8);
+    }
+    vector_uint16_t vkt;  asc_duplicate_scalar(vkt, static_cast<uint16_t>(k_thresh), m16);
+    vector_uint16_t ar0;  asc_arange(reinterpret_cast<vector_int16_t&>(ar0), static_cast<int16_t>(0));
+    vector_uint16_t ar1;  asc_arange(reinterpret_cast<vector_int16_t&>(ar1), static_cast<int16_t>(128));
+    vector_bool mb0, mb1;
+    asc_ge(mb0, h0, vkt, m16);
+    asc_ge(mb1, h1, vkt, m16);
+    vector_uint16_t c0, c1, cmin, rhi, vhi;
+    asc_select(c0, ar0, vmax, mb0);
+    asc_select(c1, ar1, vmax, mb1);
+    asc_min(cmin, c0, c1, m16);
+    asc_reduce_min(rhi, cmin, m16);
+    asc_duplicate(vhi, rhi, m16);
+
+    vector_uint16_t l0 = vz, l1 = vz;
+    for (int32_t i = 0; i < n_256; ++i) {
+        vector_uint16_t s0, s1, sh0, sh1, f0, f1;
+        asc_loadalign(s0, ub_scores + i * 256);
+        asc_loadalign(s1, ub_scores + i * 256 + 128);
+        asc_shiftright_scalar(sh0, s0, 8, m16);
+        asc_shiftright_scalar(sh1, s1, 8, m16);
+        vector_bool mlt0, mlt1, mgt0, mgt1;
+        asc_lt(mlt0, sh0, vhi, m16); asc_select(f0, vz, s0, mlt0);
+        asc_lt(mlt1, sh1, vhi, m16); asc_select(f1, vz, s1, mlt1);
+        asc_gt(mgt0, sh0, vhi, m16); asc_select(f0, vmax, f0, mgt0);
+        asc_gt(mgt1, sh1, vhi, m16); asc_select(f1, vmax, f1, mgt1);
+        vector_uint8_t lo, hi;
+        asc_deintlv(lo, hi, reinterpret_cast<vector_uint8_t&>(f0), reinterpret_cast<vector_uint8_t&>(f1));
+        asc_cumulative_histogram_bin0(l0, lo, m8);
+        asc_cumulative_histogram_bin1(l1, lo, m8);
+    }
+    asc_ge(mb0, l0, vkt, m16);
+    asc_ge(mb1, l1, vkt, m16);
+    asc_select(c0, ar0, vmax, mb0);
+    asc_select(c1, ar1, vmax, mb1);
+    asc_min(cmin, c0, c1, m16);
+    vector_uint16_t rlo, vlo, thresh;
+    asc_reduce_min(rlo, cmin, m16);
+    asc_duplicate(vlo, rlo, m16);
+    asc_shiftleft_scalar(thresh, vhi, 8, m16);
+    asc_add(thresh, thresh, vlo, m16);
+
+    ca_prim::ca_squeeze_store_init();
+    for (int32_t i = 0; i < n_128; ++i) {
+        vector_uint16_t idx; asc_arange(reinterpret_cast<vector_int16_t&>(idx), static_cast<int16_t>(i * 128));
+        vector_uint16_t sc;  asc_loadalign(sc, ub_scores + i * 128);
+        vector_bool mgt;     asc_gt(mgt, sc, thresh, m16);
+        vector_uint16_t sq;
+        ca_prim::ca_squeeze_store(ub_raw_idx, sq, sua, idx, mgt);
+    }
+    for (int32_t i = 0; i < n_128; ++i) {
+        vector_uint16_t idx; asc_arange(reinterpret_cast<vector_int16_t&>(idx), static_cast<int16_t>(i * 128));
+        vector_uint16_t sc;  asc_loadalign(sc, ub_scores + i * 128);
+        vector_bool meq;     asc_eq(meq, sc, thresh, m16);
+        vector_uint16_t sq;
+        ca_prim::ca_squeeze_store(ub_raw_idx, sq, sua, idx, meq);
+    }
+    ca_prim::ca_squeeze_store_finalize(ub_raw_idx, sua);
+    asc_mem_bar(VST_VLD);
+}
+
+template <int32_t K>
+__simd_vf__ inline void vf_sort_mask_topk_u16(
+    __ubuf__ uint16_t* ub_bitmap, int32_t n_128,
+    __ubuf__ uint16_t* ub_raw_idx, __ubuf__ uint16_t* ub_sorted) {
+    vector_store_unalign sua;
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t vz;   asc_duplicate_scalar(vz,   static_cast<uint16_t>(0), m16);
+    vector_uint16_t vone; asc_duplicate_scalar(vone, static_cast<uint16_t>(1), m16);
+    for (int32_t i = 0; i < n_128; ++i) {
+        asc_storealign(ub_bitmap + i * 128, vz, m16);
+    }
+    asc_mem_bar(VST_VLD);
+    #pragma unroll
+    for (int32_t j = 0; j < K / 128; ++j) {
+        vector_uint16_t idx; asc_loadalign(idx, ub_raw_idx + j * 128);
+        asc_scatter(ub_bitmap, vone, idx, m16);
+    }
+    asc_mem_bar(VST_VLD);
+    ca_prim::ca_squeeze_store_init();
+    for (int32_t i = 0; i < n_128; ++i) {
+        vector_uint16_t bm;  asc_loadalign(bm, ub_bitmap + i * 128);
+        vector_uint16_t idx; asc_arange(reinterpret_cast<vector_int16_t&>(idx), static_cast<int16_t>(i * 128));
+        vector_bool m;       asc_eq_scalar(m, bm, static_cast<uint16_t>(1), m16);
+        vector_uint16_t sq;
+        ca_prim::ca_squeeze_store(ub_sorted, sq, sua, idx, m);
+    }
+    ca_prim::ca_squeeze_store_finalize(ub_sorted, sua);
+    asc_mem_bar(VST_VLD);
+}
+
+template <int32_t K>
+__simd_vf__ inline void vf_u16_to_i32_add(
+    __ubuf__ uint16_t* ub_u16, __ubuf__ int32_t* ub_i32, int32_t base_off) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t vbase; asc_duplicate_scalar(vbase, base_off, m32);
+    #pragma unroll
+    for (int32_t j = 0; j < K / 64; ++j) {
+        vector_uint32_t vu;
+        asc_loadalign_unpack(*reinterpret_cast<vector_uint16_t*>(&vu), ub_u16 + j * 64);
+        vector_int32_t vi = reinterpret_cast<vector_int32_t&>(vu);
+        if (base_off != 0) {
+            asc_add(vi, vi, vbase, m32);
+        }
+        asc_storealign(ub_i32 + j * 64, vi, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_gather_chunk_top512(
+    __ubuf__ uint16_t* ub_scores, __ubuf__ uint16_t* ub_sorted,
+    __ubuf__ uint16_t* ub_out_sc, __ubuf__ int32_t* ub_out_gidx, int32_t base_off) {
+    vector_bool m16 = asc_create_mask_b16(PAT_ALL);
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    #pragma unroll 4
+    for (int32_t j = 0; j < 4; ++j) {
+        vector_uint16_t idx; asc_loadalign(idx, ub_sorted + j * 128);
+        vector_uint16_t sc;  asc_gather(sc, ub_scores, idx, m16);
+        asc_storealign(ub_out_sc + j * 128, sc, m16);
+    }
+    vector_int32_t vbase; asc_duplicate_scalar(vbase, base_off, m32);
+    #pragma unroll 8
+    for (int32_t j = 0; j < 8; ++j) {
+        vector_uint32_t vu;
+        asc_loadalign_unpack(*reinterpret_cast<vector_uint16_t*>(&vu), ub_sorted + j * 64);
+        vector_int32_t vi = reinterpret_cast<vector_int32_t&>(vu);
+        asc_add(vi, vi, vbase, m32);
+        asc_storealign(ub_out_gidx + j * 64, vi, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+__simd_vf__ inline void vf_gather_i32_512(
+    __ubuf__ int32_t* ub_gidx, __ubuf__ uint16_t* ub_sorted, __ubuf__ int32_t* ub_out_i32) {
+    vector_bool m32 = asc_create_mask_b32(PAT_ALL);
+    #pragma unroll 8
+    for (int32_t j = 0; j < 8; ++j) {
+        vector_uint32_t vu;
+        asc_loadalign_unpack(*reinterpret_cast<vector_uint16_t*>(&vu), ub_sorted + j * 64);
+        vector_int32_t gi;
+        asc_gather(gi, ub_gidx, vu, m32);
+        asc_storealign(ub_out_i32 + j * 64, gi, m32);
+    }
+    asc_mem_bar(VST_VLD);
+}
+
+// =========================================================================
+// Direct-UB Self-Tagged Push (1 KiB 0x8080 for ctx<=16K, 2 KiB 0x80808080u for >16K)
+// =========================================================================
+__aicore__ inline void tp8_owner_push_and_store(
+    __ubuf__ uint8_t* shared_ca,
+    const __gm__ uint64_t* peer_ptrs,
+    uint64_t local_base,
+    int32_t my_rank,
+    const __ubuf__ int32_t* ub_out_i32,
+    __gm__ int32_t* gm_out,
+    __gm__ int32_t* gm_lens,
+    int32_t my_len,
+    bool use_1k) {
+    __ubuf__ uint32_t* ub_packed32 = reinterpret_cast<__ubuf__ uint32_t*>(shared_ca + kUbPacked);
+    __ubuf__ uint16_t* ub_packed16 = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbPacked);
+    if (use_1k) {
+        vf_pack_14b_u16(ub_out_i32, ub_packed16);
+    } else {
+        vf_pack_28b_u32(ub_out_i32, ub_packed32);
+    }
+    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+
+    __gm__ uint64_t* ep_ptr = reinterpret_cast<__gm__ uint64_t*>(local_base + kTp8OwnerEp);
+    uint64_t ep = asc_load_dev(ep_ptr);
+    uint64_t off = kTp8IdxBase + (ep & 1ull) * kTp8BankBytes + static_cast<uint64_t>(my_rank) * 2048ull;
+    uint32_t nbytes = use_1k ? 1024u : 2048u;
+
+    // Push to all 7 remote peers FIRST so HCCS/RoCE flight time overlaps local gm_out write.
+    #pragma unroll 7
+    for (int32_t step = 1; step < 8; ++step) {
+        int32_t peer = (my_rank + step) & 7;
+        uint64_t peer_base = peer_ptrs[peer];
+        ca_prim::ca_copy_ub2gm_align(
+            reinterpret_cast<__gm__ uint32_t*>(peer_base + off),
+            ub_packed32, 1, nbytes, static_cast<uint8_t>(4), 0, 0);
+    }
+    ca_prim::ca_copy_ub2gm_align(
+        gm_out + static_cast<int64_t>(my_rank) * 512,
+        const_cast<__ubuf__ int32_t*>(ub_out_i32), 1, 2048, static_cast<uint8_t>(0), 0, 0);
+    asc_store_dev(gm_lens + my_rank, my_len);
+    asc_sync_pipe(PIPE_MTE3);
+    asc_store_dev(ep_ptr, ep + 1ull);
+}
+
+__aicore__ inline void tp8_recv_slot(
+    __ubuf__ uint8_t* shared_ca,
+    uint64_t local_base,
+    int32_t src,
+    __gm__ int32_t* gm_out,
+    __gm__ int32_t* gm_lens,
+    int32_t src_len,
+    bool use_1k) {
+    __ubuf__ uint32_t* ub_rx32  = reinterpret_cast<__ubuf__ uint32_t*>(shared_ca + kUbRx);
+    __ubuf__ uint16_t* ub_rx16  = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbRx);
+    __ubuf__ uint32_t* ub_zeros = reinterpret_cast<__ubuf__ uint32_t*>(shared_ca + kUbZeros);
+    __ubuf__ int32_t*  ub_flag32 = reinterpret_cast<__ubuf__ int32_t*>(shared_ca + kUbFlag);
+    __ubuf__ uint16_t* ub_flag16 = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbFlag);
+    __ubuf__ int32_t*  ub_out   = reinterpret_cast<__ubuf__ int32_t*>(shared_ca + kUbOutI32);
+
+    vf_zero_2048b(ub_zeros);
+
+    __gm__ uint64_t* ep_ptr = reinterpret_cast<__gm__ uint64_t*>(
+        local_base + kTp8EpBase + static_cast<uint64_t>(src) * 64ull);
+    uint64_t ep = asc_load_dev(ep_ptr);
+    uint64_t off = kTp8IdxBase + (ep & 1ull) * kTp8BankBytes + static_cast<uint64_t>(src) * 2048ull;
+    __gm__ uint32_t* inbox_ptr = reinterpret_cast<__gm__ uint32_t*>(local_base + off);
+
+    if (use_1k) {
+        while (true) {
+            ca_prim::ca_copy_gm2ub_align(ub_rx32, inbox_ptr, 1, 1024, 0, 0, false, static_cast<uint8_t>(5), 0, 0);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            vf_check_ready_14b_u16(ub_rx16, ub_flag16);
+            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+            if (ub_flag16[0] == static_cast<uint16_t>(0x8080u)) break;
+        }
+        vf_unpack_14b_u16(ub_rx16, ub_out);
+    } else {
+        while (true) {
+            ca_prim::ca_copy_gm2ub_align(ub_rx32, inbox_ptr, 1, 2048, 0, 0, false, static_cast<uint8_t>(5), 0, 0);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            vf_check_ready_28b_u32(ub_rx32, ub_flag32);
+            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+            if (ub_flag32[0] == 0x40404040) break;
+        }
+        vf_unpack_28b_u32(ub_rx32, ub_out);
+    }
+
+    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    ca_prim::ca_copy_ub2gm_align(
+        gm_out + static_cast<int64_t>(src) * 512, ub_out, 1, 2048, static_cast<uint8_t>(0), 0, 0);
+    ca_prim::ca_copy_ub2gm_align(
+        inbox_ptr, ub_zeros, 1, use_1k ? 1024u : 2048u, static_cast<uint8_t>(4), 0, 0);
+    asc_store_dev(gm_lens + src, src_len);
+    asc_sync_pipe(PIPE_MTE3);
+    asc_store_dev(ep_ptr, ep + 1ull);
+}
+
+template <int32_t RATIO>
+__aicore__ inline void tp8_recv_worker(
+    __ubuf__ uint8_t* shared_ca,
+    uint64_t local_base,
+    int32_t my_rank,
+    int64_t wid,
+    __gm__ int32_t* gm_out,
+    __gm__ int32_t* gm_lens,
+    int32_t used,
+    int32_t residual,
+    int32_t t_valid,
+    const __gm__ int64_t* pos_gm) {
+    if (wid >= 16 && wid < 16 + ca_m::kM) {
+        int32_t src = static_cast<int32_t>(wid - 16);
+        if (src != my_rank) {
+            int32_t v = (RATIO == 1)
+                ? vis_ratio1(used, t_valid, pos_gm, src)
+                : vis_ratio2(used, residual, t_valid, pos_gm, src);
+            int32_t slen = (v < 512) ? v : 512;
+            bool use_1k = (used <= 16384) && (v >= 512);
+            tp8_recv_slot(shared_ca, local_base, src, gm_out, gm_lens, slen, use_1k);
+        }
+    }
+}
+
+// =========================================================================
+// 1-Token MXFP4 Scoring (ALL 32 AICs + ALL 64 AIVs working on tok = my_rank!)
+// =========================================================================
+template <int32_t K_MODE>
+__aicore__ inline void tp8_score_aic_1tok(
+    int64_t bid,
+    int32_t tok,
+    int32_t n_tiles,
+    int32_t used,
+    __gm__ uint8_t* gm_iq,
+    __gm__ uint8_t* gm_isf,
+    __gm__ uint8_t* gm_k,
+    int64_t k_stride,
+    __gm__ uint8_t* gm_ks,
+    int64_t ks_stride,
+    __gm__ int32_t* gm_table,
+    __cbuf__ fp4x2_e2m1_t* l1_q,
+    __cbuf__ fp8_e8m0_t*   l1_qsf,
+    __cbuf__ fp4x2_e2m1_t* l1_k0,
+    __cbuf__ fp4x2_e2m1_t* l1_k1,
+    __cbuf__ fp4x2_e2m1_t* l1_k2,
+    __cbuf__ fp4x2_e2m1_t* l1_k3,
+    __cbuf__ fp8_e8m0_t*   l1_ks0,
+    __cbuf__ fp8_e8m0_t*   l1_ks1,
+    __cbuf__ fp8_e8m0_t*   l1_ks2,
+    __cbuf__ fp8_e8m0_t*   l1_ks3,
+    __ca__   fp4x2_e2m1_t* l0a,
+    __cb__   fp4x2_e2m1_t* l0b0,
+    __cb__   fp4x2_e2m1_t* l0b1,
+    __cb__   fp4x2_e2m1_t* l0b2,
+    __cb__   fp4x2_e2m1_t* l0b3,
+    __cc__   float*        l0c0,
+    __cc__   float*        l0c1,
+    __cc__   float*        l0c2,
+    __cc__   float*        l0c3,
+    __ubuf__ bfloat16_t*   ub0,
+    __ubuf__ bfloat16_t*   ub1,
+    __ubuf__ bfloat16_t*   ub2,
+    __ubuf__ bfloat16_t*   ub3) {
+    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(32) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+    asc_copy_gm2l1_nd2nz(reinterpret_cast<__cbuf__ uint8_t*>(l1_q),
+                         gm_iq + static_cast<int64_t>(tok) * 2048,
+                         64, 0, 32, 64, 0, false);
+    asc_lock(PIPE_MTE2, 5);
+    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+    asc_copy_gm2l1_dn2nz(reinterpret_cast<__cbuf__ int16_t*>(l1_qsf),
+                         reinterpret_cast<__gm__ int16_t*>(gm_isf + static_cast<int64_t>(tok) * 128),
+                         4, 0, 2, 32, 0, false);
+    asc_unlock(PIPE_MTE2, 5);
+
+    uint64_t l0a_mx = static_cast<uint64_t>(reinterpret_cast<uint64_t>(l0a)) / 16ull;
+    asc_lock(PIPE_MTE1, 10);
+    asc_lock(PIPE_MTE1, 5);
+    asc_copy_l12l0a(l0a, l1_q, 0, 0, 2, 2, 2, 2);
+    asc_copy_l12l0a_mx(l0a_mx, l1_qsf, 0, 0, 2, 2, 2, 2);
+    asc_unlock(PIPE_MTE1, 5);
+    asc_unlock(PIPE_MTE1, 10);
+
+    int64_t iter = 0;
+    const int64_t max_p64 = (K_MODE == 1) ? static_cast<int64_t>((used - 1) / 64) : 0;
+    #pragma unroll 1
+    for (int64_t p = bid; p < static_cast<int64_t>(n_tiles); p += 32) {
+        const int64_t ring = iter & 3;
+        __cbuf__ fp4x2_e2m1_t* cur_l1k  = (ring == 0) ? l1_k0  : ((ring == 1) ? l1_k1  : ((ring == 2) ? l1_k2  : l1_k3));
+        __cbuf__ fp8_e8m0_t*   cur_l1ks = (ring == 0) ? l1_ks0 : ((ring == 1) ? l1_ks1 : ((ring == 2) ? l1_ks2 : l1_ks3));
+        __cb__   fp4x2_e2m1_t* cur_l0b  = (ring == 0) ? l0b0   : ((ring == 1) ? l0b1   : ((ring == 2) ? l0b2   : l0b3));
+        __cc__   float*        cur_l0c  = (ring == 0) ? l0c0   : ((ring == 1) ? l0c1   : ((ring == 2) ? l0c2   : l0c3));
+        const int64_t lk_id  = 1 + ring;
+        const int64_t lks_id = 6 + ring;
+        const int64_t l0b_id = 11 + ring;
+        const int64_t l0c_id = 15 + ring;
+
+        if constexpr (K_MODE == 0) {
+            int64_t phys = static_cast<int64_t>(gm_table[p]);
+            asc_lock(PIPE_MTE2, lk_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_nd2nz(reinterpret_cast<__cbuf__ int8_t*>(cur_l1k),
+                                 reinterpret_cast<__gm__ int8_t*>(gm_k + phys * k_stride),
+                                 64, 0, 128, 64, 0, false);
+            asc_unlock(PIPE_MTE2, lk_id);
+
+            asc_lock(PIPE_MTE2, lks_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_dn2nz(reinterpret_cast<__cbuf__ int16_t*>(cur_l1ks),
+                                 reinterpret_cast<__gm__ int16_t*>(gm_ks + phys * ks_stride),
+                                 4, 0, 2, 128, 0, false);
+            asc_unlock(PIPE_MTE2, lks_id);
+        } else if constexpr (K_MODE == 1) {
+            int64_t idx0 = (p * 2 < max_p64) ? (p * 2) : max_p64;
+            int64_t idx1 = (p * 2 + 1 < max_p64) ? (p * 2 + 1) : max_p64;
+            int64_t phys0 = static_cast<int64_t>(gm_table[idx0]);
+            int64_t phys1 = static_cast<int64_t>(gm_table[idx1]);
+
+            asc_lock(PIPE_MTE2, lk_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_nd2nz(reinterpret_cast<__cbuf__ int8_t*>(cur_l1k),
+                                 reinterpret_cast<__gm__ int8_t*>(gm_k + phys0 * k_stride),
+                                 64, 0, 64, 64, 0, false);
+            asc_unlock(PIPE_MTE2, lk_id);
+
+            asc_lock(PIPE_MTE2, lks_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_dn2nz(reinterpret_cast<__cbuf__ int16_t*>(cur_l1ks),
+                                 reinterpret_cast<__gm__ int16_t*>(gm_ks + phys0 * ks_stride),
+                                 4, 0, 2, 64, 0, false);
+            asc_unlock(PIPE_MTE2, lks_id);
+
+            asc_lock(PIPE_MTE2, lk_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_nd2nz(reinterpret_cast<__cbuf__ int8_t*>(reinterpret_cast<__cbuf__ uint8_t*>(cur_l1k) + 2048),
+                                 reinterpret_cast<__gm__ int8_t*>(gm_k + phys1 * k_stride),
+                                 64, 0, 64, 64, 0, false);
+            asc_unlock(PIPE_MTE2, lk_id);
+
+            asc_lock(PIPE_MTE2, lks_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_dn2nz(reinterpret_cast<__cbuf__ int16_t*>(reinterpret_cast<__cbuf__ uint8_t*>(cur_l1ks) + 256),
+                                 reinterpret_cast<__gm__ int16_t*>(gm_ks + phys1 * ks_stride),
+                                 4, 0, 2, 64, 0, false);
+            asc_unlock(PIPE_MTE2, lks_id);
+        } else {
+            int64_t base_b = p * 8704;
+            asc_lock(PIPE_MTE2, lk_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_nd2nz(reinterpret_cast<__cbuf__ int8_t*>(cur_l1k),
+                                 reinterpret_cast<__gm__ int8_t*>(gm_k + base_b),
+                                 64, 0, 128, 64, 0, false);
+            asc_unlock(PIPE_MTE2, lk_id);
+
+            asc_lock(PIPE_MTE2, lks_id);
+            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
+            asc_copy_gm2l1_dn2nz(reinterpret_cast<__cbuf__ int16_t*>(cur_l1ks),
+                                 reinterpret_cast<__gm__ int16_t*>(gm_k + base_b + 8192),
+                                 4, 0, 2, 128, 0, false);
+            asc_unlock(PIPE_MTE2, lks_id);
+        }
+
+        uint64_t l0b_mx = static_cast<uint64_t>(reinterpret_cast<uint64_t>(cur_l0b)) / 16ull;
+        asc_lock(PIPE_MTE1, l0b_id);
+        asc_lock(PIPE_MTE1, lk_id);
+        asc_lock(PIPE_MTE1, lks_id);
+        asc_copy_l12l0b(cur_l0b, cur_l1k, 0, 0, 8, 2, 8, 8);
+        asc_copy_l12l0b_mx(l0b_mx, cur_l1ks, 0, 0, 8, 2, 2, 2);
+        asc_unlock(PIPE_MTE1, lks_id);
+        asc_unlock(PIPE_MTE1, lk_id);
+        asc_unlock(PIPE_MTE1, l0b_id);
+
+        asc_lock(PIPE_M, l0c_id);
+        asc_lock(PIPE_M, 10);
+        asc_lock(PIPE_M, l0b_id);
+        asc_mmad_mx(cur_l0c, l0a, cur_l0b, 32, 128, 128, 0, true, false, true);
+        asc_unlock(PIPE_M, l0b_id);
+        asc_unlock(PIPE_M, 10);
+        asc_unlock(PIPE_M, l0c_id);
+
+        const bool target_sub = static_cast<bool>(iter & 1);
+        const int64_t ub_slot = (iter >> 1) & 3;
+        __ubuf__ bfloat16_t* cur_ub = (ub_slot == 0) ? ub0 : ((ub_slot == 1) ? ub1 : ((ub_slot == 2) ? ub2 : ub3));
+        const int64_t aic_flag = (target_sub ? 18 : 2) + ub_slot;
+
+        asc_sync_intra_wait(PIPE_FIX, aic_flag);
+        asc_lock(PIPE_FIX, l0c_id);
+        asc_set_l0c2gm_nz2nd(1, 0, 0);
+        ca_prim::asc_copy_l0c2ub(cur_ub, cur_l0c, 128, 32, 128, 32, 0, target_sub,
+                                 0, 0, QuantMode_t::F322BF16, 0, false, true,
+                                 0, 0, false, 0, false, false, false, false);
+        asc_unlock(PIPE_FIX, l0c_id);
+        asc_sync_intra_arrive(PIPE_FIX, aic_flag);
+        iter += 1;
+    }
+
+    asc_sync_intra_wait(PIPE_FIX, 2);
+    asc_sync_intra_wait(PIPE_FIX, 18);
+    asc_sync_intra_wait(PIPE_FIX, 3);
+    asc_sync_intra_wait(PIPE_FIX, 19);
+    asc_sync_intra_wait(PIPE_FIX, 4);
+    asc_sync_intra_wait(PIPE_FIX, 20);
+    asc_sync_intra_wait(PIPE_FIX, 5);
+    asc_sync_intra_wait(PIPE_FIX, 21);
+}
+
+template <bool USE_VIS_MASK, bool EMIT_BLK8>
+__aicore__ inline void tp8_score_aiv_1tok(
+    __ubuf__ uint8_t* shared_ca,
+    int64_t bid,
+    int64_t sub,
+    int32_t tok,
+    int32_t n_tiles,
+    int32_t vis,
+    __gm__ float* gm_iw,
+    __gm__ uint16_t* gm_scores_row0,
+    __gm__ uint16_t* gm_blk_row0) {
+    asc_sync_intra_arrive(PIPE_V, 5);
+    asc_sync_intra_arrive(PIPE_V, 4);
+    asc_sync_intra_arrive(PIPE_V, 3);
+    asc_sync_intra_arrive(PIPE_V, 2);
+
+    if (bid + sub * 32 < static_cast<int64_t>(n_tiles)) {
+        __ubuf__ float*      ub_wf  = reinterpret_cast<__ubuf__ float*>(shared_ca + 32768);
+        __ubuf__ bfloat16_t* ub_wb  = reinterpret_cast<__ubuf__ bfloat16_t*>(shared_ca + 32896);
+        asc_lock(PIPE_MTE2, 0);
+        ca_prim::ca_copy_gm2ub_align(ub_wf, gm_iw + static_cast<int64_t>(tok) * 32, 1, 128, 0, 0, false, static_cast<uint8_t>(0), 0, 0);
+        asc_unlock(PIPE_MTE2, 0);
+        asc_lock(PIPE_V, 0);
+        vf_w_f32_to_bf16(ub_wf, ub_wb);
+        asc_unlock(PIPE_V, 0);
+
+        int64_t aiv_iter = 0;
+        #pragma unroll 1
+        for (int64_t p = bid + sub * 32; p < static_cast<int64_t>(n_tiles); p += 64) {
+            const int64_t slot = aiv_iter & 3;
+            const int64_t aiv_flag = 2 + slot;
+            const int64_t sc_id  = 1 + slot;
+            const int64_t blk_id = 5 + slot;
+            __ubuf__ bfloat16_t* cur_tile = reinterpret_cast<__ubuf__ bfloat16_t*>(shared_ca + static_cast<uint64_t>(slot) * 8192ull);
+            __ubuf__ uint16_t*   cur_sc   = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + 33024ull + static_cast<uint64_t>(slot) * 256ull);
+            __ubuf__ uint16_t*   cur_blk  = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + 34048ull + static_cast<uint64_t>(slot) * 256ull);
+
+            int64_t rem_vis = static_cast<int64_t>(vis) - p * 128;
+            asc_sync_intra_wait(PIPE_V, aiv_flag);
+            asc_lock(PIPE_V, sc_id);
+            if constexpr (EMIT_BLK8) { asc_lock(PIPE_V, blk_id); }
+            vf_score_128<USE_VIS_MASK, EMIT_BLK8>(cur_tile, ub_wb, rem_vis, cur_sc, cur_blk);
+            if constexpr (EMIT_BLK8) { asc_unlock(PIPE_V, blk_id); }
+            asc_unlock(PIPE_V, sc_id);
+            asc_sync_intra_arrive(PIPE_V, aiv_flag);
+
+            asc_lock(PIPE_MTE3, sc_id);
+            ca_prim::ca_copy_ub2gm_align(gm_scores_row0 + p * 128, cur_sc, 1, 256, static_cast<uint8_t>(0), 0, 0);
+            asc_unlock(PIPE_MTE3, sc_id);
+            if constexpr (EMIT_BLK8) {
+                asc_lock(PIPE_MTE3, blk_id);
+                ca_prim::ca_copy_ub2gm_align(gm_blk_row0 + p * 16, cur_blk, 1, 32, static_cast<uint8_t>(0), 0, 0);
+                asc_unlock(PIPE_MTE3, blk_id);
+            }
+            aiv_iter += 1;
+        }
+    }
+}
+
+template <int32_t RATIO, bool EMIT_CAND>
+__aicore__ inline void tp8_select_and_exchange(
+    __ubuf__ uint8_t* shared_ca,
+    const __gm__ uint64_t* peer_ptrs,
+    uint64_t local_base,
+    int32_t my_rank,
+    int64_t wid,
+    int32_t used,
+    int32_t residual,
+    int32_t t_valid,
+    const __gm__ int64_t* pos_gm,
+    __gm__ uint16_t* gm_scores,
+    int64_t scores_stride,
+    __gm__ uint16_t* gm_bscores,
+    __gm__ int32_t* gm_out,
+    __gm__ int32_t* gm_lens,
+    __gm__ int32_t* gm_cand_out,
+    __gm__ int32_t* gm_cand_lens) {
+    const int32_t n_tiles = (used + 127) / 128;
+    const int32_t n_total = n_tiles * 128;
+    const int32_t vis = (RATIO == 1)
+        ? vis_ratio1(used, t_valid, pos_gm, my_rank)
+        : vis_ratio2(used, residual, t_valid, pos_gm, my_rank);
+
+    __ubuf__ uint16_t* ub_sc   = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbScores);
+    __ubuf__ uint16_t* ub_raw  = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbRawIdx);
+    __ubuf__ uint16_t* ub_bm   = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbBitmap);
+    __ubuf__ uint16_t* ub_sort = reinterpret_cast<__ubuf__ uint16_t*>(shared_ca + kUbSorted);
+    __ubuf__ int32_t*  ub_out  = reinterpret_cast<__ubuf__ int32_t*>(shared_ca + kUbOutI32);
+    __ubuf__ int32_t*  ub_gidx = reinterpret_cast<__ubuf__ int32_t*>(shared_ca + kUbGidx);
+
+    const bool multi_chunk = (vis > 512) && (n_total > 16384);
+    const int32_t n_chunks = multi_chunk ? ((n_total + 16383) / 16384) : 1;
+
+    if (multi_chunk) {
+        if (wid < static_cast<int64_t>(n_chunks)) {
+            int32_t c = static_cast<int32_t>(wid);
+            int32_t start = c * 16384;
+            int32_t len = n_total - start;
+            if (len > 16384) len = 16384;
+            int32_t len_pad = (len + 255) & ~255;
+            if (len_pad < 512) len_pad = 512;
+
+            ca_prim::ca_copy_gm2ub_align(ub_sc, gm_scores + start, 1, static_cast<uint32_t>(len * 2),
+                                         0, 0, false, static_cast<uint8_t>(0), 0, 0);
+            asc_sync();
+            if (len_pad > len) {
+                vf_zero_u16_range(ub_sc, len, len_pad);
+                asc_sync();
+            }
+            vf_radix_topk_u16(ub_sc, len_pad / 256, static_cast<int16_t>(len_pad - 511), ub_raw, len_pad / 128);
+            vf_sort_mask_topk_u16<512>(ub_bm, len_pad / 128, ub_raw, ub_sort);
+            vf_gather_chunk_top512(ub_sc, ub_sort, ub_raw, ub_out, start);
+            asc_sync();
+            __gm__ uint16_t* row1 = gm_scores + scores_stride;
+            __gm__ int32_t*  row2 = reinterpret_cast<__gm__ int32_t*>(gm_scores + scores_stride * 2);
+            ca_prim::ca_copy_ub2gm_align(row1 + static_cast<int64_t>(c) * 512, ub_raw, 1, 1024, static_cast<uint8_t>(0), 0, 0);
+            ca_prim::ca_copy_ub2gm_align(row2 + static_cast<int64_t>(c) * 512, ub_out, 1, 2048, static_cast<uint8_t>(0), 0, 0);
+        }
+        asc_sync();
+        ffts_cross_core_sync(PIPE_MTE3, ffts_cfg(6, 0));
+        asc_sync_block_wait(PIPE_MTE2, 6);
+    }
+
+    if (wid == 0) {
+        int32_t my_len = 512;
+        if (vis <= 512) {
+            vf_fill_identity_i32(ub_out, vis, 512);
+            my_len = vis;
+        } else if (!multi_chunk) {
+            int32_t n_pad = (n_total + 255) & ~255;
+            if (n_pad < 512) n_pad = 512;
+            ca_prim::ca_copy_gm2ub_align(ub_sc, gm_scores, 1, static_cast<uint32_t>(n_total * 2),
+                                         0, 0, false, static_cast<uint8_t>(0), 0, 0);
+            asc_sync();
+            if (n_pad > n_total) {
+                vf_zero_u16_range(ub_sc, n_total, n_pad);
+                asc_sync();
+            }
+            vf_radix_topk_u16(ub_sc, n_pad / 256, static_cast<int16_t>(n_pad - 511), ub_raw, n_pad / 128);
+            vf_sort_mask_topk_u16<512>(ub_bm, n_pad / 128, ub_raw, ub_sort);
+            vf_u16_to_i32_add<512>(ub_sort, ub_out, 0);
+        } else {
+            int32_t m_cand = n_chunks * 512;
+            __gm__ uint16_t* row1 = gm_scores + scores_stride;
+            __gm__ int32_t*  row2 = reinterpret_cast<__gm__ int32_t*>(gm_scores + scores_stride * 2);
+            ca_prim::ca_copy_gm2ub_align(ub_sc, row1, 1, static_cast<uint32_t>(m_cand * 2),
+                                         0, 0, false, static_cast<uint8_t>(0), 0, 0);
+            ca_prim::ca_copy_gm2ub_align(ub_gidx, row2, 1, static_cast<uint32_t>(m_cand * 4),
+                                         0, 0, false, static_cast<uint8_t>(0), 0, 0);
+            asc_sync();
+            vf_radix_topk_u16(ub_sc, m_cand / 256, static_cast<int16_t>(m_cand - 511), ub_raw, m_cand / 128);
+            vf_sort_mask_topk_u16<512>(ub_bm, m_cand / 128, ub_raw, ub_sort);
+            vf_gather_i32_512(ub_gidx, ub_sort, ub_out);
+        }
+        bool use_1k = (used <= 16384) && (vis >= 512);
+        tp8_owner_push_and_store(shared_ca, peer_ptrs, local_base, my_rank, ub_out, gm_out, gm_lens, my_len, use_1k);
+    } else if constexpr (EMIT_CAND) {
+        if (wid == 8) {
+            int32_t n_cand_blocks = (vis + 7) / 8;
+            int32_t clen = (n_cand_blocks <= 2048) ? n_cand_blocks : 2048;
+            if (n_cand_blocks <= 2048) {
+                vf_fill_identity_i32(ub_out, n_cand_blocks, 2048);
+            } else {
+                int32_t n_blk = n_tiles * 16;
+                int32_t n_blk_pad = (n_blk + 255) & ~255;
+                if (n_blk_pad < 2048) n_blk_pad = 2048;
+                ca_prim::ca_copy_gm2ub_align(ub_sc, gm_bscores, 1, static_cast<uint32_t>(n_blk * 2),
+                                             0, 0, false, static_cast<uint8_t>(0), 0, 0);
+                asc_sync();
+                if (n_blk_pad > n_blk) {
+                    vf_zero_u16_range(ub_sc, n_blk, n_blk_pad);
+                    asc_sync();
+                }
+                if ((vis & 7) != 0) {
+                    ub_sc[vis >> 3] = static_cast<uint16_t>(0xFFFFu);
+                    asc_sync();
+                }
+                vf_radix_topk_u16(ub_sc, n_blk_pad / 256, static_cast<int16_t>(n_blk_pad - 2047), ub_raw, n_blk_pad / 128);
+                vf_sort_mask_topk_u16<2048>(ub_bm, n_blk_pad / 128, ub_raw, ub_sort);
+                vf_u16_to_i32_add<2048>(ub_sort, ub_out, 0);
+            }
+            asc_sync();
+            ca_prim::ca_copy_ub2gm_align(
+                gm_cand_out + static_cast<int64_t>(my_rank) * 2048,
+                ub_out, 1, 8192, static_cast<uint8_t>(0), 0, 0);
+            asc_store_dev(gm_cand_lens + my_rank, clen);
+            asc_sync_pipe(PIPE_MTE3);
+        }
+    }
+    tp8_recv_worker<RATIO>(shared_ca, local_base, my_rank, wid, gm_out, gm_lens, used, residual, t_valid, pos_gm);
+}
+
+} // namespace ca_tp8
+
+
 namespace ca1 {
 
 
@@ -5950,7 +7007,7 @@ __simt_vf__ __launch_bounds__(512) inline void dsv41_w9_ca_1_v1_kernel_vf56(__ub
     buf3004[t3087] = t3112;
 }
 
-__aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm1_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm2_arg, KernelArgTensor_uint8_t_3d_Device_sss_sss gm3_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm27_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm28_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm4_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm5_arg, KernelArgTensor_float_2d_Device_ss_ss gm29_arg, KernelArgTensor_float_2d_Device_ss_ss gm30_arg, KernelArgTensor_int64_t_1d_Device_s_s gm31_arg, KernelArgTensor_uint8_t_2d_Device_ds_ss gm32_arg, KernelArgTensor_float_3d_Device_sss_sss gm6_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm7_arg, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm8_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm53_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm54_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm33_arg, int64_t arg59, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm9_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm10_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm11_arg, KernelArgTensor_bfloat16_t_2d_nz4d_Device_ss_ss_ssss_ssss gm12_arg, KernelArgTensor_float_2d_Device_ss_ss gm13_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm14_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm15_arg, KernelArgTensor_float_2d_Device_ss_ss gm34_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm16_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm17_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm35_arg, KernelArgTensor_float_2d_Device_ss_ss gm36_arg, KernelArgTensor_float_2d_Device_ss_ss gm37_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm18_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm55_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm56_arg, KernelArgTensor_uint32_t_1d_Device_s_s gm57_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm38_arg, KernelArgTensor_int64_t_1d_Device_s_s gm39_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm40_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm41_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm42_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm43_arg, int64_t arg60, int64_t arg61, int64_t arg62, int64_t arg63, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm19_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm20_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm21_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm44_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm22_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm23_arg, KernelArgTensor_int32_t_2d_Device_sd_ds gm24_arg, KernelArgTensor_int64_t_1d_Device_s_s gm45_arg, KernelArgTensor_int32_t_1d_Device_s_s gm25_arg, KernelArgTensor_int32_t_1d_Device_s_s gm26_arg, KernelArgTensor_int32_t_1d_Device_s_s gm58_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm46_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm47_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm48_arg, KernelArgTensor_int32_t_1d_Device_s_s gm49_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm50_arg, KernelArgTensor_int32_t_1d_Device_s_s gm51_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm52_arg, int64_t arg64, float arg65, float arg66, float arg67, float arg68)
+__aicore__ inline void run(__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm1_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm2_arg, KernelArgTensor_uint8_t_3d_Device_sss_sss gm3_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm27_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm28_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm4_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm5_arg, KernelArgTensor_float_2d_Device_ss_ss gm29_arg, KernelArgTensor_float_2d_Device_ss_ss gm30_arg, KernelArgTensor_int64_t_1d_Device_s_s gm31_arg, KernelArgTensor_uint8_t_2d_Device_ds_ss gm32_arg, KernelArgTensor_float_3d_Device_sss_sss gm6_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm7_arg, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm8_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm53_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm54_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm33_arg, int64_t arg59, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm9_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm10_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm11_arg, KernelArgTensor_bfloat16_t_2d_nz4d_Device_ss_ss_ssss_ssss gm12_arg, KernelArgTensor_float_2d_Device_ss_ss gm13_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm14_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm15_arg, KernelArgTensor_float_2d_Device_ss_ss gm34_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm16_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm17_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm35_arg, KernelArgTensor_float_2d_Device_ss_ss gm36_arg, KernelArgTensor_float_2d_Device_ss_ss gm37_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm18_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm55_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm56_arg, KernelArgTensor_uint32_t_1d_Device_s_s gm57_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm38_arg, KernelArgTensor_int64_t_1d_Device_s_s gm39_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm40_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm41_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm42_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm43_arg, int64_t arg60, int64_t arg61, int64_t arg62, int64_t arg63, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm19_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm20_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm21_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm44_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm22_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm23_arg, KernelArgTensor_int32_t_2d_Device_sd_ds gm24_arg, KernelArgTensor_int64_t_1d_Device_s_s gm45_arg, KernelArgTensor_int32_t_1d_Device_s_s gm25_arg, KernelArgTensor_int32_t_1d_Device_s_s gm26_arg, KernelArgTensor_int32_t_1d_Device_s_s gm58_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm46_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm47_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm48_arg, KernelArgTensor_int32_t_1d_Device_s_s gm49_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm50_arg, KernelArgTensor_int32_t_1d_Device_s_s gm51_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm52_arg, int64_t arg64, float arg65, float arg66, float arg67, float arg68)
 {
     __gm__ fp8_e4m3fn_t* gm0 = gm0_arg.ptr;
     __gm__ uint8_t* gm1 = gm1_arg.ptr;
@@ -6674,191 +7731,18 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         asc_sync_block_wait(PIPE_S, 1);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(2, 2));
         int32_t ld3564 = gm26[0];
-        int32_t ld3565 = gm25[1];
-        int32_t t3566 = (int32_t)((uint32_t)ld3564 + (uint32_t)127);
-        int32_t t3567 = t3566 % 128;
-        bool cmp3568 = t3567 != 0;
-        bool cmp3569 = t3567 < 0;
-        bool t3570 = cmp3568 & cmp3569;
-        int32_t t3571 = t3566 / 128;
-        int32_t t3572 = (int32_t)(uint8_t)t3570;
-        int32_t t3573 = (int32_t)((uint32_t)t3571 - (uint32_t)t3572);
-        int32_t t3574 = (int32_t)arg64;
-        bool cmp3575 = ld3564 > 4096;
-        int32_t t3576 = (int32_t)(uint8_t)cmp3575;
-        bool cmp3577 = t3576 == 1;
-        int32_t ifr3578;
-        int32_t ifr3579;
-        if (cmp3577) {
-            int32_t t3580 = (int32_t)((uint32_t)t3573 * (uint32_t)t3574);
-            int32_t t3581 = t3580 % 8;
-            bool cmp3582 = t3581 != 0;
-            bool cmp3583 = t3581 < 0;
-            bool t3584 = cmp3582 & cmp3583;
-            int32_t t3585 = t3580 / 8;
-            int32_t t3586 = (int32_t)(uint8_t)t3584;
-            int32_t t3587 = (int32_t)((uint32_t)t3585 - (uint32_t)t3586);
-            int32_t t3588 = (int32_t)((uint32_t)t3574 + (uint32_t)1);
-            int32_t t3589 = (int32_t)((uint32_t)t3573 * (uint32_t)t3588);
-            int32_t t3590 = t3589 % 8;
-            bool cmp3591 = t3590 != 0;
-            bool cmp3592 = t3590 < 0;
-            bool t3593 = cmp3591 & cmp3592;
-            int32_t t3594 = t3589 / 8;
-            int32_t t3595 = (int32_t)(uint8_t)t3593;
-            int32_t t3596 = (int32_t)((uint32_t)t3594 - (uint32_t)t3595);
-            ifr3578 = t3587;
-            ifr3579 = t3596;
-        } else {
-            ifr3578 = 0;
-            ifr3579 = t3573;
-        }
-        bool cmp3597 = ld3564 > 512;
-        if (cmp3597) {
-            int64_t t3598 = s3300 % ca_m::kQliPerPair;
-            int64_t t3599 = s3300 / ca_m::kQliPerPair;
-            int64_t t3600 = (int64_t)((uint64_t)t3599 * (uint64_t)2);
-            int64_t t3601 = (t3600 < ca_m::kQliClamp ? t3600 : ca_m::kQliClamp);
-            bool cmp3602 = s3300 < ca_m::kQliActive32k;
-            int64_t t3603 = (int64_t)ld3565;
-            bool cmp3604 = t3601 < t3603;
-            bool sel3605 = cmp3602 ? cmp3604 : false;
-            if (sel3605) {
-                int64_t t3606 = (int64_t)((uint64_t)t3601 * (uint64_t)32);
-                __cbuf__ uint8_t* view_root3607 = reinterpret_cast<__cbuf__ uint8_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3143) + 0);
-                int64_t t3608 = (int64_t)((uint64_t)t3606 / (uint64_t)8);
-                int64_t t3609 = (int64_t)((uint64_t)t3608 * (uint64_t)512);
-                int64_t t3610 = t3609;
-                set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(64) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                asc_copy_gm2l1_nd2nz(view_root3607 + 0, gm14 + t3610, 64, 0, 64, 64, 0, false);
-                __cbuf__ fp8_e8m0_t* view_root3611 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3142) + 0);
-                int64_t t3612 = (int64_t)((uint64_t)t3601 * (uint64_t)1024);
-                int64_t t3613 = (int64_t)((uint64_t)t3612 / (uint64_t)8);
-                int64_t t3614 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t3613);
-                __gm__ fp8_e8m0_t* root3615 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t3614);
-                asc_lock(PIPE_MTE2, 5);
-                set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root3611 + 0), (__gm__ int16_t*)(root3615 + 0), 4, 0, 2, 64, 0, false);
-                asc_unlock(PIPE_MTE2, 5);
-                __ca__ fp4x2_e2m1_t* view_root3616 = reinterpret_cast<__ca__ fp4x2_e2m1_t*>(reinterpret_cast<__ca__ uint8_t*>(buf3125) + 0);
-                __cbuf__ fp4x2_e2m1_t* view_root3617 = reinterpret_cast<__cbuf__ fp4x2_e2m1_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf3143) + 0);
-                uint64_t selected_root3618 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(view_root3616)) / 16;
-                asc_lock(PIPE_MTE1, 10);
-                asc_lock(PIPE_MTE1, 5);
-                asc_copy_l12l0a(view_root3616 + (0) / 2, view_root3617 + (0) / 2, 0, 0, 4, 2, 4, 4);
-                asc_copy_l12l0a_mx(selected_root3618, (__cbuf__ fp8_e8m0_t*)(view_root3611 + 0), 0, 0, 4, 2, 2, 2);
-                asc_unlock(PIPE_MTE1, 5);
-                asc_unlock(PIPE_MTE1, 10);
-                int64_t t3619 = (int64_t)ifr3578;
-                int64_t t3620 = (int64_t)((uint64_t)t3619 + (uint64_t)t3598);
-                int64_t t3621 = (int64_t)ifr3579;
-                int64_t iter3622 = 0;
-                #pragma unroll 1
-                for (int64_t i3623 = t3620; i3623 < t3621; i3623 = (int64_t)((uint64_t)i3623 + (uint64_t)ca_m::kQliPerPair)) {
-                    int64_t t3624 = i3623;
-                    int32_t ld3625 = gm24[t3624];
-                    int64_t t3626 = (int64_t)ld3625;
-                    int64_t dim3627 = gm22_arg.stride[0];
-                    int64_t t3628 = (int64_t)((uint64_t)t3626 * (uint64_t)dim3627);
-                    bool cmp3629 = iter3622 == 2;
-                    int64_t sel3630 = cmp3629 ? reinterpret_cast<uint64_t>(buf3141) : reinterpret_cast<uint64_t>(buf3140);
-                    bool cmp3631 = iter3622 == 1;
-                    int64_t sel3632 = cmp3631 ? reinterpret_cast<uint64_t>(buf3139) : sel3630;
-                    bool cmp3633 = iter3622 == 0;
-                    int64_t sel3634 = cmp3633 ? reinterpret_cast<uint64_t>(buf3138) : sel3632;
-                    int64_t sel3635 = cmp3629 ? 3 : 4;
-                    int64_t sel3636 = cmp3631 ? 2 : sel3635;
-                    int64_t sel3637 = cmp3633 ? 1 : sel3636;
-                    int64_t t3638 = iter3622 + 1;
-                    int64_t t3639 = (int64_t)((uint64_t)t3638 % (uint64_t)4);
-                    __cbuf__ fp4x2_e2m1_t* selected_root3640 = (__cbuf__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel3634);
-                    int64_t t3641 = (int64_t)((uint64_t)t3628 * (uint64_t)2);
-                    asc_lock(PIPE_MTE2, sel3637);
-                    __gm__ fp4x2_e2m1_t* view_root3642 = reinterpret_cast<__gm__ fp4x2_e2m1_t*>(reinterpret_cast<__gm__ uint8_t*>(gm22) + 0);
-                    int64_t t3643 = t3641;
-                    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                    asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(selected_root3640 + (0) / 2), (__gm__ int8_t*)(view_root3642 + (t3643) / 2), 64, 0, 128, 64, 0, false);
-                    asc_unlock(PIPE_MTE2, sel3637);
-                    int64_t sel3644 = cmp3629 ? reinterpret_cast<uint64_t>(buf3137) : reinterpret_cast<uint64_t>(buf3136);
-                    int64_t sel3645 = cmp3631 ? reinterpret_cast<uint64_t>(buf3135) : sel3644;
-                    int64_t sel3646 = cmp3633 ? reinterpret_cast<uint64_t>(buf3134) : sel3645;
-                    int64_t sel3647 = cmp3629 ? 8 : 9;
-                    int64_t sel3648 = cmp3631 ? 7 : sel3647;
-                    int64_t sel3649 = cmp3633 ? 6 : sel3648;
-                    __cbuf__ fp8_e8m0_t* selected_root3650 = (__cbuf__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(sel3646);
-                    int64_t t3651 = (int64_t)((uint64_t)t3628 * (uint64_t)8);
-                    int64_t t3652 = (int64_t)((uint64_t)t3651 / (uint64_t)8);
-                    int64_t t3653 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm23) + (uint64_t)t3652);
-                    __gm__ fp8_e8m0_t* root3654 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t3653);
-                    asc_lock(PIPE_MTE2, sel3649);
-                    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                    asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(selected_root3650 + 0), (__gm__ int16_t*)(root3654 + 0), 4, 0, 2, 128, 0, false);
-                    asc_unlock(PIPE_MTE2, sel3649);
-                    int64_t sel3655 = cmp3629 ? reinterpret_cast<uint64_t>(buf3133) : reinterpret_cast<uint64_t>(buf3132);
-                    int64_t sel3656 = cmp3631 ? reinterpret_cast<uint64_t>(buf3131) : sel3655;
-                    int64_t sel3657 = cmp3633 ? reinterpret_cast<uint64_t>(buf3130) : sel3656;
-                    int64_t sel3658 = cmp3629 ? 13 : 14;
-                    int64_t sel3659 = cmp3631 ? 12 : sel3658;
-                    int64_t sel3660 = cmp3633 ? 11 : sel3659;
-                    __cb__ fp4x2_e2m1_t* selected_root3661 = (__cb__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel3657);
-                    uint64_t selected_root3662 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(selected_root3661)) / 16;
-                    asc_lock(PIPE_MTE1, sel3660);
-                    asc_lock(PIPE_MTE1, sel3637);
-                    asc_lock(PIPE_MTE1, sel3649);
-                    asc_copy_l12l0b(selected_root3661 + (0) / 2, selected_root3640 + (0) / 2, 0, 0, 8, 2, 8, 8);
-                    asc_copy_l12l0b_mx(selected_root3662, (__cbuf__ fp8_e8m0_t*)(selected_root3650 + 0), 0, 0, 8, 2, 2, 2);
-                    asc_unlock(PIPE_MTE1, sel3649);
-                    asc_unlock(PIPE_MTE1, sel3637);
-                    asc_unlock(PIPE_MTE1, sel3660);
-                    int64_t sel3663 = cmp3629 ? reinterpret_cast<uint64_t>(buf3129) : reinterpret_cast<uint64_t>(buf3128);
-                    int64_t sel3664 = cmp3631 ? reinterpret_cast<uint64_t>(buf3127) : sel3663;
-                    int64_t sel3665 = cmp3633 ? reinterpret_cast<uint64_t>(buf3126) : sel3664;
-                    int64_t sel3666 = cmp3629 ? 17 : 18;
-                    int64_t sel3667 = cmp3631 ? 16 : sel3666;
-                    int64_t sel3668 = cmp3633 ? 15 : sel3667;
-                    __cc__ float* selected_root3669 = (__cc__ float*)(uintptr_t)(uint64_t)(sel3665);
-                    asc_lock(PIPE_M, sel3668);
-                    asc_lock(PIPE_M, 10);
-                    asc_lock(PIPE_M, sel3660);
-                    asc_mmad_mx(selected_root3669 + 0, view_root3616, selected_root3661, 64, 128, 128, 0, true, false, true);
-                    asc_unlock(PIPE_M, sel3660);
-                    asc_unlock(PIPE_M, 10);
-                    asc_unlock(PIPE_M, sel3668);
-                    int64_t sel3670 = cmp3629 ? reinterpret_cast<uint64_t>(buf3117) : reinterpret_cast<uint64_t>(buf3118);
-                    int64_t sel3671 = cmp3631 ? reinterpret_cast<uint64_t>(buf3116) : sel3670;
-                    int64_t sel3672 = cmp3633 ? reinterpret_cast<uint64_t>(buf3115) : sel3671;
-                    int64_t sel3673 = cmp3629 ? 95 : 96;
-                    int64_t sel3674 = cmp3631 ? 94 : sel3673;
-                    int64_t sel3675 = cmp3633 ? 93 : sel3674;
-                    __ubuf__ bfloat16_t* selected_root3676 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel3672);
-                    bool cmp3677 = sel3675 == 94;
-                    int64_t sel3678 = cmp3677 ? 3 : 2;
-                    bool cmp3679 = sel3675 == 95;
-                    int64_t sel3680 = cmp3679 ? 4 : sel3678;
-                    bool cmp3681 = sel3675 == 96;
-                    int64_t sel3682 = cmp3681 ? 5 : sel3680;
-                    asc_sync_intra_wait(PIPE_FIX, sel3682);
-                    int64_t t3683 = sel3682 + 16;
-                    asc_sync_intra_wait(PIPE_FIX, t3683);
-                    asc_lock(PIPE_FIX, sel3668);
-                    asc_set_l0c2gm_nz2nd(1, 0, 0);
-                    ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root3676 + 0, selected_root3669, 128, 32, 128, 64, 0, static_cast<bool>(0), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                    asc_set_l0c2gm_nz2nd(1, 0, 0);
-                    ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root3676 + 0, selected_root3669 + 512, 128, 32, 128, 64, 0, static_cast<bool>(1), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                    asc_unlock(PIPE_FIX, sel3668);
-                    asc_sync_intra_arrive(PIPE_FIX, sel3682);
-                    asc_sync_intra_arrive(PIPE_FIX, t3683);
-                    iter3622 = t3639;
-                }
-                asc_sync_intra_wait(PIPE_FIX, 2);
-                asc_sync_intra_wait(PIPE_FIX, 18);
-                asc_sync_intra_wait(PIPE_FIX, 3);
-                asc_sync_intra_wait(PIPE_FIX, 19);
-                asc_sync_intra_wait(PIPE_FIX, 4);
-                asc_sync_intra_wait(PIPE_FIX, 20);
-                asc_sync_intra_wait(PIPE_FIX, 5);
-                asc_sync_intra_wait(PIPE_FIX, 21);
-            }
+        if (ld3564 > 512 && my_rank < kResM) {
+            int32_t n_tiles = (ld3564 + 127) / 128;
+            ca_tp8::tp8_score_aic_1tok<0>(
+                s3300, my_rank, n_tiles, ld3564,
+                gm14, gm15, gm22, gm22_arg.stride[0], gm23, gm23_arg.stride[0], gm24,
+                buf3143, buf3142,
+                buf3138, buf3139, buf3141, buf3140,
+                buf3134, buf3135, buf3137, buf3136,
+                buf3125,
+                buf3130, buf3131, buf3133, buf3132,
+                buf3126, buf3127, buf3129, buf3128,
+                buf3115, buf3116, buf3117, buf3118);
         }
         asc_sync();
         asc_sync_intra_wait(PIPE_FIX, 0);
@@ -6994,21 +7878,30 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         if (cmp3688) {
             asc_sync_intra_wait(PIPE_V, 0);
-            dsv41_w9_ca_1_v1_kernel_vf3((__ubuf__ bfloat16_t*)buf3182, (__ubuf__ float*)buf3185, (__ubuf__ float*)buf3184, (__ubuf__ uint8_t*)buf3204, (__ubuf__ uint8_t*)buf3205, (__ubuf__ uint8_t*)buf3206);
-            asc_sync_intra_arrive(PIPE_V, 0);
-            asc_sync();
-            int64_t t3743 = (int64_t)((uint64_t)s3684 * (uint64_t)512);
-            int64_t t3744 = (int64_t)((uint64_t)t3743 / (uint64_t)8);
-            int64_t t3745 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm14) + (uint64_t)t3744);
-            __gm__ uint8_t* root3746 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t3745);
-            __ubuf__ uint8_t* view_root3747 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3204) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root3746 + 0, (__ubuf__ uint8_t*)view_root3747 + 0, kResM, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
-            int64_t t3748 = (int64_t)((uint64_t)s3684 * (uint64_t)32);
-            int64_t t3749 = (int64_t)((uint64_t)t3748 / (uint64_t)8);
-            int64_t t3750 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t3749);
-            __gm__ uint8_t* root3751 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t3750);
-            __ubuf__ uint8_t* view_root3752 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3206) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root3751 + 0, (__ubuf__ uint8_t*)view_root3752 + 0, kResM, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
+            if (my_rank < kResM) {
+                ca_tp8::vf_rope_fp4_1tok(
+                    (__ubuf__ bfloat16_t*)buf3182, (__ubuf__ float*)buf3185, (__ubuf__ float*)buf3184,
+                    (__ubuf__ uint8_t*)buf3204, (__ubuf__ uint8_t*)buf3205, my_rank);
+                asc_sync_intra_arrive(PIPE_V, 0);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
+                ca_prim::ca_copy_ub2gm_align(
+                    gm14 + static_cast<int64_t>(my_rank) * 2048 + s3684 * 64,
+                    (__ubuf__ uint8_t*)buf3204 + (my_rank & 1) * 64,
+                    1, 64, static_cast<uint8_t>(0), 0, 0);
+                uint32_t sf_u32 = reinterpret_cast<__ubuf__ uint32_t*>(buf3205)[my_rank & 1];
+                reinterpret_cast<__ubuf__ uint32_t*>(buf3206)[0] = sf_u32;
+                asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID1);
+                asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID1);
+                ca_prim::ca_copy_ub2gm_align(
+                    gm15 + static_cast<int64_t>(my_rank) * 128 + s3684 * 4,
+                    (__ubuf__ uint8_t*)buf3206,
+                    1, 4, static_cast<uint8_t>(0), 0, 0);
+            } else {
+                asc_sync_intra_arrive(PIPE_V, 0);
+            }
         }
         asc_set_ctrl(static_cast<uint64_t>(s3686));
         asc_sync();
@@ -7160,2171 +8053,56 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         asc_sync_block_wait(PIPE_S, 2);
         int32_t ld3831 = gm26[0];
         int32_t ld3832 = gm25[1];
-        int32_t t3833 = (int32_t)((uint32_t)ld3831 + (uint32_t)127);
-        int32_t t3834 = t3833 % 128;
-        bool cmp3835 = t3834 != 0;
-        bool cmp3836 = t3834 < 0;
-        bool t3837 = cmp3835 & cmp3836;
-        int32_t t3838 = t3833 / 128;
-        int32_t t3839 = (int32_t)(uint8_t)t3837;
-        int32_t t3840 = (int32_t)((uint32_t)t3838 - (uint32_t)t3839);
-        int32_t t3841 = (int32_t)arg64;
-        bool cmp3842 = ld3831 > 4096;
-        int32_t t3843 = (int32_t)(uint8_t)cmp3842;
-        bool cmp3844 = t3843 == 1;
-        int32_t ifr3845;
-        int32_t ifr3846;
-        if (cmp3844) {
-            int32_t t3847 = (int32_t)((uint32_t)t3840 * (uint32_t)t3841);
-            int32_t t3848 = t3847 % 8;
-            bool cmp3849 = t3848 != 0;
-            bool cmp3850 = t3848 < 0;
-            bool t3851 = cmp3849 & cmp3850;
-            int32_t t3852 = t3847 / 8;
-            int32_t t3853 = (int32_t)(uint8_t)t3851;
-            int32_t t3854 = (int32_t)((uint32_t)t3852 - (uint32_t)t3853);
-            int32_t t3855 = (int32_t)((uint32_t)t3841 + (uint32_t)1);
-            int32_t t3856 = (int32_t)((uint32_t)t3840 * (uint32_t)t3855);
-            int32_t t3857 = t3856 % 8;
-            bool cmp3858 = t3857 != 0;
-            bool cmp3859 = t3857 < 0;
-            bool t3860 = cmp3858 & cmp3859;
-            int32_t t3861 = t3856 / 8;
-            int32_t t3862 = (int32_t)(uint8_t)t3860;
-            int32_t t3863 = (int32_t)((uint32_t)t3861 - (uint32_t)t3862);
-            ifr3845 = t3854;
-            ifr3846 = t3863;
-        } else {
-            ifr3845 = 0;
-            ifr3846 = t3840;
-        }
-        bool cmp3864 = ld3831 > 512;
-        if (cmp3864) {
-            int64_t t3865 = s3684 % ca_m::kQliPerPair;
-            int64_t t3866 = s3684 / ca_m::kQliPerPair;
-            int64_t t3867 = (int64_t)((uint64_t)t3866 * (uint64_t)2);
-            int64_t t3868 = (t3867 < ca_m::kQliClamp ? t3867 : ca_m::kQliClamp);
-            int64_t t3869 = (int64_t)((uint64_t)t3868 + (uint64_t)s3685);
-            bool cmp3870 = s3684 < ca_m::kQliActive32k;
-            int64_t t3871 = (int64_t)ld3832;
-            bool cmp3872 = t3868 < t3871;
-            bool sel3873 = cmp3870 ? cmp3872 : false;
-            if (sel3873) {
-                asc_sync_intra_arrive(PIPE_V, 5);
-                asc_sync_intra_arrive(PIPE_V, 4);
-                asc_sync_intra_arrive(PIPE_V, 3);
-                asc_sync_intra_arrive(PIPE_V, 2);
-                bool cmp3874 = t3869 < t3871;
-                int32_t ifr3875;
-                if (cmp3874) {
-                    int32_t t3876 = (int32_t)((uint32_t)ld3831 - (uint32_t)ld3832);
-                    int32_t t3877 = (int32_t)t3869;
-                    int32_t t3878 = (int32_t)((uint32_t)t3876 + (uint32_t)t3877);
-                    int32_t t3879 = (int32_t)((uint32_t)t3878 + (uint32_t)1);
-                    int64_t t3880 = t3869;
-                    int64_t ld3881 = gm45[t3880];
-                    int32_t t3882 = (int32_t)ld3881;
-                    int32_t t3883 = (int32_t)((uint32_t)t3882 + (uint32_t)1);
-                    int32_t t3884 = (t3883 < t3879 ? t3883 : t3879);
-                    int32_t t3885 = (t3884 > 0 ? t3884 : 0);
-                    int32_t t3886 = (t3885 > 0 ? t3885 : 0);
-                    ifr3875 = t3886;
-                } else {
-                    ifr3875 = 0;
-                }
-                int64_t t3887 = (int64_t)((uint64_t)t3869 * (uint64_t)128);
-                asc_lock(PIPE_MTE2, 0);
-                {
-                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf3229 + 0), (__gm__ float*)((__gm__ uint8_t*)gm34 + t3887), 1, 128, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                }
-                asc_unlock(PIPE_MTE2, 0);
+        const int64_t wid = s3684 * 2 + s3685;
+        if (ld3831 <= 512) {
+            if (wid < ca_m::kM) {
+                int32_t vis = ca_tp8::vis_ratio1(ld3831, ld3832, gm45, static_cast<int32_t>(wid));
                 asc_lock(PIPE_V, 0);
-                dsv41_w9_ca_1_v1_kernel_vf9((__ubuf__ float*)buf3229, (__ubuf__ bfloat16_t*)buf3230);
+                dsv41_w9_ca_1_v1_kernel_vf11(vis, (__ubuf__ int32_t*)buf3239, (__ubuf__ int32_t*)buf3240);
                 asc_unlock(PIPE_V, 0);
-                int64_t t3888 = (int64_t)ifr3845;
-                int64_t t3889 = (int64_t)((uint64_t)t3888 + (uint64_t)t3865);
-                int64_t t3890 = (int64_t)ifr3846;
-                int64_t iter3891 = 0;
-                #pragma unroll 1
-                for (int64_t i3892 = t3889; i3892 < t3890; i3892 = (int64_t)((uint64_t)i3892 + (uint64_t)ca_m::kQliPerPair)) {
-                    bool cmp3893 = iter3891 == 2;
-                    bool cmp3894 = iter3891 == 1;
-                    bool cmp3895 = iter3891 == 0;
-                    int64_t sel3896 = cmp3893 ? 3 : 4;
-                    int64_t sel3897 = cmp3894 ? 2 : sel3896;
-                    int64_t sel3898 = cmp3895 ? 1 : sel3897;
-                    int64_t t3899 = iter3891 + 1;
-                    int64_t t3900 = (int64_t)((uint64_t)t3899 % (uint64_t)4);
-                    int64_t sel3901 = cmp3893 ? reinterpret_cast<uint64_t>(buf3227) : reinterpret_cast<uint64_t>(buf3228);
-                    int64_t sel3902 = cmp3894 ? reinterpret_cast<uint64_t>(buf3226) : sel3901;
-                    int64_t sel3903 = cmp3895 ? reinterpret_cast<uint64_t>(buf3225) : sel3902;
-                    int64_t sel3904 = cmp3893 ? 95 : 96;
-                    int64_t sel3905 = cmp3894 ? 94 : sel3904;
-                    int64_t sel3906 = cmp3895 ? 93 : sel3905;
-                    bool cmp3907 = sel3906 == 94;
-                    int64_t sel3908 = cmp3907 ? 3 : 2;
-                    bool cmp3909 = sel3906 == 95;
-                    int64_t sel3910 = cmp3909 ? 4 : sel3908;
-                    bool cmp3911 = sel3906 == 96;
-                    int64_t sel3912 = cmp3911 ? 5 : sel3910;
-                    __ubuf__ bfloat16_t* selected_root3913 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel3903);
-                    int64_t sel3914 = cmp3893 ? reinterpret_cast<uint64_t>(buf3233) : reinterpret_cast<uint64_t>(buf3234);
-                    int64_t sel3915 = cmp3894 ? reinterpret_cast<uint64_t>(buf3232) : sel3914;
-                    int64_t sel3916 = cmp3895 ? reinterpret_cast<uint64_t>(buf3231) : sel3915;
-                    __ubuf__ uint16_t* selected_root3917 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel3916);
-                    int64_t sel3918 = cmp3893 ? reinterpret_cast<uint64_t>(buf3237) : reinterpret_cast<uint64_t>(buf3238);
-                    int64_t sel3919 = cmp3894 ? reinterpret_cast<uint64_t>(buf3236) : sel3918;
-                    int64_t sel3920 = cmp3895 ? reinterpret_cast<uint64_t>(buf3235) : sel3919;
-                    __ubuf__ uint16_t* selected_root3921 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel3920);
-                    int64_t sel3922 = cmp3893 ? 7 : 8;
-                    int64_t sel3923 = cmp3894 ? 6 : sel3922;
-                    int64_t sel3924 = cmp3895 ? 5 : sel3923;
-                    int64_t t3925 = (int64_t)((uint64_t)i3892 * (uint64_t)128);
-                    int64_t t3926 = (int64_t)ifr3875;
-                    int64_t t3927 = (int64_t)((uint64_t)t3926 - (uint64_t)t3925);
-                    bool cmp3928 = t3927 <= 0;
-                    asc_sync_intra_wait(PIPE_V, sel3912);
-                    asc_lock(PIPE_V, sel3898);
-                    asc_lock(PIPE_V, sel3924);
-                    dsv41_w9_ca_1_v1_kernel_vf10((__ubuf__ bfloat16_t*)selected_root3913, (__ubuf__ bfloat16_t*)buf3230, t3927, cmp3928, (__ubuf__ uint16_t*)selected_root3917, (__ubuf__ uint16_t*)selected_root3921);
-                    asc_unlock(PIPE_V, sel3924);
-                    asc_unlock(PIPE_V, sel3898);
-                    asc_sync_intra_arrive(PIPE_V, sel3912);
-                    int64_t t3929 = (int64_t)((uint64_t)i3892 - (uint64_t)t3888);
-                    bool cmp3930 = t3869 >= t3867;
-                    if (cmp3930) {
-                        int64_t t3931 = (int64_t)((uint64_t)t3929 * (uint64_t)128);
-                        int64_t dim3932 = gm46_arg.stride[0];
-                        int64_t t3933 = (int64_t)((uint64_t)t3869 * (uint64_t)dim3932);
-                        int64_t t3934 = (int64_t)((uint64_t)t3933 + (uint64_t)t3931);
-                        int64_t t3935 = (int64_t)((uint64_t)t3934 * (uint64_t)16);
-                        int64_t t3936 = (int64_t)((uint64_t)t3935 / (uint64_t)8);
-                        int64_t t3937 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm46) + (uint64_t)t3936);
-                        __gm__ uint16_t* root3938 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3937);
-                        __ubuf__ uint16_t* selected_root3939 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel3916);
-                        asc_lock(PIPE_MTE3, sel3898);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root3938 + 0, (__ubuf__ uint16_t*)selected_root3939 + 0, 1, 256, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        asc_unlock(PIPE_MTE3, sel3898);
-                        int64_t t3940 = (int64_t)((uint64_t)t3929 * (uint64_t)16);
-                        int64_t dim3941 = gm47_arg.stride[0];
-                        int64_t t3942 = (int64_t)((uint64_t)t3869 * (uint64_t)dim3941);
-                        int64_t t3943 = (int64_t)((uint64_t)t3942 + (uint64_t)t3940);
-                        int64_t t3944 = (int64_t)((uint64_t)t3943 * (uint64_t)16);
-                        int64_t t3945 = (int64_t)((uint64_t)t3944 / (uint64_t)8);
-                        int64_t t3946 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm47) + (uint64_t)t3945);
-                        __gm__ uint16_t* root3947 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3946);
-                        __ubuf__ uint16_t* selected_root3948 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel3920);
-                        asc_lock(PIPE_MTE3, sel3924);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root3947 + 0, (__ubuf__ uint16_t*)selected_root3948 + 0, 1, 32, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        asc_unlock(PIPE_MTE3, sel3924);
-                    }
-                    iter3891 = t3900;
-                }
+                asc_lock(PIPE_MTE3, 0);
+                ca_prim::ca_copy_ub2gm_align(gm48 + wid * 512, (__ubuf__ int32_t*)buf3239, 1, 2048, static_cast<uint8_t>(0), 0, 0);
+                asc_unlock(PIPE_MTE3, 0);
+                ca_prim::ca_copy_ub2gm_align(gm49 + wid, (__ubuf__ int32_t*)buf3240, 1, 4, static_cast<uint8_t>(0), 0, 0);
+            } else if (wid < 2 * ca_m::kM) {
+                int32_t tok = static_cast<int32_t>(wid - ca_m::kM);
+                int32_t vis = ca_tp8::vis_ratio1(ld3831, ld3832, gm45, tok);
+                int32_t n_blk = (vis + 7) / 8;
+                asc_lock(PIPE_V, 2);
+                dsv41_w9_ca_1_v1_kernel_vf12(n_blk, (__ubuf__ int32_t*)buf3241, (__ubuf__ int32_t*)buf3242);
+                asc_unlock(PIPE_V, 2);
+                asc_lock(PIPE_MTE3, 2);
+                ca_prim::ca_copy_ub2gm_align(gm50 + static_cast<int64_t>(tok) * 2048, (__ubuf__ int32_t*)buf3241, 1, 8192, static_cast<uint8_t>(0), 0, 0);
+                asc_unlock(PIPE_MTE3, 2);
+                ca_prim::ca_copy_ub2gm_align(gm51 + tok, (__ubuf__ int32_t*)buf3242, 1, 4, static_cast<uint8_t>(0), 0, 0);
             }
+        } else if (my_rank < kResM) {
+            int32_t n_tiles = (ld3831 + 127) / 128;
+            int32_t vis = ca_tp8::vis_ratio1(ld3831, ld3832, gm45, my_rank);
+            ca_tp8::tp8_score_aiv_1tok<true, true>(
+                shared_ca, s3684, s3685, my_rank, n_tiles, vis,
+                gm34, gm46, gm47);
             ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(5, 0));
             asc_sync_block_wait(PIPE_MTE2, 5);
-        }
-        asc_sync();
-        int32_t ld3949 = gm26[0];
-        int32_t ld3950 = gm25[1];
-        int32_t t3951 = (int32_t)((uint32_t)ld3949 + (uint32_t)127);
-        int32_t t3952 = t3951 % 128;
-        bool cmp3953 = t3952 != 0;
-        bool cmp3954 = t3952 < 0;
-        bool t3955 = cmp3953 & cmp3954;
-        int32_t t3956 = t3951 / 128;
-        int32_t t3957 = (int32_t)(uint8_t)t3955;
-        int32_t t3958 = (int32_t)((uint32_t)t3956 - (uint32_t)t3957);
-        bool cmp3959 = ld3949 > 4096;
-        int32_t t3960 = (int32_t)(uint8_t)cmp3959;
-        bool cmp3961 = ld3949 <= 512;
-        if (cmp3961) {
-            if (cmp3761) {
-                int64_t t3962 = (int64_t)ld3950;
-                bool cmp3963 = t3760 < t3962;
-                int32_t ifr3964;
-                if (cmp3963) {
-                    int32_t t3965 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                    int32_t t3966 = (int32_t)t3760;
-                    int32_t t3967 = (int32_t)((uint32_t)t3965 + (uint32_t)t3966);
-                    int32_t t3968 = (int32_t)((uint32_t)t3967 + (uint32_t)1);
-                    int64_t t3969 = t3760;
-                    int64_t ld3970 = gm45[t3969];
-                    int32_t t3971 = (int32_t)ld3970;
-                    int32_t t3972 = (int32_t)((uint32_t)t3971 + (uint32_t)1);
-                    int32_t t3973 = (t3972 < t3968 ? t3972 : t3968);
-                    int32_t t3974 = (t3973 > 0 ? t3973 : 0);
-                    ifr3964 = t3974;
-                } else {
-                    ifr3964 = 0;
-                }
-                asc_lock(PIPE_V, 0);
-                dsv41_w9_ca_1_v1_kernel_vf11(ifr3964, (__ubuf__ int32_t*)buf3239, (__ubuf__ int32_t*)buf3240);
-                asc_unlock(PIPE_V, 0);
-                int64_t t3975 = (int64_t)((uint64_t)t3760 * (uint64_t)16384);
-                int64_t t3976 = (int64_t)((uint64_t)t3975 / (uint64_t)8);
-                int64_t t3977 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm48) + (uint64_t)t3976);
-                __gm__ int32_t* root3978 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3977);
-                __ubuf__ int32_t* view_root3979 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3239) + 0);
-                asc_lock(PIPE_MTE3, 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3978 + 0, (__ubuf__ int32_t*)view_root3979 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                asc_unlock(PIPE_MTE3, 0);
-                int64_t t3980 = (int64_t)((uint64_t)t3760 * (uint64_t)32);
-                int64_t t3981 = (int64_t)((uint64_t)t3980 / (uint64_t)8);
-                int64_t t3982 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm49) + (uint64_t)t3981);
-                __gm__ int32_t* root3983 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3982);
-                __ubuf__ int32_t* view_root3984 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3240) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3983 + 0, (__ubuf__ int32_t*)view_root3984 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-            } else {
-                bool cmp3985 = t3760 < 2 * ca_m::kM;
-                if (cmp3985) {
-                    int64_t t3986 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
-                    int64_t t3987 = (int64_t)ld3950;
-                    bool cmp3988 = t3986 < t3987;
-                    int32_t ifr3989;
-                    if (cmp3988) {
-                        int64_t t3990 = t3986;
-                        int64_t ld3991 = gm45[t3990];
-                        int32_t t3992 = (int32_t)ld3991;
-                        int32_t t3993 = (int32_t)((uint32_t)t3992 + (uint32_t)1);
-                        int32_t t3994 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                        int32_t t3995 = (int32_t)t3986;
-                        int32_t t3996 = (int32_t)((uint32_t)t3994 + (uint32_t)t3995);
-                        int32_t t3997 = (int32_t)((uint32_t)t3996 + (uint32_t)1);
-                        int32_t t3998 = (t3993 < t3997 ? t3993 : t3997);
-                        int32_t t3999 = (t3998 > 0 ? t3998 : 0);
-                        ifr3989 = t3999;
-                    } else {
-                        ifr3989 = 0;
-                    }
-                    int32_t t4000 = (int32_t)((uint32_t)ifr3989 + (uint32_t)7);
-                    int32_t t4001 = t4000 % 8;
-                    bool cmp4002 = t4001 != 0;
-                    bool cmp4003 = t4001 < 0;
-                    bool t4004 = cmp4002 & cmp4003;
-                    int32_t t4005 = t4000 / 8;
-                    int32_t t4006 = (int32_t)(uint8_t)t4004;
-                    int32_t t4007 = (int32_t)((uint32_t)t4005 - (uint32_t)t4006);
-                    asc_lock(PIPE_V, 2);
-                    dsv41_w9_ca_1_v1_kernel_vf12(t4007, (__ubuf__ int32_t*)buf3241, (__ubuf__ int32_t*)buf3242);
-                    asc_unlock(PIPE_V, 2);
-                    int64_t t4008 = (int64_t)((uint64_t)t3986 * (uint64_t)65536);
-                    int64_t t4009 = (int64_t)((uint64_t)t4008 / (uint64_t)8);
-                    int64_t t4010 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm50) + (uint64_t)t4009);
-                    __gm__ int32_t* root4011 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4010);
-                    __ubuf__ int32_t* view_root4012 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3241) + 0);
-                    asc_lock(PIPE_MTE3, 2);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4011 + 0, (__ubuf__ int32_t*)view_root4012 + 0, 1, 8192, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 2);
-                    int64_t t4013 = (int64_t)((uint64_t)t3986 * (uint64_t)32);
-                    int64_t t4014 = (int64_t)((uint64_t)t4013 / (uint64_t)8);
-                    int64_t t4015 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm51) + (uint64_t)t4014);
-                    __gm__ int32_t* root4016 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4015);
-                    __ubuf__ int32_t* view_root4017 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3242) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4016 + 0, (__ubuf__ int32_t*)view_root4017 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                }
-            }
+            asc_sync();
+            ca_tp8::tp8_select_and_exchange<1, true>(
+                shared_ca, peer_ptrs, local_base, my_rank, wid,
+                ld3831, 0, ld3832, gm45,
+                gm46, gm46_arg.stride[0], gm47,
+                gm48, gm49, gm50, gm51);
         } else {
-            bool cmp4018 = t3960 == 0;
-            if (cmp4018) {
-                int32_t t4019 = (int32_t)((uint32_t)t3958 * (uint32_t)128);
-                int32_t t4020 = (int32_t)((uint32_t)t4019 + (uint32_t)255);
-                int32_t t4021 = t4020 % 256;
-                bool cmp4022 = t4021 != 0;
-                bool cmp4023 = t4021 < 0;
-                bool t4024 = cmp4022 & cmp4023;
-                int32_t t4025 = t4020 / 256;
-                int32_t t4026 = (int32_t)(uint8_t)t4024;
-                int32_t t4027 = (int32_t)((uint32_t)t4025 - (uint32_t)t4026);
-                int32_t t4028 = (int32_t)((uint32_t)t4027 * (uint32_t)256);
-                if (cmp3761) {
-                    int64_t t4029 = (int64_t)ld3950;
-                    bool cmp4030 = t3760 < t4029;
-                    int32_t ifr4031;
-                    if (cmp4030) {
-                        int32_t t4032 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                        int32_t t4033 = (int32_t)t3760;
-                        int32_t t4034 = (int32_t)((uint32_t)t4032 + (uint32_t)t4033);
-                        int32_t t4035 = (int32_t)((uint32_t)t4034 + (uint32_t)1);
-                        int64_t t4036 = t3760;
-                        int64_t ld4037 = gm45[t4036];
-                        int32_t t4038 = (int32_t)ld4037;
-                        int32_t t4039 = (int32_t)((uint32_t)t4038 + (uint32_t)1);
-                        int32_t t4040 = (t4039 < t4035 ? t4039 : t4035);
-                        int32_t t4041 = (t4040 > 0 ? t4040 : 0);
-                        ifr4031 = t4041;
-                    } else {
-                        ifr4031 = 0;
-                    }
-                    bool cmp4042 = ifr4031 <= 512;
-                    if (cmp4042) {
-                        asc_lock(PIPE_V, 4);
-                        dsv41_w9_ca_1_v1_kernel_vf13(ifr4031, (__ubuf__ int32_t*)buf3243, (__ubuf__ int32_t*)buf3244);
-                        asc_unlock(PIPE_V, 4);
-                    } else {
-                        int64_t t4043 = (int64_t)t4019;
-                        int64_t dim4044 = gm46_arg.stride[0];
-                        int64_t t4045 = (int64_t)((uint64_t)t3760 * (uint64_t)dim4044);
-                        int64_t t4046 = (int64_t)((uint64_t)t4045 * (uint64_t)2);
-                        int64_t t4047 = (int64_t)((uint64_t)t4043 * (uint64_t)2);
-                        bool cmp4048 = t4047 == 0;
-                        bool cmp4049 = t4047 != 0;
-                        int64_t t4050 = (int64_t)(uint8_t)cmp4049;
-                        int64_t sel4051 = cmp4048 ? 2 : t4047;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3245 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm46 + t4046), t4050, sel4051, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_sync();
-                        bool cmp4052 = t4028 > t4019;
-                        if (cmp4052) {
-                            int64_t t4053 = t4019;
-                            dsv41_w9_ca_1_v1_kernel_vf14((__ubuf__ uint16_t*)buf3245, (int32_t)t4053);
-                        }
-                        int32_t t4054 = t4028 % 256;
-                        bool cmp4055 = t4054 != 0;
-                        bool cmp4056 = t4054 < 0;
-                        bool t4057 = cmp4055 & cmp4056;
-                        int32_t t4058 = t4028 / 256;
-                        int32_t t4059 = (int32_t)(uint8_t)t4057;
-                        int32_t t4060 = (int32_t)((uint32_t)t4058 - (uint32_t)t4059);
-                        int32_t t4061 = (int32_t)((uint32_t)t4028 - (uint32_t)511);
-                        int16_t t4062 = (int16_t)t4061;
-                        int32_t t4063 = t4028 % 128;
-                        bool cmp4064 = t4063 != 0;
-                        bool cmp4065 = t4063 < 0;
-                        bool t4066 = cmp4064 & cmp4065;
-                        int32_t t4067 = t4028 / 128;
-                        int32_t t4068 = (int32_t)(uint8_t)t4066;
-                        int32_t t4069 = (int32_t)((uint32_t)t4067 - (uint32_t)t4068);
-                        dsv41_w9_ca_1_v1_kernel_vf15((__ubuf__ uint16_t*)buf3245, t4060, t4062, (__ubuf__ uint16_t*)buf3246, t4069);
-                        dsv41_w9_ca_1_v1_kernel_vf16((__ubuf__ uint16_t*)buf3247, t4069, (__ubuf__ uint16_t*)buf3246, (__ubuf__ uint16_t*)buf3248);
-                        asc_lock(PIPE_V, 4);
-                        dsv41_w9_ca_1_v1_kernel_vf17((__ubuf__ uint16_t*)buf3248, (__ubuf__ int32_t*)buf3243, (__ubuf__ int32_t*)buf3244);
-                        asc_unlock(PIPE_V, 4);
-                    }
-                    int64_t t4070 = (int64_t)((uint64_t)t3760 * (uint64_t)16384);
-                    int64_t t4071 = (int64_t)((uint64_t)t4070 / (uint64_t)8);
-                    int64_t t4072 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm48) + (uint64_t)t4071);
-                    __gm__ int32_t* root4073 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4072);
-                    __ubuf__ int32_t* view_root4074 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3243) + 0);
-                    asc_lock(PIPE_MTE3, 4);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4073 + 0, (__ubuf__ int32_t*)view_root4074 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 4);
-                    int64_t t4075 = (int64_t)((uint64_t)t3760 * (uint64_t)32);
-                    int64_t t4076 = (int64_t)((uint64_t)t4075 / (uint64_t)8);
-                    int64_t t4077 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm49) + (uint64_t)t4076);
-                    __gm__ int32_t* root4078 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4077);
-                    __ubuf__ int32_t* view_root4079 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3244) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4078 + 0, (__ubuf__ int32_t*)view_root4079 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                } else {
-                    bool cmp4080 = t3760 < 2 * ca_m::kM;
-                    if (cmp4080) {
-                        int64_t t4081 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
-                        int64_t t4082 = (int64_t)ld3950;
-                        bool cmp4083 = t4081 < t4082;
-                        int32_t ifr4084;
-                        if (cmp4083) {
-                            int64_t t4085 = t4081;
-                            int64_t ld4086 = gm45[t4085];
-                            int32_t t4087 = (int32_t)ld4086;
-                            int32_t t4088 = (int32_t)((uint32_t)t4087 + (uint32_t)1);
-                            int32_t t4089 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                            int32_t t4090 = (int32_t)t4081;
-                            int32_t t4091 = (int32_t)((uint32_t)t4089 + (uint32_t)t4090);
-                            int32_t t4092 = (int32_t)((uint32_t)t4091 + (uint32_t)1);
-                            int32_t t4093 = (t4088 < t4092 ? t4088 : t4092);
-                            int32_t t4094 = (t4093 > 0 ? t4093 : 0);
-                            ifr4084 = t4094;
-                        } else {
-                            ifr4084 = 0;
-                        }
-                        int32_t t4095 = (int32_t)((uint32_t)ifr4084 + (uint32_t)7);
-                        int32_t t4096 = t4095 % 8;
-                        bool cmp4097 = t4096 != 0;
-                        bool cmp4098 = t4096 < 0;
-                        bool t4099 = cmp4097 & cmp4098;
-                        int32_t t4100 = t4095 / 8;
-                        int32_t t4101 = (int32_t)(uint8_t)t4099;
-                        int32_t t4102 = (int32_t)((uint32_t)t4100 - (uint32_t)t4101);
-                        bool cmp4103 = t4102 <= 2048;
-                        if (cmp4103) {
-                            asc_lock(PIPE_V, 7);
-                            dsv41_w9_ca_1_v1_kernel_vf18(t4102, (__ubuf__ int32_t*)buf3249, (__ubuf__ int32_t*)buf3250);
-                            asc_unlock(PIPE_V, 7);
-                        } else {
-                            int32_t t4104 = (int32_t)((uint32_t)t3958 * (uint32_t)16);
-                            int32_t t4105 = (int32_t)((uint32_t)t4104 + (uint32_t)255);
-                            int32_t t4106 = t4105 % 256;
-                            bool cmp4107 = t4106 != 0;
-                            bool cmp4108 = t4106 < 0;
-                            bool t4109 = cmp4107 & cmp4108;
-                            int32_t t4110 = t4105 / 256;
-                            int32_t t4111 = (int32_t)(uint8_t)t4109;
-                            int32_t t4112 = (int32_t)((uint32_t)t4110 - (uint32_t)t4111);
-                            int32_t t4113 = (int32_t)((uint32_t)t4112 * (uint32_t)256);
-                            int64_t t4114 = (int64_t)t4104;
-                            int64_t dim4115 = gm47_arg.stride[0];
-                            int64_t t4116 = (int64_t)((uint64_t)t4081 * (uint64_t)dim4115);
-                            int64_t t4117 = (int64_t)((uint64_t)t4116 * (uint64_t)2);
-                            int64_t t4118 = (int64_t)((uint64_t)t4114 * (uint64_t)2);
-                            bool cmp4119 = t4118 == 0;
-                            bool cmp4120 = t4118 != 0;
-                            int64_t t4121 = (int64_t)(uint8_t)cmp4120;
-                            int64_t sel4122 = cmp4119 ? 2 : t4118;
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3251 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm47 + t4117), t4121, sel4122, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                            asc_sync();
-                            bool cmp4123 = t4113 > t4104;
-                            if (cmp4123) {
-                                asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf19>(dim3(256), t4104, t4113, (__ubuf__ uint16_t*)buf3251);
-                                asc_sync();
-                            }
-                            int32_t t4124 = ifr4084 % 8;
-                            bool cmp4125 = t4124 != 0;
-                            bool cmp4126 = t4124 < 0;
-                            bool t4127 = cmp4125 & cmp4126;
-                            int32_t sel4128 = t4127 ? 8 : 0;
-                            int32_t t4129 = t4124 + sel4128;
-                            bool cmp4130 = t4129 != 0;
-                            if (cmp4130) {
-                                int32_t t4131 = ifr4084 / 8;
-                                int32_t t4132 = (int32_t)(uint8_t)t4127;
-                                int32_t t4133 = (int32_t)((uint32_t)t4131 - (uint32_t)t4132);
-                                uint16_t scalar4134 = (uint16_t)-1;
-                                int64_t t4135 = t4133;
-                                buf3251[t4135] = scalar4134;
-                                asc_sync();
-                            }
-                            int32_t t4136 = t4113 % 256;
-                            bool cmp4137 = t4136 != 0;
-                            bool cmp4138 = t4136 < 0;
-                            bool t4139 = cmp4137 & cmp4138;
-                            int32_t t4140 = t4113 / 256;
-                            int32_t t4141 = (int32_t)(uint8_t)t4139;
-                            int32_t t4142 = (int32_t)((uint32_t)t4140 - (uint32_t)t4141);
-                            int32_t t4143 = (int32_t)((uint32_t)t4113 - (uint32_t)2047);
-                            int16_t t4144 = (int16_t)t4143;
-                            int32_t t4145 = t4113 % 128;
-                            bool cmp4146 = t4145 != 0;
-                            bool cmp4147 = t4145 < 0;
-                            bool t4148 = cmp4146 & cmp4147;
-                            int32_t t4149 = t4113 / 128;
-                            int32_t t4150 = (int32_t)(uint8_t)t4148;
-                            int32_t t4151 = (int32_t)((uint32_t)t4149 - (uint32_t)t4150);
-                            dsv41_w9_ca_1_v1_kernel_vf20((__ubuf__ uint16_t*)buf3251, t4142, t4144, (__ubuf__ uint16_t*)buf3252, t4151);
-                            dsv41_w9_ca_1_v1_kernel_vf21((__ubuf__ uint16_t*)buf3253, t4151, (__ubuf__ uint16_t*)buf3252, (__ubuf__ uint16_t*)buf3254);
-                            asc_lock(PIPE_V, 7);
-                            dsv41_w9_ca_1_v1_kernel_vf22((__ubuf__ uint16_t*)buf3254, (__ubuf__ int32_t*)buf3249, (__ubuf__ int32_t*)buf3250);
-                            asc_unlock(PIPE_V, 7);
-                        }
-                        int64_t t4152 = (int64_t)((uint64_t)t4081 * (uint64_t)65536);
-                        int64_t t4153 = (int64_t)((uint64_t)t4152 / (uint64_t)8);
-                        int64_t t4154 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm50) + (uint64_t)t4153);
-                        __gm__ int32_t* root4155 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4154);
-                        __ubuf__ int32_t* view_root4156 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3249) + 0);
-                        asc_lock(PIPE_MTE3, 7);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4155 + 0, (__ubuf__ int32_t*)view_root4156 + 0, 1, 8192, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        asc_unlock(PIPE_MTE3, 7);
-                        int64_t t4157 = (int64_t)((uint64_t)t4081 * (uint64_t)32);
-                        int64_t t4158 = (int64_t)((uint64_t)t4157 / (uint64_t)8);
-                        int64_t t4159 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm51) + (uint64_t)t4158);
-                        __gm__ int32_t* root4160 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4159);
-                        __ubuf__ int32_t* view_root4161 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3250) + 0);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4160 + 0, (__ubuf__ int32_t*)view_root4161 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    }
-                }
-            } else {
-                __gm__ uint64_t* view_root4162 = reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<__gm__ uint8_t*>(gm52) + 0);
-                __gm__ uint64_t* ptr4163 = (__gm__ uint64_t*)(&view_root4162[8]);
-                uint64_t load_dev4164 = asc_load_dev(ptr4163);
-                int64_t scalar4165 = (int64_t)load_dev4164;
-                int64_t t4166 = scalar4165 & 7;
-                int64_t t4167 = (int64_t)((uint64_t)t4166 * (uint64_t)524288);
-                int64_t t4168 = (int64_t)((uint64_t)t4167 + (uint64_t)8704);
-                int32_t t4169 = (int32_t)((uint32_t)t3958 * (uint32_t)t3841);
-                int32_t t4170 = t4169 % 8;
-                bool cmp4171 = t4170 != 0;
-                bool cmp4172 = t4170 < 0;
-                bool t4173 = cmp4171 & cmp4172;
-                int32_t t4174 = t4169 / 8;
-                int32_t t4175 = (int32_t)(uint8_t)t4173;
-                int32_t t4176 = (int32_t)((uint32_t)t4174 - (uint32_t)t4175);
-                int32_t t4177 = (int32_t)((uint32_t)t3841 + (uint32_t)1);
-                int32_t t4178 = (int32_t)((uint32_t)t3958 * (uint32_t)t4177);
-                int32_t t4179 = t4178 % 8;
-                bool cmp4180 = t4179 != 0;
-                bool cmp4181 = t4179 < 0;
-                bool t4182 = cmp4180 & cmp4181;
-                int32_t t4183 = t4178 / 8;
-                int32_t t4184 = (int32_t)(uint8_t)t4182;
-                int32_t t4185 = (int32_t)((uint32_t)t4183 - (uint32_t)t4184);
-                int32_t t4186 = (int32_t)((uint32_t)t4185 - (uint32_t)t4176);
-                int32_t t4187 = (int32_t)((uint32_t)t4186 * (uint32_t)128);
-                int32_t t4188 = (int32_t)((uint32_t)t4187 + (uint32_t)255);
-                int32_t t4189 = t4188 % 256;
-                bool cmp4190 = t4189 != 0;
-                bool cmp4191 = t4189 < 0;
-                bool t4192 = cmp4190 & cmp4191;
-                int32_t t4193 = t4188 / 256;
-                int32_t t4194 = (int32_t)(uint8_t)t4192;
-                int32_t t4195 = (int32_t)((uint32_t)t4193 - (uint32_t)t4194);
-                int32_t t4196 = (int32_t)((uint32_t)t4195 * (uint32_t)256);
-                int32_t t4197 = (int32_t)((uint32_t)t4176 * (uint32_t)128);
-                if (cmp3761) {
-                    int64_t t4198 = (int64_t)ld3950;
-                    bool cmp4199 = t3760 < t4198;
-                    int32_t ifr4200;
-                    if (cmp4199) {
-                        int32_t t4201 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                        int32_t t4202 = (int32_t)t3760;
-                        int32_t t4203 = (int32_t)((uint32_t)t4201 + (uint32_t)t4202);
-                        int32_t t4204 = (int32_t)((uint32_t)t4203 + (uint32_t)1);
-                        int64_t t4205 = t3760;
-                        int64_t ld4206 = gm45[t4205];
-                        int32_t t4207 = (int32_t)ld4206;
-                        int32_t t4208 = (int32_t)((uint32_t)t4207 + (uint32_t)1);
-                        int32_t t4209 = (t4208 < t4204 ? t4208 : t4204);
-                        int32_t t4210 = (t4209 > 0 ? t4209 : 0);
-                        ifr4200 = t4210;
-                    } else {
-                        ifr4200 = 0;
-                    }
-                    int32_t t4211 = (int32_t)((uint32_t)ifr4200 - (uint32_t)t4197);
-                    int32_t t4212 = (t4211 < t4187 ? t4211 : t4187);
-                    int32_t t4213 = (t4212 > 0 ? t4212 : 0);
-                    bool cmp4214 = t4213 <= 0;
-                    if (cmp4214) {
-                        asc_lock(PIPE_V, 10);
-                        dsv41_w9_ca_1_v1_kernel_vf23((__ubuf__ uint16_t*)buf3255, (__ubuf__ int32_t*)buf3256);
-                        asc_unlock(PIPE_V, 10);
-                    } else {
-                        bool cmp4215 = t4213 <= 512;
-                        if (cmp4215) {
-                            int32_t t4216 = (t4187 < 512 ? t4187 : 512);
-                            int64_t t4217 = (int64_t)t4216;
-                            int64_t dim4218 = gm46_arg.stride[0];
-                            int64_t t4219 = (int64_t)((uint64_t)t3760 * (uint64_t)dim4218);
-                            int64_t t4220 = (int64_t)((uint64_t)t4219 * (uint64_t)2);
-                            int64_t t4221 = (int64_t)((uint64_t)t4217 * (uint64_t)2);
-                            bool cmp4222 = t4221 == 0;
-                            bool cmp4223 = t4221 != 0;
-                            int64_t t4224 = (int64_t)(uint8_t)cmp4223;
-                            int64_t sel4225 = cmp4222 ? 2 : t4221;
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3257 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm46 + t4220), t4224, sel4225, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                            asc_sync();
-                            int16_t t4226 = (int16_t)t4213;
-                            asc_lock(PIPE_V, 10);
-                            dsv41_w9_ca_1_v1_kernel_vf24(t4226, (__ubuf__ uint16_t*)buf3257, (__ubuf__ uint16_t*)buf3255, t4213, (__ubuf__ int32_t*)buf3256);
-                            asc_unlock(PIPE_V, 10);
-                        } else {
-                            bool cmp4227 = t4187 <= 16384;
-                            if (cmp4227) {
-                                int64_t t4228 = (int64_t)t4187;
-                                int64_t dim4229 = gm46_arg.stride[0];
-                                int64_t t4230 = (int64_t)((uint64_t)t3760 * (uint64_t)dim4229);
-                                int64_t t4231 = (int64_t)((uint64_t)t4230 * (uint64_t)2);
-                                int64_t t4232 = (int64_t)((uint64_t)t4228 * (uint64_t)2);
-                                bool cmp4233 = t4232 == 0;
-                                bool cmp4234 = t4232 != 0;
-                                int64_t t4235 = (int64_t)(uint8_t)cmp4234;
-                                int64_t sel4236 = cmp4233 ? 2 : t4232;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3258 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm46 + t4231), t4235, sel4236, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                }
-                                asc_sync();
-                                bool cmp4237 = t4196 > t4187;
-                                if (cmp4237) {
-                                    int64_t t4238 = t4187;
-                                    dsv41_w9_ca_1_v1_kernel_vf25((__ubuf__ uint16_t*)buf3258, (int32_t)t4238);
-                                }
-                                int32_t t4239 = t4196 % 256;
-                                bool cmp4240 = t4239 != 0;
-                                bool cmp4241 = t4239 < 0;
-                                bool t4242 = cmp4240 & cmp4241;
-                                int32_t t4243 = t4196 / 256;
-                                int32_t t4244 = (int32_t)(uint8_t)t4242;
-                                int32_t t4245 = (int32_t)((uint32_t)t4243 - (uint32_t)t4244);
-                                int32_t t4246 = (int32_t)((uint32_t)t4196 - (uint32_t)511);
-                                int16_t t4247 = (int16_t)t4246;
-                                int32_t t4248 = t4196 % 128;
-                                bool cmp4249 = t4248 != 0;
-                                bool cmp4250 = t4248 < 0;
-                                bool t4251 = cmp4249 & cmp4250;
-                                int32_t t4252 = t4196 / 128;
-                                int32_t t4253 = (int32_t)(uint8_t)t4251;
-                                int32_t t4254 = (int32_t)((uint32_t)t4252 - (uint32_t)t4253);
-                                dsv41_w9_ca_1_v1_kernel_vf26((__ubuf__ uint16_t*)buf3258, t4245, t4247, (__ubuf__ uint16_t*)buf3259, t4254);
-                                dsv41_w9_ca_1_v1_kernel_vf27((__ubuf__ uint16_t*)buf3260, t4254, (__ubuf__ uint16_t*)buf3259, (__ubuf__ uint16_t*)buf3261);
-                                asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf28>(dim3(512), (__ubuf__ uint16_t*)buf3261, (__ubuf__ uint16_t*)buf3258, (__ubuf__ uint16_t*)buf3255, (__ubuf__ int32_t*)buf3256);
-                                asc_sync();
-                            } else {
-                                int64_t dim4255 = gm46_arg.stride[0];
-                                int64_t t4256 = (int64_t)((uint64_t)t3760 * (uint64_t)dim4255);
-                                int64_t t4257 = (int64_t)((uint64_t)t4256 * (uint64_t)2);
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3262 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm46 + t4257), 1, 32768, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                }
-                                asc_sync();
-                                asc_lock(PIPE_V, 14);
-                                dsv41_w9_ca_1_v1_kernel_vf29((__ubuf__ uint16_t*)buf3262, (__ubuf__ uint16_t*)buf3263);
-                                dsv41_w9_ca_1_v1_kernel_vf30((__ubuf__ uint16_t*)buf3264, (__ubuf__ uint16_t*)buf3263, (__ubuf__ uint16_t*)buf3265);
-                                asc_lock(PIPE_V, 10);
-                                dsv41_w9_ca_1_v1_kernel_vf31((__ubuf__ uint16_t*)buf3265, (__ubuf__ uint16_t*)buf3262, (__ubuf__ uint16_t*)buf3255, (__ubuf__ int32_t*)buf3256);
-                                asc_unlock(PIPE_V, 10);
-                                asc_unlock(PIPE_V, 14);
-                                for (int32_t i4258 = 16384; i4258 < t4187; i4258 = (int32_t)((uint32_t)i4258 + (uint32_t)16384)) {
-                                    bool cmp4259 = i4258 < t4213;
-                                    if (cmp4259) {
-                                        int32_t t4260 = (int32_t)((uint32_t)t4187 - (uint32_t)i4258);
-                                        int32_t t4261 = (t4260 < 16384 ? t4260 : 16384);
-                                        int32_t t4262 = (int32_t)((uint32_t)t4261 + (uint32_t)255);
-                                        int32_t t4263 = t4262 % 256;
-                                        bool cmp4264 = t4263 != 0;
-                                        bool cmp4265 = t4263 < 0;
-                                        bool t4266 = cmp4264 & cmp4265;
-                                        int32_t t4267 = t4262 / 256;
-                                        int32_t t4268 = (int32_t)(uint8_t)t4266;
-                                        int32_t t4269 = (int32_t)((uint32_t)t4267 - (uint32_t)t4268);
-                                        int32_t t4270 = (int32_t)((uint32_t)t4269 * (uint32_t)256);
-                                        int32_t t4271 = (int32_t)((uint32_t)i4258 + (uint32_t)t4261);
-                                        int64_t t4272 = (int64_t)i4258;
-                                        int64_t t4273 = (int64_t)t4271;
-                                        int64_t t4274 = (int64_t)((uint64_t)t4273 - (uint64_t)t4272);
-                                        int64_t t4275 = (int64_t)((uint64_t)t4272 * (uint64_t)2);
-                                        int64_t t4276 = (int64_t)((uint64_t)t4257 + (uint64_t)t4275);
-                                        int64_t t4277 = (int64_t)((uint64_t)t4274 * (uint64_t)2);
-                                        bool cmp4278 = t4277 == 0;
-                                        bool cmp4279 = t4277 != 0;
-                                        int64_t t4280 = (int64_t)(uint8_t)cmp4279;
-                                        int64_t sel4281 = cmp4278 ? 2 : t4277;
-                                        asc_lock(PIPE_MTE2, 14);
-                                        {
-                                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3262 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm46 + t4276), t4280, sel4281, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                        }
-                                        asc_unlock(PIPE_MTE2, 14);
-                                        asc_sync();
-                                        bool cmp4282 = t4270 > t4261;
-                                        if (cmp4282) {
-                                            int64_t t4283 = t4261;
-                                            dsv41_w9_ca_1_v1_kernel_vf32((__ubuf__ uint16_t*)buf3262, (int32_t)t4283);
-                                        }
-                                        bool cmp4284 = t4261 <= 512;
-                                        asc_lock(PIPE_V, 14);
-                                        if (cmp4284) {
-                                            int16_t t4285 = (int16_t)t4261;
-                                            dsv41_w9_ca_1_v1_kernel_vf33((__ubuf__ uint16_t*)buf3255, (__ubuf__ uint16_t*)buf3266, (__ubuf__ uint16_t*)buf3262, t4285, (__ubuf__ int32_t*)buf3256, (__ubuf__ int32_t*)buf3267, i4258, t4261);
-                                        } else {
-                                            int32_t t4286 = t4270 % 256;
-                                            bool cmp4287 = t4286 != 0;
-                                            bool cmp4288 = t4286 < 0;
-                                            bool t4289 = cmp4287 & cmp4288;
-                                            int32_t t4290 = t4270 / 256;
-                                            int32_t t4291 = (int32_t)(uint8_t)t4289;
-                                            int32_t t4292 = (int32_t)((uint32_t)t4290 - (uint32_t)t4291);
-                                            int32_t t4293 = (int32_t)((uint32_t)t4270 - (uint32_t)511);
-                                            int16_t t4294 = (int16_t)t4293;
-                                            int32_t t4295 = t4270 % 128;
-                                            bool cmp4296 = t4295 != 0;
-                                            bool cmp4297 = t4295 < 0;
-                                            bool t4298 = cmp4296 & cmp4297;
-                                            int32_t t4299 = t4270 / 128;
-                                            int32_t t4300 = (int32_t)(uint8_t)t4298;
-                                            int32_t t4301 = (int32_t)((uint32_t)t4299 - (uint32_t)t4300);
-                                            dsv41_w9_ca_1_v1_kernel_vf34((__ubuf__ uint16_t*)buf3262, t4292, t4294, (__ubuf__ uint16_t*)buf3263, t4301);
-                                            dsv41_w9_ca_1_v1_kernel_vf35((__ubuf__ uint16_t*)buf3264, t4301, (__ubuf__ uint16_t*)buf3263, (__ubuf__ uint16_t*)buf3265);
-                                            dsv41_w9_ca_1_v1_kernel_vf36((__ubuf__ uint16_t*)buf3255, (__ubuf__ uint16_t*)buf3266, (__ubuf__ uint16_t*)buf3265, (__ubuf__ uint16_t*)buf3262, (__ubuf__ int32_t*)buf3256, (__ubuf__ int32_t*)buf3267, i4258);
-                                        }
-                                        asc_unlock(PIPE_V, 14);
-                                        dsv41_w9_ca_1_v1_kernel_vf37((__ubuf__ uint16_t*)buf3266, (__ubuf__ uint16_t*)buf3263);
-                                        dsv41_w9_ca_1_v1_kernel_vf38((__ubuf__ uint16_t*)buf3264, (__ubuf__ uint16_t*)buf3263, (__ubuf__ uint16_t*)buf3268);
-                                        asc_lock(PIPE_V, 10);
-                                        dsv41_w9_ca_1_v1_kernel_vf39((__ubuf__ uint16_t*)buf3268, (__ubuf__ uint16_t*)buf3266, (__ubuf__ uint16_t*)buf3255, (__ubuf__ int32_t*)buf3267, (__ubuf__ int32_t*)buf3256);
-                                        asc_unlock(PIPE_V, 10);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    int64_t t4302 = (int64_t)((uint64_t)t3760 * (uint64_t)3072);
-                    int64_t t4303 = (int64_t)((uint64_t)t4168 + (uint64_t)t4302);
-                    int64_t t4304 = (int64_t)((uint64_t)t4303 + (uint64_t)1024);
-                    int64_t t4305 = (int64_t)((uint64_t)t4303 * (uint64_t)8);
-                    int64_t t4306 = (int64_t)((uint64_t)t4305 / (uint64_t)8);
-                    int64_t t4307 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm52) + (uint64_t)t4306);
-                    __gm__ uint16_t* root4308 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4307);
-                    __ubuf__ uint16_t* view_root4309 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3255) + 0);
-                    asc_lock(PIPE_MTE3, 10);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root4308 + 0, (__ubuf__ uint16_t*)view_root4309 + 0, 1, 1024, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 10);
-                    int64_t t4310 = (int64_t)((uint64_t)t4304 * (uint64_t)8);
-                    int64_t t4311 = (int64_t)((uint64_t)t4310 / (uint64_t)8);
-                    int64_t t4312 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm52) + (uint64_t)t4311);
-                    __gm__ int32_t* root4313 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4312);
-                    __ubuf__ int32_t* view_root4314 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3256) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4313 + 0, (__ubuf__ int32_t*)view_root4314 + 0, 1, 2048, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                    asc_sync_pipe(PIPE_MTE3);
-                } else {
-                    bool cmp4315 = t3760 < 2 * ca_m::kM;
-                    if (cmp4315) {
-                        int64_t t4316 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
-                        int32_t t4317 = (int32_t)((uint32_t)t3958 * (uint32_t)16);
-                        int32_t t4318 = (int32_t)((uint32_t)t4186 * (uint32_t)16);
-                        bool cmp4319 = t4317 <= 16384;
-                        if (cmp4319) {
-                            int64_t t4320 = (int64_t)t4318;
-                            int64_t dim4321 = gm47_arg.stride[0];
-                            int64_t t4322 = (int64_t)((uint64_t)t4316 * (uint64_t)dim4321);
-                            int64_t t4323 = (int64_t)((uint64_t)t4322 * (uint64_t)2);
-                            int64_t t4324 = (int64_t)((uint64_t)t4320 * (uint64_t)2);
-                            bool cmp4325 = t4324 == 0;
-                            bool cmp4326 = t4324 != 0;
-                            int64_t t4327 = (int64_t)(uint8_t)cmp4326;
-                            int64_t sel4328 = cmp4325 ? 2 : t4324;
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3269 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm47 + t4323), t4327, sel4328, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                            asc_sync();
-                            int64_t t4329 = (int64_t)((uint64_t)t4167 + ca_m::kWinReg2Off);
-                            int64_t t4330 = (int64_t)((uint64_t)t4316 * (uint64_t)8192);
-                            int64_t t4331 = (int64_t)((uint64_t)t4329 + (uint64_t)t4330);
-                            int64_t t4332 = (int64_t)((uint64_t)t4331 * (uint64_t)8);
-                            int64_t t4333 = (int64_t)((uint64_t)t4332 / (uint64_t)8);
-                            int64_t t4334 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm52) + (uint64_t)t4333);
-                            __gm__ uint16_t* root4335 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4334);
-                            __ubuf__ uint16_t* view_root4336 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3269) + 0);
-                            int64_t t4337 = t4318;
-                            int64_t t4338 = t4337;
-                            int64_t t4339 = (int64_t)((uint64_t)t4338 * (uint64_t)2);
-                            bool cmp4340 = (uint64_t)t4338 > (uint64_t)0;
-                            bool cmp4341 = (uint64_t)t4339 > (uint64_t)0;
-                            bool t4342 = cmp4340 & cmp4341;
-                            if (t4342) {
-                                int32_t t4343 = (int32_t)t4339;
-                                ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root4335 + 0, (__ubuf__ uint16_t*)view_root4336 + 0, 1, t4343, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                            }
-                            asc_sync_pipe(PIPE_MTE3);
-                        } else {
-                            int64_t t4344 = (int64_t)ld3950;
-                            bool cmp4345 = t4316 < t4344;
-                            int32_t ifr4346;
-                            if (cmp4345) {
-                                int64_t t4347 = t4316;
-                                int64_t ld4348 = gm45[t4347];
-                                int32_t t4349 = (int32_t)ld4348;
-                                int32_t t4350 = (int32_t)((uint32_t)t4349 + (uint32_t)1);
-                                int32_t t4351 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                                int32_t t4352 = (int32_t)t4316;
-                                int32_t t4353 = (int32_t)((uint32_t)t4351 + (uint32_t)t4352);
-                                int32_t t4354 = (int32_t)((uint32_t)t4353 + (uint32_t)1);
-                                int32_t t4355 = (t4350 < t4354 ? t4350 : t4354);
-                                int32_t t4356 = (t4355 > 0 ? t4355 : 0);
-                                ifr4346 = t4356;
-                            } else {
-                                ifr4346 = 0;
-                            }
-                            int32_t t4357 = (int32_t)((uint32_t)t4318 + (uint32_t)255);
-                            int32_t t4358 = t4357 % 256;
-                            bool cmp4359 = t4358 != 0;
-                            bool cmp4360 = t4358 < 0;
-                            bool t4361 = cmp4359 & cmp4360;
-                            int32_t t4362 = t4357 / 256;
-                            int32_t t4363 = (int32_t)(uint8_t)t4361;
-                            int32_t t4364 = (int32_t)((uint32_t)t4362 - (uint32_t)t4363);
-                            int32_t t4365 = (int32_t)((uint32_t)t4364 * (uint32_t)256);
-                            int64_t t4366 = (int64_t)t4318;
-                            int64_t dim4367 = gm47_arg.stride[0];
-                            int64_t t4368 = (int64_t)((uint64_t)t4316 * (uint64_t)dim4367);
-                            int64_t t4369 = (int64_t)((uint64_t)t4368 * (uint64_t)2);
-                            int64_t t4370 = (int64_t)((uint64_t)t4366 * (uint64_t)2);
-                            bool cmp4371 = t4370 == 0;
-                            bool cmp4372 = t4370 != 0;
-                            int64_t t4373 = (int64_t)(uint8_t)cmp4372;
-                            int64_t sel4374 = cmp4371 ? 2 : t4370;
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3270 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm47 + t4369), t4373, sel4374, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                            asc_sync();
-                            bool cmp4375 = t4365 > t4318;
-                            if (cmp4375) {
-                                asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf40>(dim3(256), t4318, t4365, (__ubuf__ uint16_t*)buf3270);
-                                asc_sync();
-                            }
-                            int32_t t4376 = ifr4346 % 8;
-                            bool cmp4377 = t4376 != 0;
-                            bool cmp4378 = t4376 < 0;
-                            bool t4379 = cmp4377 & cmp4378;
-                            int32_t sel4380 = t4379 ? 8 : 0;
-                            int32_t t4381 = t4376 + sel4380;
-                            bool cmp4382 = t4381 != 0;
-                            if (cmp4382) {
-                                int32_t t4383 = ifr4346 / 8;
-                                int32_t t4384 = (int32_t)(uint8_t)t4379;
-                                int32_t t4385 = (int32_t)((uint32_t)t4383 - (uint32_t)t4384);
-                                int32_t t4386 = (int32_t)((uint32_t)t4176 * (uint32_t)16);
-                                bool cmp4387 = t4385 >= t4386;
-                                int32_t t4388 = (int32_t)((uint32_t)t4386 + (uint32_t)t4318);
-                                bool cmp4389 = t4385 < t4388;
-                                bool sel4390 = cmp4387 ? cmp4389 : false;
-                                if (sel4390) {
-                                    int32_t t4391 = (int32_t)((uint32_t)t4385 - (uint32_t)t4386);
-                                    uint16_t scalar4392 = (uint16_t)-1;
-                                    int64_t t4393 = t4391;
-                                    buf3270[t4393] = scalar4392;
-                                    asc_sync();
-                                }
-                            }
-                            bool cmp4394 = t4318 <= 2048;
-                            if (cmp4394) {
-                                asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf41>(dim3(512), t4318, (__ubuf__ uint16_t*)buf3270, (__ubuf__ uint16_t*)buf3273, (__ubuf__ uint16_t*)buf3274);
-                                asc_sync();
-                            } else {
-                                int32_t t4395 = t4365 % 256;
-                                bool cmp4396 = t4395 != 0;
-                                bool cmp4397 = t4395 < 0;
-                                bool t4398 = cmp4396 & cmp4397;
-                                int32_t t4399 = t4365 / 256;
-                                int32_t t4400 = (int32_t)(uint8_t)t4398;
-                                int32_t t4401 = (int32_t)((uint32_t)t4399 - (uint32_t)t4400);
-                                int32_t t4402 = (int32_t)((uint32_t)t4365 - (uint32_t)2047);
-                                int16_t t4403 = (int16_t)t4402;
-                                int32_t t4404 = t4365 % 128;
-                                bool cmp4405 = t4404 != 0;
-                                bool cmp4406 = t4404 < 0;
-                                bool t4407 = cmp4405 & cmp4406;
-                                int32_t t4408 = t4365 / 128;
-                                int32_t t4409 = (int32_t)(uint8_t)t4407;
-                                int32_t t4410 = (int32_t)((uint32_t)t4408 - (uint32_t)t4409);
-                                dsv41_w9_ca_1_v1_kernel_vf42((__ubuf__ uint16_t*)buf3270, t4401, t4403, (__ubuf__ uint16_t*)buf3271, t4410);
-                                dsv41_w9_ca_1_v1_kernel_vf43((__ubuf__ uint16_t*)buf3272, t4410, (__ubuf__ uint16_t*)buf3271, (__ubuf__ uint16_t*)buf3274);
-                                asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf44>(dim3(512), (__ubuf__ uint16_t*)buf3274, (__ubuf__ uint16_t*)buf3270, (__ubuf__ uint16_t*)buf3273);
-                                asc_sync();
-                            }
-                            int64_t t4411 = (int64_t)((uint64_t)t4167 + ca_m::kWinReg2Off);
-                            int64_t t4412 = (int64_t)((uint64_t)t4316 * (uint64_t)8192);
-                            int64_t t4413 = (int64_t)((uint64_t)t4411 + (uint64_t)t4412);
-                            int64_t t4414 = (int64_t)((uint64_t)t4413 + (uint64_t)4096);
-                            int64_t t4415 = (int64_t)((uint64_t)t4413 * (uint64_t)8);
-                            int64_t t4416 = (int64_t)((uint64_t)t4415 / (uint64_t)8);
-                            int64_t t4417 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm52) + (uint64_t)t4416);
-                            __gm__ uint16_t* root4418 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4417);
-                            __ubuf__ uint16_t* view_root4419 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3273) + 0);
-                            ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root4418 + 0, (__ubuf__ uint16_t*)view_root4419 + 0, 1, 4096, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                            int64_t t4420 = (int64_t)((uint64_t)t4414 * (uint64_t)8);
-                            int64_t t4421 = (int64_t)((uint64_t)t4420 / (uint64_t)8);
-                            int64_t t4422 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm52) + (uint64_t)t4421);
-                            __gm__ uint16_t* root4423 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4422);
-                            __ubuf__ uint16_t* view_root4424 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3274) + 0);
-                            ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root4423 + 0, (__ubuf__ uint16_t*)view_root4424 + 0, 1, 4096, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                            asc_sync_pipe(PIPE_MTE3);
-                        }
-                    }
-                }
-                ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(6, 0));
-                asc_sync_block_wait(PIPE_S, 6);
-                bool cmp4425 = t3760 == 0;
-                if (cmp4425) {
-                    {
-                        ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf3275 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm52 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    }
-                    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                    int64_t t4426 = (int64_t)((uint64_t)t4166 * (uint64_t)512);
-                    int64_t t4427 = (int64_t)((uint64_t)t4426 + (uint64_t)512);
-                    bool cmp4428 = arg64 != 0;
-                    if (cmp4428) {
-                        uint64_t ld4429 = buf3275[0];
-                        int64_t scalar4430 = (int64_t)ld4429;
-                        int64_t t4431 = (int64_t)((uint64_t)scalar4430 + (uint64_t)t4427);
-                        int64_t t4432 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4433 = (int64_t)((uint64_t)t4431 + (uint64_t)t4432);
-                        __gm__ uint64_t* root4434 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4433);
-                        __gm__ uint64_t* ptr4435 = (__gm__ uint64_t*)(&root4434[0]);
-                        uint64_t scalar4436 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4435, scalar4436);
-                    }
-                    bool cmp4437 = arg64 != 1;
-                    if (cmp4437) {
-                        uint64_t ld4438 = buf3275[1];
-                        int64_t scalar4439 = (int64_t)ld4438;
-                        int64_t t4440 = (int64_t)((uint64_t)scalar4439 + (uint64_t)t4427);
-                        int64_t t4441 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4442 = (int64_t)((uint64_t)t4440 + (uint64_t)t4441);
-                        __gm__ uint64_t* root4443 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4442);
-                        __gm__ uint64_t* ptr4444 = (__gm__ uint64_t*)(&root4443[0]);
-                        uint64_t scalar4445 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4444, scalar4445);
-                    }
-                    bool cmp4446 = arg64 != 2;
-                    if (cmp4446) {
-                        uint64_t ld4447 = buf3275[2];
-                        int64_t scalar4448 = (int64_t)ld4447;
-                        int64_t t4449 = (int64_t)((uint64_t)scalar4448 + (uint64_t)t4427);
-                        int64_t t4450 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4451 = (int64_t)((uint64_t)t4449 + (uint64_t)t4450);
-                        __gm__ uint64_t* root4452 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4451);
-                        __gm__ uint64_t* ptr4453 = (__gm__ uint64_t*)(&root4452[0]);
-                        uint64_t scalar4454 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4453, scalar4454);
-                    }
-                    bool cmp4455 = arg64 != 3;
-                    if (cmp4455) {
-                        uint64_t ld4456 = buf3275[3];
-                        int64_t scalar4457 = (int64_t)ld4456;
-                        int64_t t4458 = (int64_t)((uint64_t)scalar4457 + (uint64_t)t4427);
-                        int64_t t4459 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4460 = (int64_t)((uint64_t)t4458 + (uint64_t)t4459);
-                        __gm__ uint64_t* root4461 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4460);
-                        __gm__ uint64_t* ptr4462 = (__gm__ uint64_t*)(&root4461[0]);
-                        uint64_t scalar4463 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4462, scalar4463);
-                    }
-                    bool cmp4464 = arg64 != 4;
-                    if (cmp4464) {
-                        uint64_t ld4465 = buf3275[4];
-                        int64_t scalar4466 = (int64_t)ld4465;
-                        int64_t t4467 = (int64_t)((uint64_t)scalar4466 + (uint64_t)t4427);
-                        int64_t t4468 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4469 = (int64_t)((uint64_t)t4467 + (uint64_t)t4468);
-                        __gm__ uint64_t* root4470 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4469);
-                        __gm__ uint64_t* ptr4471 = (__gm__ uint64_t*)(&root4470[0]);
-                        uint64_t scalar4472 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4471, scalar4472);
-                    }
-                    bool cmp4473 = arg64 != 5;
-                    if (cmp4473) {
-                        uint64_t ld4474 = buf3275[5];
-                        int64_t scalar4475 = (int64_t)ld4474;
-                        int64_t t4476 = (int64_t)((uint64_t)scalar4475 + (uint64_t)t4427);
-                        int64_t t4477 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4478 = (int64_t)((uint64_t)t4476 + (uint64_t)t4477);
-                        __gm__ uint64_t* root4479 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4478);
-                        __gm__ uint64_t* ptr4480 = (__gm__ uint64_t*)(&root4479[0]);
-                        uint64_t scalar4481 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4480, scalar4481);
-                    }
-                    bool cmp4482 = arg64 != 6;
-                    if (cmp4482) {
-                        uint64_t ld4483 = buf3275[6];
-                        int64_t scalar4484 = (int64_t)ld4483;
-                        int64_t t4485 = (int64_t)((uint64_t)scalar4484 + (uint64_t)t4427);
-                        int64_t t4486 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4487 = (int64_t)((uint64_t)t4485 + (uint64_t)t4486);
-                        __gm__ uint64_t* root4488 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4487);
-                        __gm__ uint64_t* ptr4489 = (__gm__ uint64_t*)(&root4488[0]);
-                        uint64_t scalar4490 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4489, scalar4490);
-                    }
-                    bool cmp4491 = arg64 != 7;
-                    if (cmp4491) {
-                        uint64_t ld4492 = buf3275[7];
-                        int64_t scalar4493 = (int64_t)ld4492;
-                        int64_t t4494 = (int64_t)((uint64_t)scalar4493 + (uint64_t)t4427);
-                        int64_t t4495 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t4496 = (int64_t)((uint64_t)t4494 + (uint64_t)t4495);
-                        __gm__ uint64_t* root4497 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t4496);
-                        __gm__ uint64_t* ptr4498 = (__gm__ uint64_t*)(&root4497[0]);
-                        uint64_t scalar4499 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr4498, scalar4499);
-                    }
-                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-                    int64_t t4500 = (int64_t)((uint64_t)t4166 + (uint64_t)1);
-                    int64_t t4501 = t4500 & 7;
-                    int64_t t4502 = (int64_t)((uint64_t)t4501 * (uint64_t)512);
-                    int64_t t4503 = (int64_t)((uint64_t)t4502 + (uint64_t)4608);
-                    bool cmp4504 = (uint64_t)scalar4165 >= (uint64_t)8;
-                    int64_t t4505 = (int64_t)((uint64_t)scalar4165 - (uint64_t)7);
-                    int64_t sel4506 = cmp4504 ? t4505 : 0;
-                    int32_t wh4507 = 0;
-                    while (true) {
-                        bool cmp4508 = wh4507 == 0;
-                        if (!cmp4508) break;
-                        asc_sync_data_barrier(mem_dsb_t::DSB_ALL);
-                        asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                        asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf3276 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm52 + t4427), 1, 512, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf3277 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm52 + t4503), 1, 512, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                        int32_t ifr4509;
-                        if (cmp4428) {
-                            uint64_t ld4510 = buf3276[0];
-                            int64_t scalar4511 = (int64_t)ld4510;
-                            bool cmp4512 = (uint64_t)scalar4511 < (uint64_t)scalar4165;
-                            bool ifr4513;
-                            if (cmp4512) {
-                                ifr4513 = true;
-                            } else {
-                                uint64_t ld4514 = buf3277[0];
-                                int64_t scalar4515 = (int64_t)ld4514;
-                                bool cmp4516 = (uint64_t)scalar4515 < (uint64_t)sel4506;
-                                ifr4513 = cmp4516;
-                            }
-                            bool t4517 = ifr4513 ^ true;
-                            int32_t t4518 = (int32_t)(uint8_t)t4517;
-                            ifr4509 = t4518;
-                        } else {
-                            ifr4509 = 1;
-                        }
-                        int32_t ifr4519;
-                        if (cmp4437) {
-                            uint64_t ld4520 = buf3276[8];
-                            int64_t scalar4521 = (int64_t)ld4520;
-                            bool cmp4522 = (uint64_t)scalar4521 < (uint64_t)scalar4165;
-                            bool ifr4523;
-                            if (cmp4522) {
-                                ifr4523 = true;
-                            } else {
-                                uint64_t ld4524 = buf3277[8];
-                                int64_t scalar4525 = (int64_t)ld4524;
-                                bool cmp4526 = (uint64_t)scalar4525 < (uint64_t)sel4506;
-                                ifr4523 = cmp4526;
-                            }
-                            int32_t sel4527 = ifr4523 ? 0 : ifr4509;
-                            ifr4519 = sel4527;
-                        } else {
-                            ifr4519 = ifr4509;
-                        }
-                        int32_t ifr4528;
-                        if (cmp4446) {
-                            uint64_t ld4529 = buf3276[16];
-                            int64_t scalar4530 = (int64_t)ld4529;
-                            bool cmp4531 = (uint64_t)scalar4530 < (uint64_t)scalar4165;
-                            bool ifr4532;
-                            if (cmp4531) {
-                                ifr4532 = true;
-                            } else {
-                                uint64_t ld4533 = buf3277[16];
-                                int64_t scalar4534 = (int64_t)ld4533;
-                                bool cmp4535 = (uint64_t)scalar4534 < (uint64_t)sel4506;
-                                ifr4532 = cmp4535;
-                            }
-                            int32_t sel4536 = ifr4532 ? 0 : ifr4519;
-                            ifr4528 = sel4536;
-                        } else {
-                            ifr4528 = ifr4519;
-                        }
-                        int32_t ifr4537;
-                        if (cmp4455) {
-                            uint64_t ld4538 = buf3276[24];
-                            int64_t scalar4539 = (int64_t)ld4538;
-                            bool cmp4540 = (uint64_t)scalar4539 < (uint64_t)scalar4165;
-                            bool ifr4541;
-                            if (cmp4540) {
-                                ifr4541 = true;
-                            } else {
-                                uint64_t ld4542 = buf3277[24];
-                                int64_t scalar4543 = (int64_t)ld4542;
-                                bool cmp4544 = (uint64_t)scalar4543 < (uint64_t)sel4506;
-                                ifr4541 = cmp4544;
-                            }
-                            int32_t sel4545 = ifr4541 ? 0 : ifr4528;
-                            ifr4537 = sel4545;
-                        } else {
-                            ifr4537 = ifr4528;
-                        }
-                        int32_t ifr4546;
-                        if (cmp4464) {
-                            uint64_t ld4547 = buf3276[32];
-                            int64_t scalar4548 = (int64_t)ld4547;
-                            bool cmp4549 = (uint64_t)scalar4548 < (uint64_t)scalar4165;
-                            bool ifr4550;
-                            if (cmp4549) {
-                                ifr4550 = true;
-                            } else {
-                                uint64_t ld4551 = buf3277[32];
-                                int64_t scalar4552 = (int64_t)ld4551;
-                                bool cmp4553 = (uint64_t)scalar4552 < (uint64_t)sel4506;
-                                ifr4550 = cmp4553;
-                            }
-                            int32_t sel4554 = ifr4550 ? 0 : ifr4537;
-                            ifr4546 = sel4554;
-                        } else {
-                            ifr4546 = ifr4537;
-                        }
-                        int32_t ifr4555;
-                        if (cmp4473) {
-                            uint64_t ld4556 = buf3276[40];
-                            int64_t scalar4557 = (int64_t)ld4556;
-                            bool cmp4558 = (uint64_t)scalar4557 < (uint64_t)scalar4165;
-                            bool ifr4559;
-                            if (cmp4558) {
-                                ifr4559 = true;
-                            } else {
-                                uint64_t ld4560 = buf3277[40];
-                                int64_t scalar4561 = (int64_t)ld4560;
-                                bool cmp4562 = (uint64_t)scalar4561 < (uint64_t)sel4506;
-                                ifr4559 = cmp4562;
-                            }
-                            int32_t sel4563 = ifr4559 ? 0 : ifr4546;
-                            ifr4555 = sel4563;
-                        } else {
-                            ifr4555 = ifr4546;
-                        }
-                        int32_t ifr4564;
-                        if (cmp4482) {
-                            uint64_t ld4565 = buf3276[48];
-                            int64_t scalar4566 = (int64_t)ld4565;
-                            bool cmp4567 = (uint64_t)scalar4566 < (uint64_t)scalar4165;
-                            bool ifr4568;
-                            if (cmp4567) {
-                                ifr4568 = true;
-                            } else {
-                                uint64_t ld4569 = buf3277[48];
-                                int64_t scalar4570 = (int64_t)ld4569;
-                                bool cmp4571 = (uint64_t)scalar4570 < (uint64_t)sel4506;
-                                ifr4568 = cmp4571;
-                            }
-                            int32_t sel4572 = ifr4568 ? 0 : ifr4555;
-                            ifr4564 = sel4572;
-                        } else {
-                            ifr4564 = ifr4555;
-                        }
-                        int32_t ifr4573;
-                        if (cmp4491) {
-                            uint64_t ld4574 = buf3276[56];
-                            int64_t scalar4575 = (int64_t)ld4574;
-                            bool cmp4576 = (uint64_t)scalar4575 < (uint64_t)scalar4165;
-                            bool ifr4577;
-                            if (cmp4576) {
-                                ifr4577 = true;
-                            } else {
-                                uint64_t ld4578 = buf3277[56];
-                                int64_t scalar4579 = (int64_t)ld4578;
-                                bool cmp4580 = (uint64_t)scalar4579 < (uint64_t)sel4506;
-                                ifr4577 = cmp4580;
-                            }
-                            int32_t sel4581 = ifr4577 ? 0 : ifr4564;
-                            ifr4573 = sel4581;
-                        } else {
-                            ifr4573 = ifr4564;
-                        }
-                        bool cmp4582 = ifr4573 == 0;
-                        if (cmp4582) {
-                            int64_t s4583 = asc_get_system_cycle();
-                            int64_t t4584 = (int64_t)((uint64_t)s4583 + (uint64_t)8);
-                            while (true) {
-                                int64_t s4585 = asc_get_system_cycle();
-                                bool cmp4586 = s4585 < t4584;
-                                if (!cmp4586) break;
-                            }
-                        }
-                        wh4507 = ifr4573;
-                    }
-                    asc_sync_data_barrier(mem_dsb_t::DSB_ALL);
-                    asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                    asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                }
-                asc_sync();
-                ffts_cross_core_sync(PIPE_MTE2, ca_get_ffts_config(7, 0));
-                asc_sync_block_wait(PIPE_MTE2, 7);
-                if (cmp3761) {
-                    int64_t t4587 = (int64_t)ld3950;
-                    bool cmp4588 = t3760 < t4587;
-                    int32_t ifr4589;
-                    if (cmp4588) {
-                        int32_t t4590 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                        int32_t t4591 = (int32_t)t3760;
-                        int32_t t4592 = (int32_t)((uint32_t)t4590 + (uint32_t)t4591);
-                        int32_t t4593 = (int32_t)((uint32_t)t4592 + (uint32_t)1);
-                        int64_t t4594 = t3760;
-                        int64_t ld4595 = gm45[t4594];
-                        int32_t t4596 = (int32_t)ld4595;
-                        int32_t t4597 = (int32_t)((uint32_t)t4596 + (uint32_t)1);
-                        int32_t t4598 = (t4597 < t4593 ? t4597 : t4593);
-                        int32_t t4599 = (t4598 > 0 ? t4598 : 0);
-                        ifr4589 = t4599;
-                    } else {
-                        ifr4589 = 0;
-                    }
-                    bool cmp4600 = ifr4589 <= 512;
-                    if (cmp4600) {
-                        asc_lock(PIPE_V, 0);
-                        dsv41_w9_ca_1_v1_kernel_vf45(ifr4589, (__ubuf__ int32_t*)buf3278, (__ubuf__ int32_t*)buf3279);
-                        asc_unlock(PIPE_V, 0);
-                    } else {
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf3280 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm52 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                        int64_t t4601 = (int64_t)((uint64_t)t3760 * (uint64_t)3072);
-                        int64_t t4602 = (int64_t)((uint64_t)t4168 + (uint64_t)t4601);
-                        int32_t t4603 = t3841 % 8;
-                        bool cmp4604 = t4603 != 0;
-                        bool cmp4605 = t4603 < 0;
-                        bool t4606 = cmp4604 & cmp4605;
-                        int32_t sel4607 = t4606 ? 8 : 0;
-                        int32_t t4608 = t4603 + sel4607;
-                        int64_t t4609 = (int64_t)t4608;
-                        int64_t t4610 = t4608;
-                        uint64_t ld4611 = buf3280[t4610];
-                        int64_t scalar4612 = (int64_t)ld4611;
-                        int64_t t4613 = (int64_t)((uint64_t)scalar4612 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4614 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4613);
-                        int64_t t4615 = (int64_t)((uint64_t)t4613 + (uint64_t)1024);
-                        __gm__ int32_t* root4616 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4615);
-                        int64_t t4617 = t4609 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4617), (__gm__ uint16_t*)((__gm__ uint8_t*)root4614 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4618 = t4609 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4618), (__gm__ int32_t*)((__gm__ uint8_t*)root4616 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4619 = t4177 % 8;
-                        bool cmp4620 = t4619 != 0;
-                        bool cmp4621 = t4619 < 0;
-                        bool t4622 = cmp4620 & cmp4621;
-                        int32_t sel4623 = t4622 ? 8 : 0;
-                        int32_t t4624 = t4619 + sel4623;
-                        int64_t t4625 = (int64_t)t4624;
-                        int64_t t4626 = t4624;
-                        uint64_t ld4627 = buf3280[t4626];
-                        int64_t scalar4628 = (int64_t)ld4627;
-                        int64_t t4629 = (int64_t)((uint64_t)scalar4628 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4630 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4629);
-                        int64_t t4631 = (int64_t)((uint64_t)t4629 + (uint64_t)1024);
-                        __gm__ int32_t* root4632 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4631);
-                        int64_t t4633 = t4625 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4633), (__gm__ uint16_t*)((__gm__ uint8_t*)root4630 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4634 = t4625 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4634), (__gm__ int32_t*)((__gm__ uint8_t*)root4632 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4635 = (int32_t)((uint32_t)t3841 + (uint32_t)2);
-                        int32_t t4636 = t4635 % 8;
-                        bool cmp4637 = t4636 != 0;
-                        bool cmp4638 = t4636 < 0;
-                        bool t4639 = cmp4637 & cmp4638;
-                        int32_t sel4640 = t4639 ? 8 : 0;
-                        int32_t t4641 = t4636 + sel4640;
-                        int64_t t4642 = (int64_t)t4641;
-                        int64_t t4643 = t4641;
-                        uint64_t ld4644 = buf3280[t4643];
-                        int64_t scalar4645 = (int64_t)ld4644;
-                        int64_t t4646 = (int64_t)((uint64_t)scalar4645 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4647 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4646);
-                        int64_t t4648 = (int64_t)((uint64_t)t4646 + (uint64_t)1024);
-                        __gm__ int32_t* root4649 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4648);
-                        int64_t t4650 = t4642 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4650), (__gm__ uint16_t*)((__gm__ uint8_t*)root4647 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4651 = t4642 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4651), (__gm__ int32_t*)((__gm__ uint8_t*)root4649 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4652 = (int32_t)((uint32_t)t3841 + (uint32_t)3);
-                        int32_t t4653 = t4652 % 8;
-                        bool cmp4654 = t4653 != 0;
-                        bool cmp4655 = t4653 < 0;
-                        bool t4656 = cmp4654 & cmp4655;
-                        int32_t sel4657 = t4656 ? 8 : 0;
-                        int32_t t4658 = t4653 + sel4657;
-                        int64_t t4659 = (int64_t)t4658;
-                        int64_t t4660 = t4658;
-                        uint64_t ld4661 = buf3280[t4660];
-                        int64_t scalar4662 = (int64_t)ld4661;
-                        int64_t t4663 = (int64_t)((uint64_t)scalar4662 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4664 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4663);
-                        int64_t t4665 = (int64_t)((uint64_t)t4663 + (uint64_t)1024);
-                        __gm__ int32_t* root4666 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4665);
-                        int64_t t4667 = t4659 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4667), (__gm__ uint16_t*)((__gm__ uint8_t*)root4664 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4668 = t4659 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4668), (__gm__ int32_t*)((__gm__ uint8_t*)root4666 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4669 = (int32_t)((uint32_t)t3841 + (uint32_t)4);
-                        int32_t t4670 = t4669 % 8;
-                        bool cmp4671 = t4670 != 0;
-                        bool cmp4672 = t4670 < 0;
-                        bool t4673 = cmp4671 & cmp4672;
-                        int32_t sel4674 = t4673 ? 8 : 0;
-                        int32_t t4675 = t4670 + sel4674;
-                        int64_t t4676 = (int64_t)t4675;
-                        int64_t t4677 = t4675;
-                        uint64_t ld4678 = buf3280[t4677];
-                        int64_t scalar4679 = (int64_t)ld4678;
-                        int64_t t4680 = (int64_t)((uint64_t)scalar4679 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4681 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4680);
-                        int64_t t4682 = (int64_t)((uint64_t)t4680 + (uint64_t)1024);
-                        __gm__ int32_t* root4683 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4682);
-                        int64_t t4684 = t4676 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4684), (__gm__ uint16_t*)((__gm__ uint8_t*)root4681 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4685 = t4676 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4685), (__gm__ int32_t*)((__gm__ uint8_t*)root4683 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4686 = (int32_t)((uint32_t)t3841 + (uint32_t)5);
-                        int32_t t4687 = t4686 % 8;
-                        bool cmp4688 = t4687 != 0;
-                        bool cmp4689 = t4687 < 0;
-                        bool t4690 = cmp4688 & cmp4689;
-                        int32_t sel4691 = t4690 ? 8 : 0;
-                        int32_t t4692 = t4687 + sel4691;
-                        int64_t t4693 = (int64_t)t4692;
-                        int64_t t4694 = t4692;
-                        uint64_t ld4695 = buf3280[t4694];
-                        int64_t scalar4696 = (int64_t)ld4695;
-                        int64_t t4697 = (int64_t)((uint64_t)scalar4696 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4698 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4697);
-                        int64_t t4699 = (int64_t)((uint64_t)t4697 + (uint64_t)1024);
-                        __gm__ int32_t* root4700 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4699);
-                        int64_t t4701 = t4693 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4701), (__gm__ uint16_t*)((__gm__ uint8_t*)root4698 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4702 = t4693 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4702), (__gm__ int32_t*)((__gm__ uint8_t*)root4700 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4703 = (int32_t)((uint32_t)t3841 + (uint32_t)6);
-                        int32_t t4704 = t4703 % 8;
-                        bool cmp4705 = t4704 != 0;
-                        bool cmp4706 = t4704 < 0;
-                        bool t4707 = cmp4705 & cmp4706;
-                        int32_t sel4708 = t4707 ? 8 : 0;
-                        int32_t t4709 = t4704 + sel4708;
-                        int64_t t4710 = (int64_t)t4709;
-                        int64_t t4711 = t4709;
-                        uint64_t ld4712 = buf3280[t4711];
-                        int64_t scalar4713 = (int64_t)ld4712;
-                        int64_t t4714 = (int64_t)((uint64_t)scalar4713 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4715 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4714);
-                        int64_t t4716 = (int64_t)((uint64_t)t4714 + (uint64_t)1024);
-                        __gm__ int32_t* root4717 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4716);
-                        int64_t t4718 = t4710 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4718), (__gm__ uint16_t*)((__gm__ uint8_t*)root4715 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4719 = t4710 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4719), (__gm__ int32_t*)((__gm__ uint8_t*)root4717 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t4720 = (int32_t)((uint32_t)t3841 + (uint32_t)7);
-                        int32_t t4721 = t4720 % 8;
-                        bool cmp4722 = t4721 != 0;
-                        bool cmp4723 = t4721 < 0;
-                        bool t4724 = cmp4722 & cmp4723;
-                        int32_t sel4725 = t4724 ? 8 : 0;
-                        int32_t t4726 = t4721 + sel4725;
-                        int64_t t4727 = (int64_t)t4726;
-                        int64_t t4728 = t4726;
-                        uint64_t ld4729 = buf3280[t4728];
-                        int64_t scalar4730 = (int64_t)ld4729;
-                        int64_t t4731 = (int64_t)((uint64_t)scalar4730 + (uint64_t)t4602);
-                        __gm__ uint16_t* root4732 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4731);
-                        int64_t t4733 = (int64_t)((uint64_t)t4731 + (uint64_t)1024);
-                        __gm__ int32_t* root4734 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4733);
-                        int64_t t4735 = t4727 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3281 + t4735), (__gm__ uint16_t*)((__gm__ uint8_t*)root4732 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t4736 = t4727 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf3282 + t4736), (__gm__ int32_t*)((__gm__ uint8_t*)root4734 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        asc_sync();
-                        dsv41_w9_ca_1_v1_kernel_vf46((__ubuf__ uint16_t*)buf3281, (__ubuf__ uint16_t*)buf3283);
-                        dsv41_w9_ca_1_v1_kernel_vf47((__ubuf__ uint16_t*)buf3284, (__ubuf__ uint16_t*)buf3283, (__ubuf__ uint16_t*)buf3285);
-                        asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf48>(dim3(512), (__ubuf__ uint16_t*)buf3285, t3958, (__ubuf__ int32_t*)buf3282, (__ubuf__ int32_t*)buf3278);
-                        buf3279[0] = 512;
-                        asc_sync();
-                    }
-                    int64_t t4737 = (int64_t)((uint64_t)t3760 * (uint64_t)16384);
-                    int64_t t4738 = (int64_t)((uint64_t)t4737 / (uint64_t)8);
-                    int64_t t4739 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm48) + (uint64_t)t4738);
-                    __gm__ int32_t* root4740 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4739);
-                    __ubuf__ int32_t* view_root4741 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3278) + 0);
-                    asc_lock(PIPE_MTE3, 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4740 + 0, (__ubuf__ int32_t*)view_root4741 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 0);
-                    int64_t t4742 = (int64_t)((uint64_t)t3760 * (uint64_t)32);
-                    int64_t t4743 = (int64_t)((uint64_t)t4742 / (uint64_t)8);
-                    int64_t t4744 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm49) + (uint64_t)t4743);
-                    __gm__ int32_t* root4745 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t4744);
-                    __ubuf__ int32_t* view_root4746 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3279) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root4745 + 0, (__ubuf__ int32_t*)view_root4746 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                } else {
-                    bool cmp4747 = t3760 < 2 * ca_m::kM;
-                    if (cmp4747) {
-                        int64_t t4748 = (int64_t)((uint64_t)t3760 - (uint64_t)ca_m::kM);
-                        int64_t t4749 = (int64_t)ld3950;
-                        bool cmp4750 = t4748 < t4749;
-                        int32_t ifr4751;
-                        if (cmp4750) {
-                            int64_t t4752 = t4748;
-                            int64_t ld4753 = gm45[t4752];
-                            int32_t t4754 = (int32_t)ld4753;
-                            int32_t t4755 = (int32_t)((uint32_t)t4754 + (uint32_t)1);
-                            int32_t t4756 = (int32_t)((uint32_t)ld3949 - (uint32_t)ld3950);
-                            int32_t t4757 = (int32_t)t4748;
-                            int32_t t4758 = (int32_t)((uint32_t)t4756 + (uint32_t)t4757);
-                            int32_t t4759 = (int32_t)((uint32_t)t4758 + (uint32_t)1);
-                            int32_t t4760 = (t4755 < t4759 ? t4755 : t4759);
-                            int32_t t4761 = (t4760 > 0 ? t4760 : 0);
-                            ifr4751 = t4761;
-                        } else {
-                            ifr4751 = 0;
-                        }
-                        int32_t t4762 = (int32_t)((uint32_t)ifr4751 + (uint32_t)7);
-                        int32_t t4763 = t4762 % 8;
-                        bool cmp4764 = t4763 != 0;
-                        bool cmp4765 = t4763 < 0;
-                        bool t4766 = cmp4764 & cmp4765;
-                        int32_t t4767 = t4762 / 8;
-                        int32_t t4768 = (int32_t)(uint8_t)t4766;
-                        int32_t t4769 = (int32_t)((uint32_t)t4767 - (uint32_t)t4768);
-                        bool cmp4770 = t4769 <= 2048;
-                        if (cmp4770) {
-                            asc_lock(PIPE_V, 5);
-                            dsv41_w9_ca_1_v1_kernel_vf49(t4769, (__ubuf__ int32_t*)buf3286, (__ubuf__ int32_t*)buf3287);
-                            asc_unlock(PIPE_V, 5);
-                        } else {
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf3288 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm52 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                            asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                            asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                            asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                            int32_t t4771 = (int32_t)((uint32_t)t3958 * (uint32_t)16);
-                            int64_t t4772 = (int64_t)((uint64_t)t4167 + ca_m::kWinReg2Off);
-                            int64_t t4773 = (int64_t)((uint64_t)t4748 * (uint64_t)8192);
-                            int64_t t4774 = (int64_t)((uint64_t)t4772 + (uint64_t)t4773);
-                            bool cmp4775 = t4771 <= 16384;
-                            if (cmp4775) {
-                                int32_t t4776 = (int32_t)((uint32_t)t4771 + (uint32_t)255);
-                                int32_t t4777 = t4776 % 256;
-                                bool cmp4778 = t4777 != 0;
-                                bool cmp4779 = t4777 < 0;
-                                bool t4780 = cmp4778 & cmp4779;
-                                int32_t t4781 = t4776 / 256;
-                                int32_t t4782 = (int32_t)(uint8_t)t4780;
-                                int32_t t4783 = (int32_t)((uint32_t)t4781 - (uint32_t)t4782);
-                                int32_t t4784 = (int32_t)((uint32_t)t4783 * (uint32_t)256);
-                                int32_t t4785 = t3841 % 8;
-                                bool cmp4786 = t4785 != 0;
-                                bool cmp4787 = t4785 < 0;
-                                bool t4788 = cmp4786 & cmp4787;
-                                int32_t sel4789 = t4788 ? 8 : 0;
-                                int32_t t4790 = t4785 + sel4789;
-                                int32_t t4791 = (int32_t)((uint32_t)t3958 * (uint32_t)t4790);
-                                int32_t t4792 = t4791 % 8;
-                                bool cmp4793 = t4792 != 0;
-                                bool cmp4794 = t4792 < 0;
-                                bool t4795 = cmp4793 & cmp4794;
-                                int32_t t4796 = t4791 / 8;
-                                int32_t t4797 = (int32_t)(uint8_t)t4795;
-                                int32_t t4798 = (int32_t)((uint32_t)t4796 - (uint32_t)t4797);
-                                int32_t t4799 = t4790 + 1;
-                                int32_t t4800 = (int32_t)((uint32_t)t3958 * (uint32_t)t4799);
-                                int32_t t4801 = t4800 % 8;
-                                bool cmp4802 = t4801 != 0;
-                                bool cmp4803 = t4801 < 0;
-                                bool t4804 = cmp4802 & cmp4803;
-                                int32_t t4805 = t4800 / 8;
-                                int32_t t4806 = (int32_t)(uint8_t)t4804;
-                                int32_t t4807 = (int32_t)((uint32_t)t4805 - (uint32_t)t4806);
-                                int32_t t4808 = (int32_t)((uint32_t)t4798 * (uint32_t)16);
-                                int32_t t4809 = (int32_t)((uint32_t)t4807 - (uint32_t)t4798);
-                                int32_t t4810 = (int32_t)((uint32_t)t4809 * (uint32_t)16);
-                                int64_t t4811 = t4790;
-                                uint64_t ld4812 = buf3288[t4811];
-                                int64_t scalar4813 = (int64_t)ld4812;
-                                int64_t t4814 = (int64_t)((uint64_t)scalar4813 + (uint64_t)t4774);
-                                __gm__ uint16_t* root4815 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4814);
-                                int64_t t4816 = (int64_t)t4808;
-                                int64_t t4817 = (int64_t)t4810;
-                                int64_t t4818 = (int64_t)((uint64_t)t4816 * (uint64_t)2);
-                                int64_t t4819 = (int64_t)((uint64_t)t4817 * (uint64_t)2);
-                                bool cmp4820 = t4819 == 0;
-                                bool cmp4821 = t4819 != 0;
-                                int64_t t4822 = (int64_t)(uint8_t)cmp4821;
-                                int64_t sel4823 = cmp4820 ? 2 : t4819;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t4818), (__gm__ uint16_t*)((__gm__ uint8_t*)root4815 + 0), t4822, sel4823, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t4824 = t4177 % 8;
-                                bool cmp4825 = t4824 != 0;
-                                bool cmp4826 = t4824 < 0;
-                                bool t4827 = cmp4825 & cmp4826;
-                                int32_t sel4828 = t4827 ? 8 : 0;
-                                int32_t t4829 = t4824 + sel4828;
-                                int32_t t4830 = (int32_t)((uint32_t)t3958 * (uint32_t)t4829);
-                                int32_t t4831 = t4830 % 8;
-                                bool cmp4832 = t4831 != 0;
-                                bool cmp4833 = t4831 < 0;
-                                bool t4834 = cmp4832 & cmp4833;
-                                int32_t t4835 = t4830 / 8;
-                                int32_t t4836 = (int32_t)(uint8_t)t4834;
-                                int32_t t4837 = (int32_t)((uint32_t)t4835 - (uint32_t)t4836);
-                                int32_t t4838 = t4829 + 1;
-                                int32_t t4839 = (int32_t)((uint32_t)t3958 * (uint32_t)t4838);
-                                int32_t t4840 = t4839 % 8;
-                                bool cmp4841 = t4840 != 0;
-                                bool cmp4842 = t4840 < 0;
-                                bool t4843 = cmp4841 & cmp4842;
-                                int32_t t4844 = t4839 / 8;
-                                int32_t t4845 = (int32_t)(uint8_t)t4843;
-                                int32_t t4846 = (int32_t)((uint32_t)t4844 - (uint32_t)t4845);
-                                int32_t t4847 = (int32_t)((uint32_t)t4837 * (uint32_t)16);
-                                int32_t t4848 = (int32_t)((uint32_t)t4846 - (uint32_t)t4837);
-                                int32_t t4849 = (int32_t)((uint32_t)t4848 * (uint32_t)16);
-                                int64_t t4850 = t4829;
-                                uint64_t ld4851 = buf3288[t4850];
-                                int64_t scalar4852 = (int64_t)ld4851;
-                                int64_t t4853 = (int64_t)((uint64_t)scalar4852 + (uint64_t)t4774);
-                                __gm__ uint16_t* root4854 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4853);
-                                int64_t t4855 = (int64_t)t4847;
-                                int64_t t4856 = (int64_t)t4849;
-                                int64_t t4857 = (int64_t)((uint64_t)t4855 * (uint64_t)2);
-                                int64_t t4858 = (int64_t)((uint64_t)t4856 * (uint64_t)2);
-                                bool cmp4859 = t4858 == 0;
-                                bool cmp4860 = t4858 != 0;
-                                int64_t t4861 = (int64_t)(uint8_t)cmp4860;
-                                int64_t sel4862 = cmp4859 ? 2 : t4858;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t4857), (__gm__ uint16_t*)((__gm__ uint8_t*)root4854 + 0), t4861, sel4862, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t4863 = (int32_t)((uint32_t)t3841 + (uint32_t)2);
-                                int32_t t4864 = t4863 % 8;
-                                bool cmp4865 = t4864 != 0;
-                                bool cmp4866 = t4864 < 0;
-                                bool t4867 = cmp4865 & cmp4866;
-                                int32_t sel4868 = t4867 ? 8 : 0;
-                                int32_t t4869 = t4864 + sel4868;
-                                int32_t t4870 = (int32_t)((uint32_t)t3958 * (uint32_t)t4869);
-                                int32_t t4871 = t4870 % 8;
-                                bool cmp4872 = t4871 != 0;
-                                bool cmp4873 = t4871 < 0;
-                                bool t4874 = cmp4872 & cmp4873;
-                                int32_t t4875 = t4870 / 8;
-                                int32_t t4876 = (int32_t)(uint8_t)t4874;
-                                int32_t t4877 = (int32_t)((uint32_t)t4875 - (uint32_t)t4876);
-                                int32_t t4878 = t4869 + 1;
-                                int32_t t4879 = (int32_t)((uint32_t)t3958 * (uint32_t)t4878);
-                                int32_t t4880 = t4879 % 8;
-                                bool cmp4881 = t4880 != 0;
-                                bool cmp4882 = t4880 < 0;
-                                bool t4883 = cmp4881 & cmp4882;
-                                int32_t t4884 = t4879 / 8;
-                                int32_t t4885 = (int32_t)(uint8_t)t4883;
-                                int32_t t4886 = (int32_t)((uint32_t)t4884 - (uint32_t)t4885);
-                                int32_t t4887 = (int32_t)((uint32_t)t4877 * (uint32_t)16);
-                                int32_t t4888 = (int32_t)((uint32_t)t4886 - (uint32_t)t4877);
-                                int32_t t4889 = (int32_t)((uint32_t)t4888 * (uint32_t)16);
-                                int64_t t4890 = t4869;
-                                uint64_t ld4891 = buf3288[t4890];
-                                int64_t scalar4892 = (int64_t)ld4891;
-                                int64_t t4893 = (int64_t)((uint64_t)scalar4892 + (uint64_t)t4774);
-                                __gm__ uint16_t* root4894 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4893);
-                                int64_t t4895 = (int64_t)t4887;
-                                int64_t t4896 = (int64_t)t4889;
-                                int64_t t4897 = (int64_t)((uint64_t)t4895 * (uint64_t)2);
-                                int64_t t4898 = (int64_t)((uint64_t)t4896 * (uint64_t)2);
-                                bool cmp4899 = t4898 == 0;
-                                bool cmp4900 = t4898 != 0;
-                                int64_t t4901 = (int64_t)(uint8_t)cmp4900;
-                                int64_t sel4902 = cmp4899 ? 2 : t4898;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t4897), (__gm__ uint16_t*)((__gm__ uint8_t*)root4894 + 0), t4901, sel4902, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t4903 = (int32_t)((uint32_t)t3841 + (uint32_t)3);
-                                int32_t t4904 = t4903 % 8;
-                                bool cmp4905 = t4904 != 0;
-                                bool cmp4906 = t4904 < 0;
-                                bool t4907 = cmp4905 & cmp4906;
-                                int32_t sel4908 = t4907 ? 8 : 0;
-                                int32_t t4909 = t4904 + sel4908;
-                                int32_t t4910 = (int32_t)((uint32_t)t3958 * (uint32_t)t4909);
-                                int32_t t4911 = t4910 % 8;
-                                bool cmp4912 = t4911 != 0;
-                                bool cmp4913 = t4911 < 0;
-                                bool t4914 = cmp4912 & cmp4913;
-                                int32_t t4915 = t4910 / 8;
-                                int32_t t4916 = (int32_t)(uint8_t)t4914;
-                                int32_t t4917 = (int32_t)((uint32_t)t4915 - (uint32_t)t4916);
-                                int32_t t4918 = t4909 + 1;
-                                int32_t t4919 = (int32_t)((uint32_t)t3958 * (uint32_t)t4918);
-                                int32_t t4920 = t4919 % 8;
-                                bool cmp4921 = t4920 != 0;
-                                bool cmp4922 = t4920 < 0;
-                                bool t4923 = cmp4921 & cmp4922;
-                                int32_t t4924 = t4919 / 8;
-                                int32_t t4925 = (int32_t)(uint8_t)t4923;
-                                int32_t t4926 = (int32_t)((uint32_t)t4924 - (uint32_t)t4925);
-                                int32_t t4927 = (int32_t)((uint32_t)t4917 * (uint32_t)16);
-                                int32_t t4928 = (int32_t)((uint32_t)t4926 - (uint32_t)t4917);
-                                int32_t t4929 = (int32_t)((uint32_t)t4928 * (uint32_t)16);
-                                int64_t t4930 = t4909;
-                                uint64_t ld4931 = buf3288[t4930];
-                                int64_t scalar4932 = (int64_t)ld4931;
-                                int64_t t4933 = (int64_t)((uint64_t)scalar4932 + (uint64_t)t4774);
-                                __gm__ uint16_t* root4934 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4933);
-                                int64_t t4935 = (int64_t)t4927;
-                                int64_t t4936 = (int64_t)t4929;
-                                int64_t t4937 = (int64_t)((uint64_t)t4935 * (uint64_t)2);
-                                int64_t t4938 = (int64_t)((uint64_t)t4936 * (uint64_t)2);
-                                bool cmp4939 = t4938 == 0;
-                                bool cmp4940 = t4938 != 0;
-                                int64_t t4941 = (int64_t)(uint8_t)cmp4940;
-                                int64_t sel4942 = cmp4939 ? 2 : t4938;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t4937), (__gm__ uint16_t*)((__gm__ uint8_t*)root4934 + 0), t4941, sel4942, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t4943 = (int32_t)((uint32_t)t3841 + (uint32_t)4);
-                                int32_t t4944 = t4943 % 8;
-                                bool cmp4945 = t4944 != 0;
-                                bool cmp4946 = t4944 < 0;
-                                bool t4947 = cmp4945 & cmp4946;
-                                int32_t sel4948 = t4947 ? 8 : 0;
-                                int32_t t4949 = t4944 + sel4948;
-                                int32_t t4950 = (int32_t)((uint32_t)t3958 * (uint32_t)t4949);
-                                int32_t t4951 = t4950 % 8;
-                                bool cmp4952 = t4951 != 0;
-                                bool cmp4953 = t4951 < 0;
-                                bool t4954 = cmp4952 & cmp4953;
-                                int32_t t4955 = t4950 / 8;
-                                int32_t t4956 = (int32_t)(uint8_t)t4954;
-                                int32_t t4957 = (int32_t)((uint32_t)t4955 - (uint32_t)t4956);
-                                int32_t t4958 = t4949 + 1;
-                                int32_t t4959 = (int32_t)((uint32_t)t3958 * (uint32_t)t4958);
-                                int32_t t4960 = t4959 % 8;
-                                bool cmp4961 = t4960 != 0;
-                                bool cmp4962 = t4960 < 0;
-                                bool t4963 = cmp4961 & cmp4962;
-                                int32_t t4964 = t4959 / 8;
-                                int32_t t4965 = (int32_t)(uint8_t)t4963;
-                                int32_t t4966 = (int32_t)((uint32_t)t4964 - (uint32_t)t4965);
-                                int32_t t4967 = (int32_t)((uint32_t)t4957 * (uint32_t)16);
-                                int32_t t4968 = (int32_t)((uint32_t)t4966 - (uint32_t)t4957);
-                                int32_t t4969 = (int32_t)((uint32_t)t4968 * (uint32_t)16);
-                                int64_t t4970 = t4949;
-                                uint64_t ld4971 = buf3288[t4970];
-                                int64_t scalar4972 = (int64_t)ld4971;
-                                int64_t t4973 = (int64_t)((uint64_t)scalar4972 + (uint64_t)t4774);
-                                __gm__ uint16_t* root4974 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t4973);
-                                int64_t t4975 = (int64_t)t4967;
-                                int64_t t4976 = (int64_t)t4969;
-                                int64_t t4977 = (int64_t)((uint64_t)t4975 * (uint64_t)2);
-                                int64_t t4978 = (int64_t)((uint64_t)t4976 * (uint64_t)2);
-                                bool cmp4979 = t4978 == 0;
-                                bool cmp4980 = t4978 != 0;
-                                int64_t t4981 = (int64_t)(uint8_t)cmp4980;
-                                int64_t sel4982 = cmp4979 ? 2 : t4978;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t4977), (__gm__ uint16_t*)((__gm__ uint8_t*)root4974 + 0), t4981, sel4982, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t4983 = (int32_t)((uint32_t)t3841 + (uint32_t)5);
-                                int32_t t4984 = t4983 % 8;
-                                bool cmp4985 = t4984 != 0;
-                                bool cmp4986 = t4984 < 0;
-                                bool t4987 = cmp4985 & cmp4986;
-                                int32_t sel4988 = t4987 ? 8 : 0;
-                                int32_t t4989 = t4984 + sel4988;
-                                int32_t t4990 = (int32_t)((uint32_t)t3958 * (uint32_t)t4989);
-                                int32_t t4991 = t4990 % 8;
-                                bool cmp4992 = t4991 != 0;
-                                bool cmp4993 = t4991 < 0;
-                                bool t4994 = cmp4992 & cmp4993;
-                                int32_t t4995 = t4990 / 8;
-                                int32_t t4996 = (int32_t)(uint8_t)t4994;
-                                int32_t t4997 = (int32_t)((uint32_t)t4995 - (uint32_t)t4996);
-                                int32_t t4998 = t4989 + 1;
-                                int32_t t4999 = (int32_t)((uint32_t)t3958 * (uint32_t)t4998);
-                                int32_t t5000 = t4999 % 8;
-                                bool cmp5001 = t5000 != 0;
-                                bool cmp5002 = t5000 < 0;
-                                bool t5003 = cmp5001 & cmp5002;
-                                int32_t t5004 = t4999 / 8;
-                                int32_t t5005 = (int32_t)(uint8_t)t5003;
-                                int32_t t5006 = (int32_t)((uint32_t)t5004 - (uint32_t)t5005);
-                                int32_t t5007 = (int32_t)((uint32_t)t4997 * (uint32_t)16);
-                                int32_t t5008 = (int32_t)((uint32_t)t5006 - (uint32_t)t4997);
-                                int32_t t5009 = (int32_t)((uint32_t)t5008 * (uint32_t)16);
-                                int64_t t5010 = t4989;
-                                uint64_t ld5011 = buf3288[t5010];
-                                int64_t scalar5012 = (int64_t)ld5011;
-                                int64_t t5013 = (int64_t)((uint64_t)scalar5012 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5014 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5013);
-                                int64_t t5015 = (int64_t)t5007;
-                                int64_t t5016 = (int64_t)t5009;
-                                int64_t t5017 = (int64_t)((uint64_t)t5015 * (uint64_t)2);
-                                int64_t t5018 = (int64_t)((uint64_t)t5016 * (uint64_t)2);
-                                bool cmp5019 = t5018 == 0;
-                                bool cmp5020 = t5018 != 0;
-                                int64_t t5021 = (int64_t)(uint8_t)cmp5020;
-                                int64_t sel5022 = cmp5019 ? 2 : t5018;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t5017), (__gm__ uint16_t*)((__gm__ uint8_t*)root5014 + 0), t5021, sel5022, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5023 = (int32_t)((uint32_t)t3841 + (uint32_t)6);
-                                int32_t t5024 = t5023 % 8;
-                                bool cmp5025 = t5024 != 0;
-                                bool cmp5026 = t5024 < 0;
-                                bool t5027 = cmp5025 & cmp5026;
-                                int32_t sel5028 = t5027 ? 8 : 0;
-                                int32_t t5029 = t5024 + sel5028;
-                                int32_t t5030 = (int32_t)((uint32_t)t3958 * (uint32_t)t5029);
-                                int32_t t5031 = t5030 % 8;
-                                bool cmp5032 = t5031 != 0;
-                                bool cmp5033 = t5031 < 0;
-                                bool t5034 = cmp5032 & cmp5033;
-                                int32_t t5035 = t5030 / 8;
-                                int32_t t5036 = (int32_t)(uint8_t)t5034;
-                                int32_t t5037 = (int32_t)((uint32_t)t5035 - (uint32_t)t5036);
-                                int32_t t5038 = t5029 + 1;
-                                int32_t t5039 = (int32_t)((uint32_t)t3958 * (uint32_t)t5038);
-                                int32_t t5040 = t5039 % 8;
-                                bool cmp5041 = t5040 != 0;
-                                bool cmp5042 = t5040 < 0;
-                                bool t5043 = cmp5041 & cmp5042;
-                                int32_t t5044 = t5039 / 8;
-                                int32_t t5045 = (int32_t)(uint8_t)t5043;
-                                int32_t t5046 = (int32_t)((uint32_t)t5044 - (uint32_t)t5045);
-                                int32_t t5047 = (int32_t)((uint32_t)t5037 * (uint32_t)16);
-                                int32_t t5048 = (int32_t)((uint32_t)t5046 - (uint32_t)t5037);
-                                int32_t t5049 = (int32_t)((uint32_t)t5048 * (uint32_t)16);
-                                int64_t t5050 = t5029;
-                                uint64_t ld5051 = buf3288[t5050];
-                                int64_t scalar5052 = (int64_t)ld5051;
-                                int64_t t5053 = (int64_t)((uint64_t)scalar5052 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5054 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5053);
-                                int64_t t5055 = (int64_t)t5047;
-                                int64_t t5056 = (int64_t)t5049;
-                                int64_t t5057 = (int64_t)((uint64_t)t5055 * (uint64_t)2);
-                                int64_t t5058 = (int64_t)((uint64_t)t5056 * (uint64_t)2);
-                                bool cmp5059 = t5058 == 0;
-                                bool cmp5060 = t5058 != 0;
-                                int64_t t5061 = (int64_t)(uint8_t)cmp5060;
-                                int64_t sel5062 = cmp5059 ? 2 : t5058;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t5057), (__gm__ uint16_t*)((__gm__ uint8_t*)root5054 + 0), t5061, sel5062, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5063 = (int32_t)((uint32_t)t3841 + (uint32_t)7);
-                                int32_t t5064 = t5063 % 8;
-                                bool cmp5065 = t5064 != 0;
-                                bool cmp5066 = t5064 < 0;
-                                bool t5067 = cmp5065 & cmp5066;
-                                int32_t sel5068 = t5067 ? 8 : 0;
-                                int32_t t5069 = t5064 + sel5068;
-                                int32_t t5070 = (int32_t)((uint32_t)t3958 * (uint32_t)t5069);
-                                int32_t t5071 = t5070 % 8;
-                                bool cmp5072 = t5071 != 0;
-                                bool cmp5073 = t5071 < 0;
-                                bool t5074 = cmp5072 & cmp5073;
-                                int32_t t5075 = t5070 / 8;
-                                int32_t t5076 = (int32_t)(uint8_t)t5074;
-                                int32_t t5077 = (int32_t)((uint32_t)t5075 - (uint32_t)t5076);
-                                int32_t t5078 = t5069 + 1;
-                                int32_t t5079 = (int32_t)((uint32_t)t3958 * (uint32_t)t5078);
-                                int32_t t5080 = t5079 % 8;
-                                bool cmp5081 = t5080 != 0;
-                                bool cmp5082 = t5080 < 0;
-                                bool t5083 = cmp5081 & cmp5082;
-                                int32_t t5084 = t5079 / 8;
-                                int32_t t5085 = (int32_t)(uint8_t)t5083;
-                                int32_t t5086 = (int32_t)((uint32_t)t5084 - (uint32_t)t5085);
-                                int32_t t5087 = (int32_t)((uint32_t)t5077 * (uint32_t)16);
-                                int32_t t5088 = (int32_t)((uint32_t)t5086 - (uint32_t)t5077);
-                                int32_t t5089 = (int32_t)((uint32_t)t5088 * (uint32_t)16);
-                                int64_t t5090 = t5069;
-                                uint64_t ld5091 = buf3288[t5090];
-                                int64_t scalar5092 = (int64_t)ld5091;
-                                int64_t t5093 = (int64_t)((uint64_t)scalar5092 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5094 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5093);
-                                int64_t t5095 = (int64_t)t5087;
-                                int64_t t5096 = (int64_t)t5089;
-                                int64_t t5097 = (int64_t)((uint64_t)t5095 * (uint64_t)2);
-                                int64_t t5098 = (int64_t)((uint64_t)t5096 * (uint64_t)2);
-                                bool cmp5099 = t5098 == 0;
-                                bool cmp5100 = t5098 != 0;
-                                int64_t t5101 = (int64_t)(uint8_t)cmp5100;
-                                int64_t sel5102 = cmp5099 ? 2 : t5098;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3289 + t5097), (__gm__ uint16_t*)((__gm__ uint8_t*)root5094 + 0), t5101, sel5102, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                asc_sync();
-                                bool cmp5103 = t4784 > t4771;
-                                if (cmp5103) {
-                                    asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf50>(dim3(256), t4771, t4784, (__ubuf__ uint16_t*)buf3289);
-                                    asc_sync();
-                                }
-                                int32_t t5104 = ifr4751 % 8;
-                                bool cmp5105 = t5104 != 0;
-                                bool cmp5106 = t5104 < 0;
-                                bool t5107 = cmp5105 & cmp5106;
-                                int32_t sel5108 = t5107 ? 8 : 0;
-                                int32_t t5109 = t5104 + sel5108;
-                                bool cmp5110 = t5109 != 0;
-                                if (cmp5110) {
-                                    int32_t t5111 = ifr4751 / 8;
-                                    int32_t t5112 = (int32_t)(uint8_t)t5107;
-                                    int32_t t5113 = (int32_t)((uint32_t)t5111 - (uint32_t)t5112);
-                                    uint16_t scalar5114 = (uint16_t)-1;
-                                    int64_t t5115 = t5113;
-                                    buf3289[t5115] = scalar5114;
-                                    asc_sync();
-                                }
-                                int32_t t5116 = t4784 % 256;
-                                bool cmp5117 = t5116 != 0;
-                                bool cmp5118 = t5116 < 0;
-                                bool t5119 = cmp5117 & cmp5118;
-                                int32_t t5120 = t4784 / 256;
-                                int32_t t5121 = (int32_t)(uint8_t)t5119;
-                                int32_t t5122 = (int32_t)((uint32_t)t5120 - (uint32_t)t5121);
-                                int32_t t5123 = (int32_t)((uint32_t)t4784 - (uint32_t)2047);
-                                int16_t t5124 = (int16_t)t5123;
-                                int32_t t5125 = t4784 % 128;
-                                bool cmp5126 = t5125 != 0;
-                                bool cmp5127 = t5125 < 0;
-                                bool t5128 = cmp5126 & cmp5127;
-                                int32_t t5129 = t4784 / 128;
-                                int32_t t5130 = (int32_t)(uint8_t)t5128;
-                                int32_t t5131 = (int32_t)((uint32_t)t5129 - (uint32_t)t5130);
-                                dsv41_w9_ca_1_v1_kernel_vf51((__ubuf__ uint16_t*)buf3289, t5122, t5124, (__ubuf__ uint16_t*)buf3290, t5131);
-                                dsv41_w9_ca_1_v1_kernel_vf52((__ubuf__ uint16_t*)buf3291, t5131, (__ubuf__ uint16_t*)buf3290, (__ubuf__ uint16_t*)buf3292);
-                                asc_lock(PIPE_V, 5);
-                                dsv41_w9_ca_1_v1_kernel_vf53((__ubuf__ uint16_t*)buf3292, (__ubuf__ int32_t*)buf3286, (__ubuf__ int32_t*)buf3287);
-                                asc_unlock(PIPE_V, 5);
-                            } else {
-                                int32_t t5132 = t3841 % 8;
-                                bool cmp5133 = t5132 != 0;
-                                bool cmp5134 = t5132 < 0;
-                                bool t5135 = cmp5133 & cmp5134;
-                                int32_t sel5136 = t5135 ? 8 : 0;
-                                int32_t t5137 = t5132 + sel5136;
-                                int64_t t5138 = (int64_t)t5137;
-                                int64_t t5139 = t5137;
-                                uint64_t ld5140 = buf3288[t5139];
-                                int64_t scalar5141 = (int64_t)ld5140;
-                                int64_t t5142 = (int64_t)((uint64_t)scalar5141 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5143 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5142);
-                                int64_t t5144 = (int64_t)((uint64_t)t5142 + (uint64_t)4096);
-                                __gm__ uint16_t* root5145 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5144);
-                                int64_t t5146 = t5138 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5146), (__gm__ uint16_t*)((__gm__ uint8_t*)root5143 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5146), (__gm__ uint16_t*)((__gm__ uint8_t*)root5145 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5147 = t4177 % 8;
-                                bool cmp5148 = t5147 != 0;
-                                bool cmp5149 = t5147 < 0;
-                                bool t5150 = cmp5148 & cmp5149;
-                                int32_t sel5151 = t5150 ? 8 : 0;
-                                int32_t t5152 = t5147 + sel5151;
-                                int64_t t5153 = (int64_t)t5152;
-                                int64_t t5154 = t5152;
-                                uint64_t ld5155 = buf3288[t5154];
-                                int64_t scalar5156 = (int64_t)ld5155;
-                                int64_t t5157 = (int64_t)((uint64_t)scalar5156 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5158 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5157);
-                                int64_t t5159 = (int64_t)((uint64_t)t5157 + (uint64_t)4096);
-                                __gm__ uint16_t* root5160 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5159);
-                                int64_t t5161 = t5153 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5161), (__gm__ uint16_t*)((__gm__ uint8_t*)root5158 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5161), (__gm__ uint16_t*)((__gm__ uint8_t*)root5160 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5162 = (int32_t)((uint32_t)t3841 + (uint32_t)2);
-                                int32_t t5163 = t5162 % 8;
-                                bool cmp5164 = t5163 != 0;
-                                bool cmp5165 = t5163 < 0;
-                                bool t5166 = cmp5164 & cmp5165;
-                                int32_t sel5167 = t5166 ? 8 : 0;
-                                int32_t t5168 = t5163 + sel5167;
-                                int64_t t5169 = (int64_t)t5168;
-                                int64_t t5170 = t5168;
-                                uint64_t ld5171 = buf3288[t5170];
-                                int64_t scalar5172 = (int64_t)ld5171;
-                                int64_t t5173 = (int64_t)((uint64_t)scalar5172 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5174 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5173);
-                                int64_t t5175 = (int64_t)((uint64_t)t5173 + (uint64_t)4096);
-                                __gm__ uint16_t* root5176 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5175);
-                                int64_t t5177 = t5169 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5177), (__gm__ uint16_t*)((__gm__ uint8_t*)root5174 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5177), (__gm__ uint16_t*)((__gm__ uint8_t*)root5176 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5178 = (int32_t)((uint32_t)t3841 + (uint32_t)3);
-                                int32_t t5179 = t5178 % 8;
-                                bool cmp5180 = t5179 != 0;
-                                bool cmp5181 = t5179 < 0;
-                                bool t5182 = cmp5180 & cmp5181;
-                                int32_t sel5183 = t5182 ? 8 : 0;
-                                int32_t t5184 = t5179 + sel5183;
-                                int64_t t5185 = (int64_t)t5184;
-                                int64_t t5186 = t5184;
-                                uint64_t ld5187 = buf3288[t5186];
-                                int64_t scalar5188 = (int64_t)ld5187;
-                                int64_t t5189 = (int64_t)((uint64_t)scalar5188 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5190 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5189);
-                                int64_t t5191 = (int64_t)((uint64_t)t5189 + (uint64_t)4096);
-                                __gm__ uint16_t* root5192 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5191);
-                                int64_t t5193 = t5185 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5193), (__gm__ uint16_t*)((__gm__ uint8_t*)root5190 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5193), (__gm__ uint16_t*)((__gm__ uint8_t*)root5192 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5194 = (int32_t)((uint32_t)t3841 + (uint32_t)4);
-                                int32_t t5195 = t5194 % 8;
-                                bool cmp5196 = t5195 != 0;
-                                bool cmp5197 = t5195 < 0;
-                                bool t5198 = cmp5196 & cmp5197;
-                                int32_t sel5199 = t5198 ? 8 : 0;
-                                int32_t t5200 = t5195 + sel5199;
-                                int64_t t5201 = (int64_t)t5200;
-                                int64_t t5202 = t5200;
-                                uint64_t ld5203 = buf3288[t5202];
-                                int64_t scalar5204 = (int64_t)ld5203;
-                                int64_t t5205 = (int64_t)((uint64_t)scalar5204 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5206 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5205);
-                                int64_t t5207 = (int64_t)((uint64_t)t5205 + (uint64_t)4096);
-                                __gm__ uint16_t* root5208 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5207);
-                                int64_t t5209 = t5201 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5209), (__gm__ uint16_t*)((__gm__ uint8_t*)root5206 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5209), (__gm__ uint16_t*)((__gm__ uint8_t*)root5208 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5210 = (int32_t)((uint32_t)t3841 + (uint32_t)5);
-                                int32_t t5211 = t5210 % 8;
-                                bool cmp5212 = t5211 != 0;
-                                bool cmp5213 = t5211 < 0;
-                                bool t5214 = cmp5212 & cmp5213;
-                                int32_t sel5215 = t5214 ? 8 : 0;
-                                int32_t t5216 = t5211 + sel5215;
-                                int64_t t5217 = (int64_t)t5216;
-                                int64_t t5218 = t5216;
-                                uint64_t ld5219 = buf3288[t5218];
-                                int64_t scalar5220 = (int64_t)ld5219;
-                                int64_t t5221 = (int64_t)((uint64_t)scalar5220 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5222 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5221);
-                                int64_t t5223 = (int64_t)((uint64_t)t5221 + (uint64_t)4096);
-                                __gm__ uint16_t* root5224 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5223);
-                                int64_t t5225 = t5217 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5225), (__gm__ uint16_t*)((__gm__ uint8_t*)root5222 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5225), (__gm__ uint16_t*)((__gm__ uint8_t*)root5224 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5226 = (int32_t)((uint32_t)t3841 + (uint32_t)6);
-                                int32_t t5227 = t5226 % 8;
-                                bool cmp5228 = t5227 != 0;
-                                bool cmp5229 = t5227 < 0;
-                                bool t5230 = cmp5228 & cmp5229;
-                                int32_t sel5231 = t5230 ? 8 : 0;
-                                int32_t t5232 = t5227 + sel5231;
-                                int64_t t5233 = (int64_t)t5232;
-                                int64_t t5234 = t5232;
-                                uint64_t ld5235 = buf3288[t5234];
-                                int64_t scalar5236 = (int64_t)ld5235;
-                                int64_t t5237 = (int64_t)((uint64_t)scalar5236 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5238 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5237);
-                                int64_t t5239 = (int64_t)((uint64_t)t5237 + (uint64_t)4096);
-                                __gm__ uint16_t* root5240 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5239);
-                                int64_t t5241 = t5233 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5241), (__gm__ uint16_t*)((__gm__ uint8_t*)root5238 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5241), (__gm__ uint16_t*)((__gm__ uint8_t*)root5240 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                int32_t t5242 = (int32_t)((uint32_t)t3841 + (uint32_t)7);
-                                int32_t t5243 = t5242 % 8;
-                                bool cmp5244 = t5243 != 0;
-                                bool cmp5245 = t5243 < 0;
-                                bool t5246 = cmp5244 & cmp5245;
-                                int32_t sel5247 = t5246 ? 8 : 0;
-                                int32_t t5248 = t5243 + sel5247;
-                                int64_t t5249 = (int64_t)t5248;
-                                int64_t t5250 = t5248;
-                                uint64_t ld5251 = buf3288[t5250];
-                                int64_t scalar5252 = (int64_t)ld5251;
-                                int64_t t5253 = (int64_t)((uint64_t)scalar5252 + (uint64_t)t4774);
-                                __gm__ uint16_t* root5254 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5253);
-                                int64_t t5255 = (int64_t)((uint64_t)t5253 + (uint64_t)4096);
-                                __gm__ uint16_t* root5256 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t5255);
-                                int64_t t5257 = t5249 * 4096;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3293 + t5257), (__gm__ uint16_t*)((__gm__ uint8_t*)root5254 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf3294 + t5257), (__gm__ uint16_t*)((__gm__ uint8_t*)root5256 + 0), 1, 4096, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                                }
-                                asc_sync();
-                                dsv41_w9_ca_1_v1_kernel_vf54((__ubuf__ uint16_t*)buf3293, (__ubuf__ uint16_t*)buf3295);
-                                dsv41_w9_ca_1_v1_kernel_vf55((__ubuf__ uint16_t*)buf3296, (__ubuf__ uint16_t*)buf3295, (__ubuf__ uint16_t*)buf3297);
-                                asc_vf_call<dsv41_w9_ca_1_v1_kernel_vf56>(dim3(512), (__ubuf__ uint16_t*)buf3297, t3958, (__ubuf__ uint16_t*)buf3294, (__ubuf__ int32_t*)buf3286);
-                                buf3287[0] = 2048;
-                                asc_sync();
-                            }
-                        }
-                        int64_t t5258 = (int64_t)((uint64_t)t4748 * (uint64_t)65536);
-                        int64_t t5259 = (int64_t)((uint64_t)t5258 / (uint64_t)8);
-                        int64_t t5260 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm50) + (uint64_t)t5259);
-                        __gm__ int32_t* root5261 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t5260);
-                        __ubuf__ int32_t* view_root5262 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3286) + 0);
-                        asc_lock(PIPE_MTE3, 5);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root5261 + 0, (__ubuf__ int32_t*)view_root5262 + 0, 1, 8192, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        asc_unlock(PIPE_MTE3, 5);
-                        int64_t t5263 = (int64_t)((uint64_t)t4748 * (uint64_t)32);
-                        int64_t t5264 = (int64_t)((uint64_t)t5263 / (uint64_t)8);
-                        int64_t t5265 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm51) + (uint64_t)t5264);
-                        __gm__ int32_t* root5266 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t5265);
-                        __ubuf__ int32_t* view_root5267 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf3287) + 0);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root5266 + 0, (__ubuf__ int32_t*)view_root5267 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    }
-                }
-                ffts_cross_core_sync(PIPE_MTE2, ca_get_ffts_config(8, 0));
-                asc_sync_block_wait(PIPE_S, 8);
-                if (cmp4425) {
-                    {
-                        ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf3298 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm52 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    }
-                    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                    int64_t t5268 = (int64_t)((uint64_t)t4166 * (uint64_t)512);
-                    int64_t t5269 = (int64_t)((uint64_t)t5268 + (uint64_t)4608);
-                    bool cmp5270 = arg64 != 0;
-                    if (cmp5270) {
-                        uint64_t ld5271 = buf3298[0];
-                        int64_t scalar5272 = (int64_t)ld5271;
-                        int64_t t5273 = (int64_t)((uint64_t)scalar5272 + (uint64_t)t5269);
-                        int64_t t5274 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5275 = (int64_t)((uint64_t)t5273 + (uint64_t)t5274);
-                        __gm__ uint64_t* root5276 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5275);
-                        __gm__ uint64_t* ptr5277 = (__gm__ uint64_t*)(&root5276[0]);
-                        uint64_t scalar5278 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5277, scalar5278);
-                    }
-                    bool cmp5279 = arg64 != 1;
-                    if (cmp5279) {
-                        uint64_t ld5280 = buf3298[1];
-                        int64_t scalar5281 = (int64_t)ld5280;
-                        int64_t t5282 = (int64_t)((uint64_t)scalar5281 + (uint64_t)t5269);
-                        int64_t t5283 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5284 = (int64_t)((uint64_t)t5282 + (uint64_t)t5283);
-                        __gm__ uint64_t* root5285 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5284);
-                        __gm__ uint64_t* ptr5286 = (__gm__ uint64_t*)(&root5285[0]);
-                        uint64_t scalar5287 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5286, scalar5287);
-                    }
-                    bool cmp5288 = arg64 != 2;
-                    if (cmp5288) {
-                        uint64_t ld5289 = buf3298[2];
-                        int64_t scalar5290 = (int64_t)ld5289;
-                        int64_t t5291 = (int64_t)((uint64_t)scalar5290 + (uint64_t)t5269);
-                        int64_t t5292 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5293 = (int64_t)((uint64_t)t5291 + (uint64_t)t5292);
-                        __gm__ uint64_t* root5294 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5293);
-                        __gm__ uint64_t* ptr5295 = (__gm__ uint64_t*)(&root5294[0]);
-                        uint64_t scalar5296 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5295, scalar5296);
-                    }
-                    bool cmp5297 = arg64 != 3;
-                    if (cmp5297) {
-                        uint64_t ld5298 = buf3298[3];
-                        int64_t scalar5299 = (int64_t)ld5298;
-                        int64_t t5300 = (int64_t)((uint64_t)scalar5299 + (uint64_t)t5269);
-                        int64_t t5301 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5302 = (int64_t)((uint64_t)t5300 + (uint64_t)t5301);
-                        __gm__ uint64_t* root5303 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5302);
-                        __gm__ uint64_t* ptr5304 = (__gm__ uint64_t*)(&root5303[0]);
-                        uint64_t scalar5305 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5304, scalar5305);
-                    }
-                    bool cmp5306 = arg64 != 4;
-                    if (cmp5306) {
-                        uint64_t ld5307 = buf3298[4];
-                        int64_t scalar5308 = (int64_t)ld5307;
-                        int64_t t5309 = (int64_t)((uint64_t)scalar5308 + (uint64_t)t5269);
-                        int64_t t5310 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5311 = (int64_t)((uint64_t)t5309 + (uint64_t)t5310);
-                        __gm__ uint64_t* root5312 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5311);
-                        __gm__ uint64_t* ptr5313 = (__gm__ uint64_t*)(&root5312[0]);
-                        uint64_t scalar5314 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5313, scalar5314);
-                    }
-                    bool cmp5315 = arg64 != 5;
-                    if (cmp5315) {
-                        uint64_t ld5316 = buf3298[5];
-                        int64_t scalar5317 = (int64_t)ld5316;
-                        int64_t t5318 = (int64_t)((uint64_t)scalar5317 + (uint64_t)t5269);
-                        int64_t t5319 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5320 = (int64_t)((uint64_t)t5318 + (uint64_t)t5319);
-                        __gm__ uint64_t* root5321 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5320);
-                        __gm__ uint64_t* ptr5322 = (__gm__ uint64_t*)(&root5321[0]);
-                        uint64_t scalar5323 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5322, scalar5323);
-                    }
-                    bool cmp5324 = arg64 != 6;
-                    if (cmp5324) {
-                        uint64_t ld5325 = buf3298[6];
-                        int64_t scalar5326 = (int64_t)ld5325;
-                        int64_t t5327 = (int64_t)((uint64_t)scalar5326 + (uint64_t)t5269);
-                        int64_t t5328 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5329 = (int64_t)((uint64_t)t5327 + (uint64_t)t5328);
-                        __gm__ uint64_t* root5330 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5329);
-                        __gm__ uint64_t* ptr5331 = (__gm__ uint64_t*)(&root5330[0]);
-                        uint64_t scalar5332 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5331, scalar5332);
-                    }
-                    bool cmp5333 = arg64 != 7;
-                    if (cmp5333) {
-                        uint64_t ld5334 = buf3298[7];
-                        int64_t scalar5335 = (int64_t)ld5334;
-                        int64_t t5336 = (int64_t)((uint64_t)scalar5335 + (uint64_t)t5269);
-                        int64_t t5337 = (int64_t)((uint64_t)arg64 * (uint64_t)64);
-                        int64_t t5338 = (int64_t)((uint64_t)t5336 + (uint64_t)t5337);
-                        __gm__ uint64_t* root5339 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t5338);
-                        __gm__ uint64_t* ptr5340 = (__gm__ uint64_t*)(&root5339[0]);
-                        uint64_t scalar5341 = (uint64_t)scalar4165;
-                        asc_store_dev(ptr5340, scalar5341);
-                    }
-                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-                    int64_t t5342 = (int64_t)((uint64_t)scalar4165 + (uint64_t)1);
-                    uint64_t scalar5343 = (uint64_t)t5342;
-                    asc_store_dev(ptr4163, scalar5343);
-                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-                }
-            }
+            ca_tp8::tp8_recv_worker<1>(
+                shared_ca, local_base, my_rank, wid,
+                gm48, gm49, ld3831, 0, ld3832, gm45);
         }
     }
 }
 }
 
 __aicore__ __attribute__((noinline)) void w9_run1(
-__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* packet) {
-    ca1::run(shared_ca,
+__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* packet,
+const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank) {
+    ca1::run(shared_ca, peer_ptrs, local_base, my_rank,
         {reinterpret_cast<decltype(ca1::KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss{}.ptr)>(packet[0])},
         {reinterpret_cast<decltype(ca1::KernelArgTensor_uint8_t_1d_Device_s_s{}.ptr)>(packet[1])},
         {reinterpret_cast<decltype(ca1::KernelArgTensor_uint8_t_1d_Device_s_s{}.ptr)>(packet[2])},
@@ -13160,7 +11938,7 @@ __simt_vf__ __launch_bounds__(512) inline void dsv41_w9_ca_2_v1_kernel_vf38(__ub
     buf1952[t1954] = t1977;
 }
 
-__aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm1_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm2_arg, KernelArgTensor_uint8_t_3d_Device_sss_sss gm3_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm27_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm28_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm4_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm5_arg, KernelArgTensor_float_2d_Device_ss_ss gm29_arg, KernelArgTensor_float_2d_Device_ss_ss gm30_arg, KernelArgTensor_int64_t_1d_Device_s_s gm31_arg, KernelArgTensor_uint8_t_2d_Device_ds_ss gm32_arg, KernelArgTensor_float_3d_Device_sss_sss gm6_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm7_arg, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm8_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm52_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm53_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm33_arg, int64_t arg61, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm9_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm10_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm11_arg, KernelArgTensor_bfloat16_t_2d_nz4d_Device_ss_ss_ssss_ssss gm12_arg, KernelArgTensor_float_2d_Device_ss_ss gm13_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm14_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm15_arg, KernelArgTensor_float_2d_Device_ss_ss gm34_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm16_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm17_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm35_arg, KernelArgTensor_float_2d_Device_ss_ss gm36_arg, KernelArgTensor_float_2d_Device_ss_ss gm37_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm18_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm54_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm55_arg, KernelArgTensor_uint32_t_1d_Device_s_s gm56_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm38_arg, KernelArgTensor_int64_t_1d_Device_s_s gm39_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm40_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm41_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm57_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm42_arg, int64_t arg62, int64_t arg63, int64_t arg64, int64_t arg65, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm19_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm20_arg, KernelArgTensor_float_2d_Device_ss_ss gm21_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm43_arg, KernelArgTensor_int32_t_1d_Device_s_s gm44_arg, KernelArgTensor_float_2d_Device_ds_ss gm45_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm22_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm23_arg, KernelArgTensor_int32_t_2d_Device_sd_ds gm24_arg, KernelArgTensor_int64_t_1d_Device_s_s gm46_arg, KernelArgTensor_int32_t_1d_Device_s_s gm25_arg, KernelArgTensor_int32_t_1d_Device_s_s gm26_arg, KernelArgTensor_int32_t_1d_Device_s_s gm47_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm48_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm58_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm49_arg, KernelArgTensor_int32_t_1d_Device_s_s gm50_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm59_arg, KernelArgTensor_int32_t_1d_Device_s_s gm60_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm51_arg, int64_t arg66, float arg67, float arg68, float arg69, float arg70)
+__aicore__ inline void run(__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm1_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm2_arg, KernelArgTensor_uint8_t_3d_Device_sss_sss gm3_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm27_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm28_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm4_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm5_arg, KernelArgTensor_float_2d_Device_ss_ss gm29_arg, KernelArgTensor_float_2d_Device_ss_ss gm30_arg, KernelArgTensor_int64_t_1d_Device_s_s gm31_arg, KernelArgTensor_uint8_t_2d_Device_ds_ss gm32_arg, KernelArgTensor_float_3d_Device_sss_sss gm6_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm7_arg, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm8_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm52_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm53_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm33_arg, int64_t arg61, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm9_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm10_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm11_arg, KernelArgTensor_bfloat16_t_2d_nz4d_Device_ss_ss_ssss_ssss gm12_arg, KernelArgTensor_float_2d_Device_ss_ss gm13_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm14_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm15_arg, KernelArgTensor_float_2d_Device_ss_ss gm34_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm16_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm17_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm35_arg, KernelArgTensor_float_2d_Device_ss_ss gm36_arg, KernelArgTensor_float_2d_Device_ss_ss gm37_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm18_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm54_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm55_arg, KernelArgTensor_uint32_t_1d_Device_s_s gm56_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm38_arg, KernelArgTensor_int64_t_1d_Device_s_s gm39_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm40_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm41_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm57_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm42_arg, int64_t arg62, int64_t arg63, int64_t arg64, int64_t arg65, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm19_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm20_arg, KernelArgTensor_float_2d_Device_ss_ss gm21_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm43_arg, KernelArgTensor_int32_t_1d_Device_s_s gm44_arg, KernelArgTensor_float_2d_Device_ds_ss gm45_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm22_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm23_arg, KernelArgTensor_int32_t_2d_Device_sd_ds gm24_arg, KernelArgTensor_int64_t_1d_Device_s_s gm46_arg, KernelArgTensor_int32_t_1d_Device_s_s gm25_arg, KernelArgTensor_int32_t_1d_Device_s_s gm26_arg, KernelArgTensor_int32_t_1d_Device_s_s gm47_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm48_arg, KernelArgTensor_uint16_t_2d_Device_sd_ds gm58_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm49_arg, KernelArgTensor_int32_t_1d_Device_s_s gm50_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm59_arg, KernelArgTensor_int32_t_1d_Device_s_s gm60_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm51_arg, int64_t arg66, float arg67, float arg68, float arg69, float arg70)
 {
     __gm__ fp8_e4m3fn_t* gm0 = gm0_arg.ptr;
     __gm__ uint8_t* gm1 = gm1_arg.ptr;
@@ -13873,218 +12651,18 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         asc_sync_block_wait(PIPE_S, 1);
         ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(2, 2));
         int32_t ld2414 = gm26[0];
-        int32_t ld2415 = gm25[1];
-        int32_t t2416 = (int32_t)((uint32_t)ld2414 + (uint32_t)127);
-        int32_t t2417 = t2416 % 128;
-        bool cmp2418 = t2417 != 0;
-        bool cmp2419 = t2417 < 0;
-        bool t2420 = cmp2418 & cmp2419;
-        int32_t t2421 = t2416 / 128;
-        int32_t t2422 = (int32_t)(uint8_t)t2420;
-        int32_t t2423 = (int32_t)((uint32_t)t2421 - (uint32_t)t2422);
-        int32_t t2424 = (int32_t)arg66;
-        bool cmp2425 = ld2414 > 4096;
-        int32_t t2426 = (int32_t)(uint8_t)cmp2425;
-        bool cmp2427 = t2426 == 1;
-        int32_t ifr2428;
-        int32_t ifr2429;
-        if (cmp2427) {
-            int32_t t2430 = (int32_t)((uint32_t)t2423 * (uint32_t)t2424);
-            int32_t t2431 = t2430 % 8;
-            bool cmp2432 = t2431 != 0;
-            bool cmp2433 = t2431 < 0;
-            bool t2434 = cmp2432 & cmp2433;
-            int32_t t2435 = t2430 / 8;
-            int32_t t2436 = (int32_t)(uint8_t)t2434;
-            int32_t t2437 = (int32_t)((uint32_t)t2435 - (uint32_t)t2436);
-            int32_t t2438 = (int32_t)((uint32_t)t2424 + (uint32_t)1);
-            int32_t t2439 = (int32_t)((uint32_t)t2423 * (uint32_t)t2438);
-            int32_t t2440 = t2439 % 8;
-            bool cmp2441 = t2440 != 0;
-            bool cmp2442 = t2440 < 0;
-            bool t2443 = cmp2441 & cmp2442;
-            int32_t t2444 = t2439 / 8;
-            int32_t t2445 = (int32_t)(uint8_t)t2443;
-            int32_t t2446 = (int32_t)((uint32_t)t2444 - (uint32_t)t2445);
-            ifr2428 = t2437;
-            ifr2429 = t2446;
-        } else {
-            ifr2428 = 0;
-            ifr2429 = t2423;
-        }
-        bool cmp2447 = ld2414 > 512;
-        if (cmp2447) {
-            int64_t t2448 = s2136 % ca_m::kQliPerPair;
-            int64_t t2449 = s2136 / ca_m::kQliPerPair;
-            int64_t t2450 = (int64_t)((uint64_t)t2449 * (uint64_t)2);
-            int64_t t2451 = (t2450 < ca_m::kQliClamp ? t2450 : ca_m::kQliClamp);
-            bool cmp2452 = s2136 < ca_m::kQliActive32k;
-            int64_t t2453 = (int64_t)ld2415;
-            bool cmp2454 = t2451 < t2453;
-            bool sel2455 = cmp2452 ? cmp2454 : false;
-            if (sel2455) {
-                int64_t t2456 = (int64_t)((uint64_t)t2451 * (uint64_t)32);
-                __cbuf__ uint8_t* view_root2457 = reinterpret_cast<__cbuf__ uint8_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2008) + 0);
-                int64_t t2458 = (int64_t)((uint64_t)t2456 / (uint64_t)8);
-                int64_t t2459 = (int64_t)((uint64_t)t2458 * (uint64_t)512);
-                int64_t t2460 = t2459;
-                set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(64) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                asc_copy_gm2l1_nd2nz(view_root2457 + 0, gm14 + t2460, 64, 0, 64, 64, 0, false);
-                __cbuf__ fp8_e8m0_t* view_root2461 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2007) + 0);
-                int64_t t2462 = (int64_t)((uint64_t)t2451 * (uint64_t)1024);
-                int64_t t2463 = (int64_t)((uint64_t)t2462 / (uint64_t)8);
-                int64_t t2464 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t2463);
-                __gm__ fp8_e8m0_t* root2465 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t2464);
-                asc_lock(PIPE_MTE2, 5);
-                set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root2461 + 0), (__gm__ int16_t*)(root2465 + 0), 4, 0, 2, 64, 0, false);
-                asc_unlock(PIPE_MTE2, 5);
-                __ca__ fp4x2_e2m1_t* view_root2466 = reinterpret_cast<__ca__ fp4x2_e2m1_t*>(reinterpret_cast<__ca__ uint8_t*>(buf1990) + 0);
-                __cbuf__ fp4x2_e2m1_t* view_root2467 = reinterpret_cast<__cbuf__ fp4x2_e2m1_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf2008) + 0);
-                uint64_t selected_root2468 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(view_root2466)) / 16;
-                asc_lock(PIPE_MTE1, 10);
-                asc_lock(PIPE_MTE1, 5);
-                asc_copy_l12l0a(view_root2466 + (0) / 2, view_root2467 + (0) / 2, 0, 0, 4, 2, 4, 4);
-                asc_copy_l12l0a_mx(selected_root2468, (__cbuf__ fp8_e8m0_t*)(view_root2461 + 0), 0, 0, 4, 2, 2, 2);
-                asc_unlock(PIPE_MTE1, 5);
-                asc_unlock(PIPE_MTE1, 10);
-                int64_t t2469 = (int64_t)ifr2428;
-                int64_t t2470 = (int64_t)((uint64_t)t2469 + (uint64_t)t2448);
-                int64_t t2471 = (int64_t)ifr2429;
-                int64_t iter2472 = 0;
-                #pragma unroll 1
-                for (int64_t i2473 = t2470; i2473 < t2471; i2473 = (int64_t)((uint64_t)i2473 + (uint64_t)ca_m::kQliPerPair)) {
-                    bool cmp2474 = iter2472 == 2;
-                    int64_t sel2475 = cmp2474 ? reinterpret_cast<uint64_t>(buf2006) : reinterpret_cast<uint64_t>(buf2005);
-                    bool cmp2476 = iter2472 == 1;
-                    int64_t sel2477 = cmp2476 ? reinterpret_cast<uint64_t>(buf2004) : sel2475;
-                    bool cmp2478 = iter2472 == 0;
-                    int64_t sel2479 = cmp2478 ? reinterpret_cast<uint64_t>(buf2003) : sel2477;
-                    int64_t sel2480 = cmp2474 ? 3 : 4;
-                    int64_t sel2481 = cmp2476 ? 2 : sel2480;
-                    int64_t sel2482 = cmp2478 ? 1 : sel2481;
-                    int64_t t2483 = iter2472 + 1;
-                    int64_t t2484 = (int64_t)((uint64_t)t2483 % (uint64_t)4);
-                    int64_t sel2485 = cmp2474 ? reinterpret_cast<uint64_t>(buf2002) : reinterpret_cast<uint64_t>(buf2001);
-                    int64_t sel2486 = cmp2476 ? reinterpret_cast<uint64_t>(buf2000) : sel2485;
-                    int64_t sel2487 = cmp2478 ? reinterpret_cast<uint64_t>(buf1999) : sel2486;
-                    int64_t sel2488 = cmp2474 ? 8 : 9;
-                    int64_t sel2489 = cmp2476 ? 7 : sel2488;
-                    int64_t sel2490 = cmp2478 ? 6 : sel2489;
-                    int64_t t2491 = (int64_t)((uint64_t)i2473 * (uint64_t)2);
-                    int32_t t2492 = (int32_t)((uint32_t)ld2414 - (uint32_t)1);
-                    int32_t t2493 = t2492 / 64;
-                    int64_t t2494 = (int64_t)t2493;
-                    int64_t t2495 = (t2491 < t2494 ? t2491 : t2494);
-                    int64_t t2496 = t2495;
-                    int32_t ld2497 = gm24[t2496];
-                    int64_t t2498 = (int64_t)ld2497;
-                    int64_t dim2499 = gm22_arg.stride[0];
-                    int64_t t2500 = (int64_t)((uint64_t)t2498 * (uint64_t)dim2499);
-                    __cbuf__ fp4x2_e2m1_t* selected_root2501 = (__cbuf__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel2479);
-                    int64_t t2502 = (int64_t)((uint64_t)t2500 * (uint64_t)2);
-                    asc_lock(PIPE_MTE2, sel2482);
-                    __gm__ fp4x2_e2m1_t* view_root2503 = reinterpret_cast<__gm__ fp4x2_e2m1_t*>(reinterpret_cast<__gm__ uint8_t*>(gm22) + 0);
-                    int64_t t2504 = t2502;
-                    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                    asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(selected_root2501 + (0) / 2), (__gm__ int8_t*)(view_root2503 + (t2504) / 2), 64, 0, 64, 64, 0, false);
-                    asc_unlock(PIPE_MTE2, sel2482);
-                    __cbuf__ fp8_e8m0_t* selected_root2505 = (__cbuf__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(sel2487);
-                    int64_t t2506 = (int64_t)((uint64_t)t2500 * (uint64_t)8);
-                    int64_t t2507 = (int64_t)((uint64_t)t2506 / (uint64_t)8);
-                    int64_t t2508 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm23) + (uint64_t)t2507);
-                    __gm__ fp8_e8m0_t* root2509 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t2508);
-                    asc_lock(PIPE_MTE2, sel2490);
-                    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                    asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(selected_root2505 + 0), (__gm__ int16_t*)(root2509 + 0), 4, 0, 2, 64, 0, false);
-                    asc_unlock(PIPE_MTE2, sel2490);
-                    int64_t t2510 = (int64_t)((uint64_t)t2491 + (uint64_t)1);
-                    int64_t t2511 = (t2510 < t2494 ? t2510 : t2494);
-                    int64_t t2512 = t2511;
-                    int32_t ld2513 = gm24[t2512];
-                    int64_t t2514 = (int64_t)ld2513;
-                    int64_t t2515 = (int64_t)((uint64_t)t2514 * (uint64_t)dim2499);
-                    int64_t t2516 = (int64_t)((uint64_t)t2515 * (uint64_t)2);
-                    asc_lock(PIPE_MTE2, sel2482);
-                    int64_t t2517 = t2516;
-                    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                    asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(selected_root2501 + (4096) / 2), (__gm__ int8_t*)(view_root2503 + (t2517) / 2), 64, 0, 64, 64, 0, false);
-                    asc_unlock(PIPE_MTE2, sel2482);
-                    int64_t t2518 = (int64_t)((uint64_t)sel2487 + (uint64_t)256);
-                    __cbuf__ fp8_e8m0_t* selected_root2519 = (__cbuf__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t2518);
-                    int64_t t2520 = (int64_t)((uint64_t)t2515 * (uint64_t)8);
-                    int64_t t2521 = (int64_t)((uint64_t)t2520 / (uint64_t)8);
-                    int64_t t2522 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm23) + (uint64_t)t2521);
-                    __gm__ fp8_e8m0_t* root2523 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t2522);
-                    asc_lock(PIPE_MTE2, sel2490);
-                    set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                    asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(selected_root2519 + 0), (__gm__ int16_t*)(root2523 + 0), 4, 0, 2, 64, 0, false);
-                    asc_unlock(PIPE_MTE2, sel2490);
-                    int64_t sel2524 = cmp2474 ? reinterpret_cast<uint64_t>(buf1998) : reinterpret_cast<uint64_t>(buf1997);
-                    int64_t sel2525 = cmp2476 ? reinterpret_cast<uint64_t>(buf1996) : sel2524;
-                    int64_t sel2526 = cmp2478 ? reinterpret_cast<uint64_t>(buf1995) : sel2525;
-                    int64_t sel2527 = cmp2474 ? 13 : 14;
-                    int64_t sel2528 = cmp2476 ? 12 : sel2527;
-                    int64_t sel2529 = cmp2478 ? 11 : sel2528;
-                    __cb__ fp4x2_e2m1_t* selected_root2530 = (__cb__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel2526);
-                    uint64_t selected_root2531 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(selected_root2530)) / 16;
-                    asc_lock(PIPE_MTE1, sel2529);
-                    asc_lock(PIPE_MTE1, sel2482);
-                    asc_lock(PIPE_MTE1, sel2490);
-                    asc_copy_l12l0b(selected_root2530 + (0) / 2, selected_root2501 + (0) / 2, 0, 0, 8, 2, 8, 8);
-                    asc_copy_l12l0b_mx(selected_root2531, (__cbuf__ fp8_e8m0_t*)(selected_root2505 + 0), 0, 0, 8, 2, 2, 2);
-                    asc_unlock(PIPE_MTE1, sel2490);
-                    asc_unlock(PIPE_MTE1, sel2482);
-                    asc_unlock(PIPE_MTE1, sel2529);
-                    int64_t sel2532 = cmp2474 ? reinterpret_cast<uint64_t>(buf1994) : reinterpret_cast<uint64_t>(buf1993);
-                    int64_t sel2533 = cmp2476 ? reinterpret_cast<uint64_t>(buf1992) : sel2532;
-                    int64_t sel2534 = cmp2478 ? reinterpret_cast<uint64_t>(buf1991) : sel2533;
-                    int64_t sel2535 = cmp2474 ? 17 : 18;
-                    int64_t sel2536 = cmp2476 ? 16 : sel2535;
-                    int64_t sel2537 = cmp2478 ? 15 : sel2536;
-                    __cc__ float* selected_root2538 = (__cc__ float*)(uintptr_t)(uint64_t)(sel2534);
-                    asc_lock(PIPE_M, sel2537);
-                    asc_lock(PIPE_M, 10);
-                    asc_lock(PIPE_M, sel2529);
-                    asc_mmad_mx(selected_root2538 + 0, view_root2466, selected_root2530, 64, 128, 128, 0, true, false, true);
-                    asc_unlock(PIPE_M, sel2529);
-                    asc_unlock(PIPE_M, 10);
-                    asc_unlock(PIPE_M, sel2537);
-                    int64_t sel2539 = cmp2474 ? reinterpret_cast<uint64_t>(buf1982) : reinterpret_cast<uint64_t>(buf1983);
-                    int64_t sel2540 = cmp2476 ? reinterpret_cast<uint64_t>(buf1981) : sel2539;
-                    int64_t sel2541 = cmp2478 ? reinterpret_cast<uint64_t>(buf1980) : sel2540;
-                    int64_t sel2542 = cmp2474 ? 96 : 97;
-                    int64_t sel2543 = cmp2476 ? 95 : sel2542;
-                    int64_t sel2544 = cmp2478 ? 94 : sel2543;
-                    __ubuf__ bfloat16_t* selected_root2545 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel2541);
-                    bool cmp2546 = sel2544 == 95;
-                    int64_t sel2547 = cmp2546 ? 3 : 2;
-                    bool cmp2548 = sel2544 == 96;
-                    int64_t sel2549 = cmp2548 ? 4 : sel2547;
-                    bool cmp2550 = sel2544 == 97;
-                    int64_t sel2551 = cmp2550 ? 5 : sel2549;
-                    asc_sync_intra_wait(PIPE_FIX, sel2551);
-                    int64_t t2552 = sel2551 + 16;
-                    asc_sync_intra_wait(PIPE_FIX, t2552);
-                    asc_lock(PIPE_FIX, sel2537);
-                    asc_set_l0c2gm_nz2nd(1, 0, 0);
-                    ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root2545 + 0, selected_root2538, 128, 32, 128, 64, 0, static_cast<bool>(0), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                    asc_set_l0c2gm_nz2nd(1, 0, 0);
-                    ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root2545 + 0, selected_root2538 + 512, 128, 32, 128, 64, 0, static_cast<bool>(1), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                    asc_unlock(PIPE_FIX, sel2537);
-                    asc_sync_intra_arrive(PIPE_FIX, sel2551);
-                    asc_sync_intra_arrive(PIPE_FIX, t2552);
-                    iter2472 = t2484;
-                }
-                asc_sync_intra_wait(PIPE_FIX, 2);
-                asc_sync_intra_wait(PIPE_FIX, 18);
-                asc_sync_intra_wait(PIPE_FIX, 3);
-                asc_sync_intra_wait(PIPE_FIX, 19);
-                asc_sync_intra_wait(PIPE_FIX, 4);
-                asc_sync_intra_wait(PIPE_FIX, 20);
-                asc_sync_intra_wait(PIPE_FIX, 5);
-                asc_sync_intra_wait(PIPE_FIX, 21);
-            }
+        if (ld2414 > 512 && my_rank < kResM) {
+            int32_t n_tiles = (ld2414 + 127) / 128;
+            ca_tp8::tp8_score_aic_1tok<1>(
+                s2136, my_rank, n_tiles, ld2414,
+                gm14, gm15, gm22, gm22_arg.stride[0], gm23, gm23_arg.stride[0], gm24,
+                buf2008, buf2007,
+                buf2003, buf2004, buf2006, buf2005,
+                buf1999, buf2000, buf2002, buf2001,
+                buf1990,
+                buf1995, buf1996, buf1998, buf1997,
+                buf1991, buf1992, buf1994, buf1993,
+                buf1980, buf1981, buf1982, buf1983);
         }
         asc_sync();
         asc_sync_intra_wait(PIPE_FIX, 0);
@@ -14220,21 +12798,30 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         }
         if (cmp2557) {
             asc_sync_intra_wait(PIPE_V, 0);
-            dsv41_w9_ca_2_v1_kernel_vf3((__ubuf__ bfloat16_t*)buf2047, (__ubuf__ float*)buf2050, (__ubuf__ float*)buf2049, (__ubuf__ uint8_t*)buf2069, (__ubuf__ uint8_t*)buf2070, (__ubuf__ uint8_t*)buf2071);
-            asc_sync_intra_arrive(PIPE_V, 0);
-            asc_sync();
-            int64_t t2612 = (int64_t)((uint64_t)s2553 * (uint64_t)512);
-            int64_t t2613 = (int64_t)((uint64_t)t2612 / (uint64_t)8);
-            int64_t t2614 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm14) + (uint64_t)t2613);
-            __gm__ uint8_t* root2615 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2614);
-            __ubuf__ uint8_t* view_root2616 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2069) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2615 + 0, (__ubuf__ uint8_t*)view_root2616 + 0, kResM, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
-            int64_t t2617 = (int64_t)((uint64_t)s2553 * (uint64_t)32);
-            int64_t t2618 = (int64_t)((uint64_t)t2617 / (uint64_t)8);
-            int64_t t2619 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t2618);
-            __gm__ uint8_t* root2620 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2619);
-            __ubuf__ uint8_t* view_root2621 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2071) + 0);
-            ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2620 + 0, (__ubuf__ uint8_t*)view_root2621 + 0, kResM, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
+            if (my_rank < kResM) {
+                ca_tp8::vf_rope_fp4_1tok(
+                    (__ubuf__ bfloat16_t*)buf2047, (__ubuf__ float*)buf2050, (__ubuf__ float*)buf2049,
+                    (__ubuf__ uint8_t*)buf2069, (__ubuf__ uint8_t*)buf2070, my_rank);
+                asc_sync_intra_arrive(PIPE_V, 0);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
+                ca_prim::ca_copy_ub2gm_align(
+                    gm14 + static_cast<int64_t>(my_rank) * 2048 + s2553 * 64,
+                    (__ubuf__ uint8_t*)buf2069 + (my_rank & 1) * 64,
+                    1, 64, static_cast<uint8_t>(0), 0, 0);
+                uint32_t sf_u32 = reinterpret_cast<__ubuf__ uint32_t*>(buf2070)[my_rank & 1];
+                reinterpret_cast<__ubuf__ uint32_t*>(buf2071)[0] = sf_u32;
+                asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID1);
+                asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID1);
+                ca_prim::ca_copy_ub2gm_align(
+                    gm15 + static_cast<int64_t>(my_rank) * 128 + s2553 * 4,
+                    (__ubuf__ uint8_t*)buf2071,
+                    1, 4, static_cast<uint8_t>(0), 0, 0);
+            } else {
+                asc_sync_intra_arrive(PIPE_V, 0);
+            }
         }
         asc_set_ctrl(static_cast<uint64_t>(s2555));
         asc_sync();
@@ -14481,1284 +13068,46 @@ __aicore__ inline void run(__ubuf__ uint8_t* shared_ca, KernelArgTensor_fp8_e4m3
         asc_sync_block_wait(PIPE_S, 2);
         int32_t ld2761 = gm26[0];
         int32_t ld2762 = gm25[1];
-        int32_t t2763 = (int32_t)((uint32_t)ld2761 + (uint32_t)127);
-        int32_t t2764 = t2763 % 128;
-        bool cmp2765 = t2764 != 0;
-        bool cmp2766 = t2764 < 0;
-        bool t2767 = cmp2765 & cmp2766;
-        int32_t t2768 = t2763 / 128;
-        int32_t t2769 = (int32_t)(uint8_t)t2767;
-        int32_t t2770 = (int32_t)((uint32_t)t2768 - (uint32_t)t2769);
-        int32_t t2771 = (int32_t)arg66;
-        bool cmp2772 = ld2761 > 4096;
-        int32_t t2773 = (int32_t)(uint8_t)cmp2772;
-        bool cmp2774 = t2773 == 1;
-        int32_t ifr2775;
-        int32_t ifr2776;
-        if (cmp2774) {
-            int32_t t2777 = (int32_t)((uint32_t)t2770 * (uint32_t)t2771);
-            int32_t t2778 = t2777 % 8;
-            bool cmp2779 = t2778 != 0;
-            bool cmp2780 = t2778 < 0;
-            bool t2781 = cmp2779 & cmp2780;
-            int32_t t2782 = t2777 / 8;
-            int32_t t2783 = (int32_t)(uint8_t)t2781;
-            int32_t t2784 = (int32_t)((uint32_t)t2782 - (uint32_t)t2783);
-            int32_t t2785 = (int32_t)((uint32_t)t2771 + (uint32_t)1);
-            int32_t t2786 = (int32_t)((uint32_t)t2770 * (uint32_t)t2785);
-            int32_t t2787 = t2786 % 8;
-            bool cmp2788 = t2787 != 0;
-            bool cmp2789 = t2787 < 0;
-            bool t2790 = cmp2788 & cmp2789;
-            int32_t t2791 = t2786 / 8;
-            int32_t t2792 = (int32_t)(uint8_t)t2790;
-            int32_t t2793 = (int32_t)((uint32_t)t2791 - (uint32_t)t2792);
-            ifr2775 = t2784;
-            ifr2776 = t2793;
-        } else {
-            ifr2775 = 0;
-            ifr2776 = t2770;
-        }
-        bool cmp2794 = ld2761 > 512;
-        if (cmp2794) {
-            int64_t t2795 = s2553 % ca_m::kQliPerPair;
-            int64_t t2796 = s2553 / ca_m::kQliPerPair;
-            int64_t t2797 = (int64_t)((uint64_t)t2796 * (uint64_t)2);
-            int64_t t2798 = (t2797 < ca_m::kQliClamp ? t2797 : ca_m::kQliClamp);
-            int64_t t2799 = (int64_t)((uint64_t)t2798 + (uint64_t)s2554);
-            bool cmp2800 = s2553 < ca_m::kQliActive32k;
-            int64_t t2801 = (int64_t)ld2762;
-            bool cmp2802 = t2798 < t2801;
-            bool sel2803 = cmp2800 ? cmp2802 : false;
-            if (sel2803) {
-                asc_sync_intra_arrive(PIPE_V, 5);
-                asc_sync_intra_arrive(PIPE_V, 4);
-                asc_sync_intra_arrive(PIPE_V, 3);
-                asc_sync_intra_arrive(PIPE_V, 2);
-                bool cmp2804 = t2799 < t2801;
-                int32_t ifr2805;
-                if (cmp2804) {
-                    int32_t t2806 = (int32_t)((uint32_t)ld2761 * (uint32_t)2);
-                    int32_t ld2807 = gm47[0];
-                    int32_t t2808 = (int32_t)((uint32_t)t2806 + (uint32_t)ld2807);
-                    int32_t t2809 = (int32_t)((uint32_t)t2808 - (uint32_t)ld2762);
-                    int32_t t2810 = (int32_t)t2799;
-                    int32_t t2811 = (int32_t)((uint32_t)t2809 + (uint32_t)t2810);
-                    int32_t t2812 = (int32_t)((uint32_t)t2811 + (uint32_t)1);
-                    int32_t t2813 = t2812 % 2;
-                    bool cmp2814 = t2813 != 0;
-                    bool cmp2815 = t2813 < 0;
-                    bool t2816 = cmp2814 & cmp2815;
-                    int32_t t2817 = t2812 / 2;
-                    int32_t t2818 = (int32_t)(uint8_t)t2816;
-                    int32_t t2819 = (int32_t)((uint32_t)t2817 - (uint32_t)t2818);
-                    int64_t t2820 = t2799;
-                    int64_t ld2821 = gm46[t2820];
-                    int32_t t2822 = (int32_t)ld2821;
-                    int32_t t2823 = (int32_t)((uint32_t)t2822 + (uint32_t)1);
-                    int32_t t2824 = t2823 % 2;
-                    bool cmp2825 = t2824 != 0;
-                    bool cmp2826 = t2824 < 0;
-                    bool t2827 = cmp2825 & cmp2826;
-                    int32_t t2828 = t2823 / 2;
-                    int32_t t2829 = (int32_t)(uint8_t)t2827;
-                    int32_t t2830 = (int32_t)((uint32_t)t2828 - (uint32_t)t2829);
-                    int32_t t2831 = (t2830 < ld2761 ? t2830 : ld2761);
-                    int32_t t2832 = (t2831 > 0 ? t2831 : 0);
-                    int32_t t2833 = (t2819 < t2832 ? t2819 : t2832);
-                    int32_t t2834 = (t2833 > 0 ? t2833 : 0);
-                    ifr2805 = t2834;
-                } else {
-                    ifr2805 = 0;
-                }
-                int64_t t2835 = (int64_t)((uint64_t)t2799 * (uint64_t)128);
-                asc_lock(PIPE_MTE2, 0);
-                {
-                    ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf2095 + 0), (__gm__ float*)((__gm__ uint8_t*)gm34 + t2835), 1, 128, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                }
-                asc_unlock(PIPE_MTE2, 0);
+        int32_t ca2_res = gm47[0];
+        const int64_t wid = s2553 * 2 + s2554;
+        if (ld2761 <= 512) {
+            if (wid < ca_m::kM) {
+                int32_t vis = ca_tp8::vis_ratio2(ld2761, ca2_res, ld2762, gm46, static_cast<int32_t>(wid));
                 asc_lock(PIPE_V, 0);
-                dsv41_w9_ca_2_v1_kernel_vf10((__ubuf__ float*)buf2095, (__ubuf__ bfloat16_t*)buf2096);
+                dsv41_w9_ca_2_v1_kernel_vf12(vis, (__ubuf__ int32_t*)buf2101, (__ubuf__ int32_t*)buf2102);
                 asc_unlock(PIPE_V, 0);
-                int64_t t2836 = (int64_t)ifr2775;
-                int64_t t2837 = (int64_t)((uint64_t)t2836 + (uint64_t)t2795);
-                int64_t t2838 = (int64_t)ifr2776;
-                int64_t iter2839 = 0;
-                #pragma unroll 1
-                for (int64_t i2840 = t2837; i2840 < t2838; i2840 = (int64_t)((uint64_t)i2840 + (uint64_t)ca_m::kQliPerPair)) {
-                    bool cmp2841 = iter2839 == 2;
-                    bool cmp2842 = iter2839 == 1;
-                    bool cmp2843 = iter2839 == 0;
-                    int64_t sel2844 = cmp2841 ? 3 : 4;
-                    int64_t sel2845 = cmp2842 ? 2 : sel2844;
-                    int64_t sel2846 = cmp2843 ? 1 : sel2845;
-                    int64_t t2847 = iter2839 + 1;
-                    int64_t t2848 = (int64_t)((uint64_t)t2847 % (uint64_t)4);
-                    int64_t sel2849 = cmp2841 ? reinterpret_cast<uint64_t>(buf2093) : reinterpret_cast<uint64_t>(buf2094);
-                    int64_t sel2850 = cmp2842 ? reinterpret_cast<uint64_t>(buf2092) : sel2849;
-                    int64_t sel2851 = cmp2843 ? reinterpret_cast<uint64_t>(buf2091) : sel2850;
-                    int64_t sel2852 = cmp2841 ? 96 : 97;
-                    int64_t sel2853 = cmp2842 ? 95 : sel2852;
-                    int64_t sel2854 = cmp2843 ? 94 : sel2853;
-                    bool cmp2855 = sel2854 == 95;
-                    int64_t sel2856 = cmp2855 ? 3 : 2;
-                    bool cmp2857 = sel2854 == 96;
-                    int64_t sel2858 = cmp2857 ? 4 : sel2856;
-                    bool cmp2859 = sel2854 == 97;
-                    int64_t sel2860 = cmp2859 ? 5 : sel2858;
-                    __ubuf__ bfloat16_t* selected_root2861 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel2851);
-                    int64_t sel2862 = cmp2841 ? reinterpret_cast<uint64_t>(buf2099) : reinterpret_cast<uint64_t>(buf2100);
-                    int64_t sel2863 = cmp2842 ? reinterpret_cast<uint64_t>(buf2098) : sel2862;
-                    int64_t sel2864 = cmp2843 ? reinterpret_cast<uint64_t>(buf2097) : sel2863;
-                    __ubuf__ uint16_t* selected_root2865 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel2864);
-                    int64_t t2866 = (int64_t)((uint64_t)i2840 * (uint64_t)128);
-                    int64_t t2867 = (int64_t)ifr2805;
-                    int64_t t2868 = (int64_t)((uint64_t)t2867 - (uint64_t)t2866);
-                    bool cmp2869 = t2868 <= 0;
-                    asc_sync_intra_wait(PIPE_V, sel2860);
-                    asc_lock(PIPE_V, sel2846);
-                    dsv41_w9_ca_2_v1_kernel_vf11((__ubuf__ bfloat16_t*)selected_root2861, (__ubuf__ bfloat16_t*)buf2096, t2868, cmp2869, (__ubuf__ uint16_t*)selected_root2865);
-                    asc_unlock(PIPE_V, sel2846);
-                    asc_sync_intra_arrive(PIPE_V, sel2860);
-                    int64_t t2870 = (int64_t)((uint64_t)i2840 - (uint64_t)t2836);
-                    bool cmp2871 = t2799 >= t2797;
-                    if (cmp2871) {
-                        int64_t t2872 = (int64_t)((uint64_t)t2870 * (uint64_t)128);
-                        int64_t dim2873 = gm48_arg.stride[0];
-                        int64_t t2874 = (int64_t)((uint64_t)t2799 * (uint64_t)dim2873);
-                        int64_t t2875 = (int64_t)((uint64_t)t2874 + (uint64_t)t2872);
-                        int64_t t2876 = (int64_t)((uint64_t)t2875 * (uint64_t)16);
-                        int64_t t2877 = (int64_t)((uint64_t)t2876 / (uint64_t)8);
-                        int64_t t2878 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm48) + (uint64_t)t2877);
-                        __gm__ uint16_t* root2879 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t2878);
-                        __ubuf__ uint16_t* selected_root2880 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel2864);
-                        asc_lock(PIPE_MTE3, sel2846);
-                        ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root2879 + 0, (__ubuf__ uint16_t*)selected_root2880 + 0, 1, 256, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        asc_unlock(PIPE_MTE3, sel2846);
-                    }
-                    iter2839 = t2848;
-                }
+                asc_lock(PIPE_MTE3, 0);
+                ca_prim::ca_copy_ub2gm_align(gm49 + wid * 512, (__ubuf__ int32_t*)buf2101, 1, 2048, static_cast<uint8_t>(0), 0, 0);
+                asc_unlock(PIPE_MTE3, 0);
+                ca_prim::ca_copy_ub2gm_align(gm50 + wid, (__ubuf__ int32_t*)buf2102, 1, 4, static_cast<uint8_t>(0), 0, 0);
             }
+        } else if (my_rank < kResM) {
+            int32_t n_tiles = (ld2761 + 127) / 128;
+            int32_t vis = ca_tp8::vis_ratio2(ld2761, ca2_res, ld2762, gm46, my_rank);
+            ca_tp8::tp8_score_aiv_1tok<true, false>(
+                shared_ca, s2553, s2554, my_rank, n_tiles, vis,
+                gm34, gm48, nullptr);
             ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(5, 0));
             asc_sync_block_wait(PIPE_MTE2, 5);
-        }
-        asc_sync();
-        int32_t ld2881 = gm26[0];
-        int32_t ld2882 = gm25[1];
-        int32_t t2883 = (int32_t)((uint32_t)ld2881 + (uint32_t)127);
-        int32_t t2884 = t2883 % 128;
-        bool cmp2885 = t2884 != 0;
-        bool cmp2886 = t2884 < 0;
-        bool t2887 = cmp2885 & cmp2886;
-        int32_t t2888 = t2883 / 128;
-        int32_t t2889 = (int32_t)(uint8_t)t2887;
-        int32_t t2890 = (int32_t)((uint32_t)t2888 - (uint32_t)t2889);
-        bool cmp2891 = ld2881 > 4096;
-        int32_t t2892 = (int32_t)(uint8_t)cmp2891;
-        bool cmp2893 = ld2881 <= 512;
-        if (cmp2893) {
-            if (cmp2661) {
-                int64_t t2894 = (int64_t)ld2882;
-                bool cmp2895 = t2629 < t2894;
-                int32_t ifr2896;
-                if (cmp2895) {
-                    int32_t t2897 = (int32_t)((uint32_t)ld2881 * (uint32_t)2);
-                    int32_t ld2898 = gm47[0];
-                    int32_t t2899 = (int32_t)((uint32_t)t2897 + (uint32_t)ld2898);
-                    int32_t t2900 = (int32_t)((uint32_t)t2899 - (uint32_t)ld2882);
-                    int32_t t2901 = (int32_t)t2629;
-                    int32_t t2902 = (int32_t)((uint32_t)t2900 + (uint32_t)t2901);
-                    int32_t t2903 = (int32_t)((uint32_t)t2902 + (uint32_t)1);
-                    int32_t t2904 = t2903 % 2;
-                    bool cmp2905 = t2904 != 0;
-                    bool cmp2906 = t2904 < 0;
-                    bool t2907 = cmp2905 & cmp2906;
-                    int32_t t2908 = t2903 / 2;
-                    int32_t t2909 = (int32_t)(uint8_t)t2907;
-                    int32_t t2910 = (int32_t)((uint32_t)t2908 - (uint32_t)t2909);
-                    int64_t t2911 = t2629;
-                    int64_t ld2912 = gm46[t2911];
-                    int32_t t2913 = (int32_t)ld2912;
-                    int32_t t2914 = (int32_t)((uint32_t)t2913 + (uint32_t)1);
-                    int32_t t2915 = t2914 % 2;
-                    bool cmp2916 = t2915 != 0;
-                    bool cmp2917 = t2915 < 0;
-                    bool t2918 = cmp2916 & cmp2917;
-                    int32_t t2919 = t2914 / 2;
-                    int32_t t2920 = (int32_t)(uint8_t)t2918;
-                    int32_t t2921 = (int32_t)((uint32_t)t2919 - (uint32_t)t2920);
-                    int32_t t2922 = (t2921 < ld2881 ? t2921 : ld2881);
-                    int32_t t2923 = (t2922 > 0 ? t2922 : 0);
-                    int32_t t2924 = (t2910 < t2923 ? t2910 : t2923);
-                    int32_t t2925 = (t2924 > 0 ? t2924 : 0);
-                    ifr2896 = t2925;
-                } else {
-                    ifr2896 = 0;
-                }
-                asc_lock(PIPE_V, 0);
-                dsv41_w9_ca_2_v1_kernel_vf12(ifr2896, (__ubuf__ int32_t*)buf2101, (__ubuf__ int32_t*)buf2102);
-                asc_unlock(PIPE_V, 0);
-                int64_t t2926 = (int64_t)((uint64_t)t2629 * (uint64_t)16384);
-                int64_t t2927 = (int64_t)((uint64_t)t2926 / (uint64_t)8);
-                int64_t t2928 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm49) + (uint64_t)t2927);
-                __gm__ int32_t* root2929 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t2928);
-                __ubuf__ int32_t* view_root2930 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2101) + 0);
-                asc_lock(PIPE_MTE3, 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root2929 + 0, (__ubuf__ int32_t*)view_root2930 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                asc_unlock(PIPE_MTE3, 0);
-                int64_t t2931 = (int64_t)((uint64_t)t2629 * (uint64_t)32);
-                int64_t t2932 = (int64_t)((uint64_t)t2931 / (uint64_t)8);
-                int64_t t2933 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm50) + (uint64_t)t2932);
-                __gm__ int32_t* root2934 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t2933);
-                __ubuf__ int32_t* view_root2935 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2102) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root2934 + 0, (__ubuf__ int32_t*)view_root2935 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-            }
+            asc_sync();
+            ca_tp8::tp8_select_and_exchange<2, false>(
+                shared_ca, peer_ptrs, local_base, my_rank, wid,
+                ld2761, ca2_res, ld2762, gm46,
+                gm48, gm48_arg.stride[0], nullptr,
+                gm49, gm50, nullptr, nullptr);
         } else {
-            bool cmp2936 = t2892 == 0;
-            if (cmp2936) {
-                int32_t t2937 = (int32_t)((uint32_t)t2890 * (uint32_t)128);
-                int32_t t2938 = (int32_t)((uint32_t)t2937 + (uint32_t)255);
-                int32_t t2939 = t2938 % 256;
-                bool cmp2940 = t2939 != 0;
-                bool cmp2941 = t2939 < 0;
-                bool t2942 = cmp2940 & cmp2941;
-                int32_t t2943 = t2938 / 256;
-                int32_t t2944 = (int32_t)(uint8_t)t2942;
-                int32_t t2945 = (int32_t)((uint32_t)t2943 - (uint32_t)t2944);
-                int32_t t2946 = (int32_t)((uint32_t)t2945 * (uint32_t)256);
-                if (cmp2661) {
-                    int64_t t2947 = (int64_t)ld2882;
-                    bool cmp2948 = t2629 < t2947;
-                    int32_t ifr2949;
-                    if (cmp2948) {
-                        int32_t t2950 = (int32_t)((uint32_t)ld2881 * (uint32_t)2);
-                        int32_t ld2951 = gm47[0];
-                        int32_t t2952 = (int32_t)((uint32_t)t2950 + (uint32_t)ld2951);
-                        int32_t t2953 = (int32_t)((uint32_t)t2952 - (uint32_t)ld2882);
-                        int32_t t2954 = (int32_t)t2629;
-                        int32_t t2955 = (int32_t)((uint32_t)t2953 + (uint32_t)t2954);
-                        int32_t t2956 = (int32_t)((uint32_t)t2955 + (uint32_t)1);
-                        int32_t t2957 = t2956 % 2;
-                        bool cmp2958 = t2957 != 0;
-                        bool cmp2959 = t2957 < 0;
-                        bool t2960 = cmp2958 & cmp2959;
-                        int32_t t2961 = t2956 / 2;
-                        int32_t t2962 = (int32_t)(uint8_t)t2960;
-                        int32_t t2963 = (int32_t)((uint32_t)t2961 - (uint32_t)t2962);
-                        int64_t t2964 = t2629;
-                        int64_t ld2965 = gm46[t2964];
-                        int32_t t2966 = (int32_t)ld2965;
-                        int32_t t2967 = (int32_t)((uint32_t)t2966 + (uint32_t)1);
-                        int32_t t2968 = t2967 % 2;
-                        bool cmp2969 = t2968 != 0;
-                        bool cmp2970 = t2968 < 0;
-                        bool t2971 = cmp2969 & cmp2970;
-                        int32_t t2972 = t2967 / 2;
-                        int32_t t2973 = (int32_t)(uint8_t)t2971;
-                        int32_t t2974 = (int32_t)((uint32_t)t2972 - (uint32_t)t2973);
-                        int32_t t2975 = (t2974 < ld2881 ? t2974 : ld2881);
-                        int32_t t2976 = (t2975 > 0 ? t2975 : 0);
-                        int32_t t2977 = (t2963 < t2976 ? t2963 : t2976);
-                        int32_t t2978 = (t2977 > 0 ? t2977 : 0);
-                        ifr2949 = t2978;
-                    } else {
-                        ifr2949 = 0;
-                    }
-                    bool cmp2979 = ifr2949 <= 512;
-                    if (cmp2979) {
-                        asc_lock(PIPE_V, 2);
-                        dsv41_w9_ca_2_v1_kernel_vf13(ifr2949, (__ubuf__ int32_t*)buf2103, (__ubuf__ int32_t*)buf2104);
-                        asc_unlock(PIPE_V, 2);
-                    } else {
-                        int64_t t2980 = (int64_t)t2937;
-                        int64_t dim2981 = gm48_arg.stride[0];
-                        int64_t t2982 = (int64_t)((uint64_t)t2629 * (uint64_t)dim2981);
-                        int64_t t2983 = (int64_t)((uint64_t)t2982 * (uint64_t)2);
-                        int64_t t2984 = (int64_t)((uint64_t)t2980 * (uint64_t)2);
-                        bool cmp2985 = t2984 == 0;
-                        bool cmp2986 = t2984 != 0;
-                        int64_t t2987 = (int64_t)(uint8_t)cmp2986;
-                        int64_t sel2988 = cmp2985 ? 2 : t2984;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2105 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm48 + t2983), t2987, sel2988, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_sync();
-                        bool cmp2989 = t2946 > t2937;
-                        if (cmp2989) {
-                            int64_t t2990 = t2937;
-                            dsv41_w9_ca_2_v1_kernel_vf14((__ubuf__ uint16_t*)buf2105, (int32_t)t2990);
-                        }
-                        int32_t t2991 = t2946 % 256;
-                        bool cmp2992 = t2991 != 0;
-                        bool cmp2993 = t2991 < 0;
-                        bool t2994 = cmp2992 & cmp2993;
-                        int32_t t2995 = t2946 / 256;
-                        int32_t t2996 = (int32_t)(uint8_t)t2994;
-                        int32_t t2997 = (int32_t)((uint32_t)t2995 - (uint32_t)t2996);
-                        int32_t t2998 = (int32_t)((uint32_t)t2946 - (uint32_t)511);
-                        int16_t t2999 = (int16_t)t2998;
-                        int32_t t3000 = t2946 % 128;
-                        bool cmp3001 = t3000 != 0;
-                        bool cmp3002 = t3000 < 0;
-                        bool t3003 = cmp3001 & cmp3002;
-                        int32_t t3004 = t2946 / 128;
-                        int32_t t3005 = (int32_t)(uint8_t)t3003;
-                        int32_t t3006 = (int32_t)((uint32_t)t3004 - (uint32_t)t3005);
-                        dsv41_w9_ca_2_v1_kernel_vf15((__ubuf__ uint16_t*)buf2105, t2997, t2999, (__ubuf__ uint16_t*)buf2106, t3006);
-                        dsv41_w9_ca_2_v1_kernel_vf16((__ubuf__ uint16_t*)buf2107, t3006, (__ubuf__ uint16_t*)buf2106, (__ubuf__ uint16_t*)buf2108);
-                        asc_lock(PIPE_V, 2);
-                        dsv41_w9_ca_2_v1_kernel_vf17((__ubuf__ uint16_t*)buf2108, (__ubuf__ int32_t*)buf2103, (__ubuf__ int32_t*)buf2104);
-                        asc_unlock(PIPE_V, 2);
-                    }
-                    int64_t t3007 = (int64_t)((uint64_t)t2629 * (uint64_t)16384);
-                    int64_t t3008 = (int64_t)((uint64_t)t3007 / (uint64_t)8);
-                    int64_t t3009 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm49) + (uint64_t)t3008);
-                    __gm__ int32_t* root3010 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3009);
-                    __ubuf__ int32_t* view_root3011 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2103) + 0);
-                    asc_lock(PIPE_MTE3, 2);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3010 + 0, (__ubuf__ int32_t*)view_root3011 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 2);
-                    int64_t t3012 = (int64_t)((uint64_t)t2629 * (uint64_t)32);
-                    int64_t t3013 = (int64_t)((uint64_t)t3012 / (uint64_t)8);
-                    int64_t t3014 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm50) + (uint64_t)t3013);
-                    __gm__ int32_t* root3015 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3014);
-                    __ubuf__ int32_t* view_root3016 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2104) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3015 + 0, (__ubuf__ int32_t*)view_root3016 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                }
-            } else {
-                __gm__ uint64_t* view_root3017 = reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<__gm__ uint8_t*>(gm51) + 0);
-                __gm__ uint64_t* ptr3018 = (__gm__ uint64_t*)(&view_root3017[8]);
-                uint64_t load_dev3019 = asc_load_dev(ptr3018);
-                int64_t scalar3020 = (int64_t)load_dev3019;
-                int64_t t3021 = scalar3020 & 7;
-                int64_t t3022 = (int64_t)((uint64_t)t3021 * (uint64_t)524288);
-                int64_t t3023 = (int64_t)((uint64_t)t3022 + (uint64_t)8704);
-                int32_t t3024 = (int32_t)((uint32_t)t2890 * (uint32_t)t2771);
-                int32_t t3025 = t3024 % 8;
-                bool cmp3026 = t3025 != 0;
-                bool cmp3027 = t3025 < 0;
-                bool t3028 = cmp3026 & cmp3027;
-                int32_t t3029 = t3024 / 8;
-                int32_t t3030 = (int32_t)(uint8_t)t3028;
-                int32_t t3031 = (int32_t)((uint32_t)t3029 - (uint32_t)t3030);
-                int32_t t3032 = (int32_t)((uint32_t)t2771 + (uint32_t)1);
-                int32_t t3033 = (int32_t)((uint32_t)t2890 * (uint32_t)t3032);
-                int32_t t3034 = t3033 % 8;
-                bool cmp3035 = t3034 != 0;
-                bool cmp3036 = t3034 < 0;
-                bool t3037 = cmp3035 & cmp3036;
-                int32_t t3038 = t3033 / 8;
-                int32_t t3039 = (int32_t)(uint8_t)t3037;
-                int32_t t3040 = (int32_t)((uint32_t)t3038 - (uint32_t)t3039);
-                int32_t t3041 = (int32_t)((uint32_t)t3040 - (uint32_t)t3031);
-                int32_t t3042 = (int32_t)((uint32_t)t3041 * (uint32_t)128);
-                int32_t t3043 = (int32_t)((uint32_t)t3042 + (uint32_t)255);
-                int32_t t3044 = t3043 % 256;
-                bool cmp3045 = t3044 != 0;
-                bool cmp3046 = t3044 < 0;
-                bool t3047 = cmp3045 & cmp3046;
-                int32_t t3048 = t3043 / 256;
-                int32_t t3049 = (int32_t)(uint8_t)t3047;
-                int32_t t3050 = (int32_t)((uint32_t)t3048 - (uint32_t)t3049);
-                int32_t t3051 = (int32_t)((uint32_t)t3050 * (uint32_t)256);
-                int32_t t3052 = (int32_t)((uint32_t)t3031 * (uint32_t)128);
-                if (cmp2661) {
-                    int64_t t3053 = (int64_t)ld2882;
-                    bool cmp3054 = t2629 < t3053;
-                    int32_t ifr3055;
-                    if (cmp3054) {
-                        int32_t t3056 = (int32_t)((uint32_t)ld2881 * (uint32_t)2);
-                        int32_t ld3057 = gm47[0];
-                        int32_t t3058 = (int32_t)((uint32_t)t3056 + (uint32_t)ld3057);
-                        int32_t t3059 = (int32_t)((uint32_t)t3058 - (uint32_t)ld2882);
-                        int32_t t3060 = (int32_t)t2629;
-                        int32_t t3061 = (int32_t)((uint32_t)t3059 + (uint32_t)t3060);
-                        int32_t t3062 = (int32_t)((uint32_t)t3061 + (uint32_t)1);
-                        int32_t t3063 = t3062 % 2;
-                        bool cmp3064 = t3063 != 0;
-                        bool cmp3065 = t3063 < 0;
-                        bool t3066 = cmp3064 & cmp3065;
-                        int32_t t3067 = t3062 / 2;
-                        int32_t t3068 = (int32_t)(uint8_t)t3066;
-                        int32_t t3069 = (int32_t)((uint32_t)t3067 - (uint32_t)t3068);
-                        int64_t t3070 = t2629;
-                        int64_t ld3071 = gm46[t3070];
-                        int32_t t3072 = (int32_t)ld3071;
-                        int32_t t3073 = (int32_t)((uint32_t)t3072 + (uint32_t)1);
-                        int32_t t3074 = t3073 % 2;
-                        bool cmp3075 = t3074 != 0;
-                        bool cmp3076 = t3074 < 0;
-                        bool t3077 = cmp3075 & cmp3076;
-                        int32_t t3078 = t3073 / 2;
-                        int32_t t3079 = (int32_t)(uint8_t)t3077;
-                        int32_t t3080 = (int32_t)((uint32_t)t3078 - (uint32_t)t3079);
-                        int32_t t3081 = (t3080 < ld2881 ? t3080 : ld2881);
-                        int32_t t3082 = (t3081 > 0 ? t3081 : 0);
-                        int32_t t3083 = (t3069 < t3082 ? t3069 : t3082);
-                        int32_t t3084 = (t3083 > 0 ? t3083 : 0);
-                        ifr3055 = t3084;
-                    } else {
-                        ifr3055 = 0;
-                    }
-                    int32_t t3085 = (int32_t)((uint32_t)ifr3055 - (uint32_t)t3052);
-                    int32_t t3086 = (t3085 < t3042 ? t3085 : t3042);
-                    int32_t t3087 = (t3086 > 0 ? t3086 : 0);
-                    bool cmp3088 = t3087 <= 0;
-                    if (cmp3088) {
-                        asc_lock(PIPE_V, 5);
-                        dsv41_w9_ca_2_v1_kernel_vf18((__ubuf__ uint16_t*)buf2109, (__ubuf__ int32_t*)buf2110);
-                        asc_unlock(PIPE_V, 5);
-                    } else {
-                        bool cmp3089 = t3087 <= 512;
-                        if (cmp3089) {
-                            int32_t t3090 = (t3042 < 512 ? t3042 : 512);
-                            int64_t t3091 = (int64_t)t3090;
-                            int64_t dim3092 = gm48_arg.stride[0];
-                            int64_t t3093 = (int64_t)((uint64_t)t2629 * (uint64_t)dim3092);
-                            int64_t t3094 = (int64_t)((uint64_t)t3093 * (uint64_t)2);
-                            int64_t t3095 = (int64_t)((uint64_t)t3091 * (uint64_t)2);
-                            bool cmp3096 = t3095 == 0;
-                            bool cmp3097 = t3095 != 0;
-                            int64_t t3098 = (int64_t)(uint8_t)cmp3097;
-                            int64_t sel3099 = cmp3096 ? 2 : t3095;
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2111 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm48 + t3094), t3098, sel3099, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                            asc_sync();
-                            int16_t t3100 = (int16_t)t3087;
-                            asc_lock(PIPE_V, 5);
-                            dsv41_w9_ca_2_v1_kernel_vf19(t3100, (__ubuf__ uint16_t*)buf2111, (__ubuf__ uint16_t*)buf2109, t3087, (__ubuf__ int32_t*)buf2110);
-                            asc_unlock(PIPE_V, 5);
-                        } else {
-                            bool cmp3101 = t3042 <= 16384;
-                            if (cmp3101) {
-                                int64_t t3102 = (int64_t)t3042;
-                                int64_t dim3103 = gm48_arg.stride[0];
-                                int64_t t3104 = (int64_t)((uint64_t)t2629 * (uint64_t)dim3103);
-                                int64_t t3105 = (int64_t)((uint64_t)t3104 * (uint64_t)2);
-                                int64_t t3106 = (int64_t)((uint64_t)t3102 * (uint64_t)2);
-                                bool cmp3107 = t3106 == 0;
-                                bool cmp3108 = t3106 != 0;
-                                int64_t t3109 = (int64_t)(uint8_t)cmp3108;
-                                int64_t sel3110 = cmp3107 ? 2 : t3106;
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2112 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm48 + t3105), t3109, sel3110, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                }
-                                asc_sync();
-                                bool cmp3111 = t3051 > t3042;
-                                if (cmp3111) {
-                                    int64_t t3112 = t3042;
-                                    dsv41_w9_ca_2_v1_kernel_vf20((__ubuf__ uint16_t*)buf2112, (int32_t)t3112);
-                                }
-                                int32_t t3113 = t3051 % 256;
-                                bool cmp3114 = t3113 != 0;
-                                bool cmp3115 = t3113 < 0;
-                                bool t3116 = cmp3114 & cmp3115;
-                                int32_t t3117 = t3051 / 256;
-                                int32_t t3118 = (int32_t)(uint8_t)t3116;
-                                int32_t t3119 = (int32_t)((uint32_t)t3117 - (uint32_t)t3118);
-                                int32_t t3120 = (int32_t)((uint32_t)t3051 - (uint32_t)511);
-                                int16_t t3121 = (int16_t)t3120;
-                                int32_t t3122 = t3051 % 128;
-                                bool cmp3123 = t3122 != 0;
-                                bool cmp3124 = t3122 < 0;
-                                bool t3125 = cmp3123 & cmp3124;
-                                int32_t t3126 = t3051 / 128;
-                                int32_t t3127 = (int32_t)(uint8_t)t3125;
-                                int32_t t3128 = (int32_t)((uint32_t)t3126 - (uint32_t)t3127);
-                                dsv41_w9_ca_2_v1_kernel_vf21((__ubuf__ uint16_t*)buf2112, t3119, t3121, (__ubuf__ uint16_t*)buf2113, t3128);
-                                dsv41_w9_ca_2_v1_kernel_vf22((__ubuf__ uint16_t*)buf2114, t3128, (__ubuf__ uint16_t*)buf2113, (__ubuf__ uint16_t*)buf2115);
-                                asc_vf_call<dsv41_w9_ca_2_v1_kernel_vf23>(dim3(512), (__ubuf__ uint16_t*)buf2115, (__ubuf__ uint16_t*)buf2112, (__ubuf__ uint16_t*)buf2109, (__ubuf__ int32_t*)buf2110);
-                                asc_sync();
-                            } else {
-                                int64_t dim3129 = gm48_arg.stride[0];
-                                int64_t t3130 = (int64_t)((uint64_t)t2629 * (uint64_t)dim3129);
-                                int64_t t3131 = (int64_t)((uint64_t)t3130 * (uint64_t)2);
-                                {
-                                    ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2116 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm48 + t3131), 1, 32768, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                }
-                                asc_sync();
-                                asc_lock(PIPE_V, 9);
-                                dsv41_w9_ca_2_v1_kernel_vf24((__ubuf__ uint16_t*)buf2116, (__ubuf__ uint16_t*)buf2117);
-                                dsv41_w9_ca_2_v1_kernel_vf25((__ubuf__ uint16_t*)buf2118, (__ubuf__ uint16_t*)buf2117, (__ubuf__ uint16_t*)buf2119);
-                                asc_lock(PIPE_V, 5);
-                                dsv41_w9_ca_2_v1_kernel_vf26((__ubuf__ uint16_t*)buf2119, (__ubuf__ uint16_t*)buf2116, (__ubuf__ uint16_t*)buf2109, (__ubuf__ int32_t*)buf2110);
-                                asc_unlock(PIPE_V, 5);
-                                asc_unlock(PIPE_V, 9);
-                                for (int32_t i3132 = 16384; i3132 < t3042; i3132 = (int32_t)((uint32_t)i3132 + (uint32_t)16384)) {
-                                    bool cmp3133 = i3132 < t3087;
-                                    if (cmp3133) {
-                                        int32_t t3134 = (int32_t)((uint32_t)t3042 - (uint32_t)i3132);
-                                        int32_t t3135 = (t3134 < 16384 ? t3134 : 16384);
-                                        int32_t t3136 = (int32_t)((uint32_t)t3135 + (uint32_t)255);
-                                        int32_t t3137 = t3136 % 256;
-                                        bool cmp3138 = t3137 != 0;
-                                        bool cmp3139 = t3137 < 0;
-                                        bool t3140 = cmp3138 & cmp3139;
-                                        int32_t t3141 = t3136 / 256;
-                                        int32_t t3142 = (int32_t)(uint8_t)t3140;
-                                        int32_t t3143 = (int32_t)((uint32_t)t3141 - (uint32_t)t3142);
-                                        int32_t t3144 = (int32_t)((uint32_t)t3143 * (uint32_t)256);
-                                        int32_t t3145 = (int32_t)((uint32_t)i3132 + (uint32_t)t3135);
-                                        int64_t t3146 = (int64_t)i3132;
-                                        int64_t t3147 = (int64_t)t3145;
-                                        int64_t t3148 = (int64_t)((uint64_t)t3147 - (uint64_t)t3146);
-                                        int64_t t3149 = (int64_t)((uint64_t)t3146 * (uint64_t)2);
-                                        int64_t t3150 = (int64_t)((uint64_t)t3131 + (uint64_t)t3149);
-                                        int64_t t3151 = (int64_t)((uint64_t)t3148 * (uint64_t)2);
-                                        bool cmp3152 = t3151 == 0;
-                                        bool cmp3153 = t3151 != 0;
-                                        int64_t t3154 = (int64_t)(uint8_t)cmp3153;
-                                        int64_t sel3155 = cmp3152 ? 2 : t3151;
-                                        asc_lock(PIPE_MTE2, 9);
-                                        {
-                                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2116 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm48 + t3150), t3154, sel3155, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                        }
-                                        asc_unlock(PIPE_MTE2, 9);
-                                        asc_sync();
-                                        bool cmp3156 = t3144 > t3135;
-                                        if (cmp3156) {
-                                            int64_t t3157 = t3135;
-                                            dsv41_w9_ca_2_v1_kernel_vf27((__ubuf__ uint16_t*)buf2116, (int32_t)t3157);
-                                        }
-                                        bool cmp3158 = t3135 <= 512;
-                                        asc_lock(PIPE_V, 9);
-                                        if (cmp3158) {
-                                            int16_t t3159 = (int16_t)t3135;
-                                            dsv41_w9_ca_2_v1_kernel_vf28((__ubuf__ uint16_t*)buf2109, (__ubuf__ uint16_t*)buf2120, (__ubuf__ uint16_t*)buf2116, t3159, (__ubuf__ int32_t*)buf2110, (__ubuf__ int32_t*)buf2121, i3132, t3135);
-                                        } else {
-                                            int32_t t3160 = t3144 % 256;
-                                            bool cmp3161 = t3160 != 0;
-                                            bool cmp3162 = t3160 < 0;
-                                            bool t3163 = cmp3161 & cmp3162;
-                                            int32_t t3164 = t3144 / 256;
-                                            int32_t t3165 = (int32_t)(uint8_t)t3163;
-                                            int32_t t3166 = (int32_t)((uint32_t)t3164 - (uint32_t)t3165);
-                                            int32_t t3167 = (int32_t)((uint32_t)t3144 - (uint32_t)511);
-                                            int16_t t3168 = (int16_t)t3167;
-                                            int32_t t3169 = t3144 % 128;
-                                            bool cmp3170 = t3169 != 0;
-                                            bool cmp3171 = t3169 < 0;
-                                            bool t3172 = cmp3170 & cmp3171;
-                                            int32_t t3173 = t3144 / 128;
-                                            int32_t t3174 = (int32_t)(uint8_t)t3172;
-                                            int32_t t3175 = (int32_t)((uint32_t)t3173 - (uint32_t)t3174);
-                                            dsv41_w9_ca_2_v1_kernel_vf29((__ubuf__ uint16_t*)buf2116, t3166, t3168, (__ubuf__ uint16_t*)buf2117, t3175);
-                                            dsv41_w9_ca_2_v1_kernel_vf30((__ubuf__ uint16_t*)buf2118, t3175, (__ubuf__ uint16_t*)buf2117, (__ubuf__ uint16_t*)buf2119);
-                                            dsv41_w9_ca_2_v1_kernel_vf31((__ubuf__ uint16_t*)buf2109, (__ubuf__ uint16_t*)buf2120, (__ubuf__ uint16_t*)buf2119, (__ubuf__ uint16_t*)buf2116, (__ubuf__ int32_t*)buf2110, (__ubuf__ int32_t*)buf2121, i3132);
-                                        }
-                                        asc_unlock(PIPE_V, 9);
-                                        dsv41_w9_ca_2_v1_kernel_vf32((__ubuf__ uint16_t*)buf2120, (__ubuf__ uint16_t*)buf2117);
-                                        dsv41_w9_ca_2_v1_kernel_vf33((__ubuf__ uint16_t*)buf2118, (__ubuf__ uint16_t*)buf2117, (__ubuf__ uint16_t*)buf2122);
-                                        asc_lock(PIPE_V, 5);
-                                        dsv41_w9_ca_2_v1_kernel_vf34((__ubuf__ uint16_t*)buf2122, (__ubuf__ uint16_t*)buf2120, (__ubuf__ uint16_t*)buf2109, (__ubuf__ int32_t*)buf2121, (__ubuf__ int32_t*)buf2110);
-                                        asc_unlock(PIPE_V, 5);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    int64_t t3176 = (int64_t)((uint64_t)t2629 * (uint64_t)3072);
-                    int64_t t3177 = (int64_t)((uint64_t)t3023 + (uint64_t)t3176);
-                    int64_t t3178 = (int64_t)((uint64_t)t3177 + (uint64_t)1024);
-                    int64_t t3179 = (int64_t)((uint64_t)t3177 * (uint64_t)8);
-                    int64_t t3180 = (int64_t)((uint64_t)t3179 / (uint64_t)8);
-                    int64_t t3181 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm51) + (uint64_t)t3180);
-                    __gm__ uint16_t* root3182 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3181);
-                    __ubuf__ uint16_t* view_root3183 = reinterpret_cast<__ubuf__ uint16_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2109) + 0);
-                    asc_lock(PIPE_MTE3, 5);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root3182 + 0, (__ubuf__ uint16_t*)view_root3183 + 0, 1, 1024, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 5);
-                    int64_t t3184 = (int64_t)((uint64_t)t3178 * (uint64_t)8);
-                    int64_t t3185 = (int64_t)((uint64_t)t3184 / (uint64_t)8);
-                    int64_t t3186 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm51) + (uint64_t)t3185);
-                    __gm__ int32_t* root3187 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3186);
-                    __ubuf__ int32_t* view_root3188 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2110) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3187 + 0, (__ubuf__ int32_t*)view_root3188 + 0, 1, 2048, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                    asc_sync_pipe(PIPE_MTE3);
-                }
-                ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(6, 0));
-                asc_sync_block_wait(PIPE_S, 6);
-                bool cmp3189 = t2629 == 0;
-                if (cmp3189) {
-                    {
-                        ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf2123 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm51 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    }
-                    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                    int64_t t3190 = (int64_t)((uint64_t)t3021 * (uint64_t)512);
-                    int64_t t3191 = (int64_t)((uint64_t)t3190 + (uint64_t)512);
-                    bool cmp3192 = arg66 != 0;
-                    if (cmp3192) {
-                        uint64_t ld3193 = buf2123[0];
-                        int64_t scalar3194 = (int64_t)ld3193;
-                        int64_t t3195 = (int64_t)((uint64_t)scalar3194 + (uint64_t)t3191);
-                        int64_t t3196 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3197 = (int64_t)((uint64_t)t3195 + (uint64_t)t3196);
-                        __gm__ uint64_t* root3198 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3197);
-                        __gm__ uint64_t* ptr3199 = (__gm__ uint64_t*)(&root3198[0]);
-                        uint64_t scalar3200 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3199, scalar3200);
-                    }
-                    bool cmp3201 = arg66 != 1;
-                    if (cmp3201) {
-                        uint64_t ld3202 = buf2123[1];
-                        int64_t scalar3203 = (int64_t)ld3202;
-                        int64_t t3204 = (int64_t)((uint64_t)scalar3203 + (uint64_t)t3191);
-                        int64_t t3205 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3206 = (int64_t)((uint64_t)t3204 + (uint64_t)t3205);
-                        __gm__ uint64_t* root3207 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3206);
-                        __gm__ uint64_t* ptr3208 = (__gm__ uint64_t*)(&root3207[0]);
-                        uint64_t scalar3209 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3208, scalar3209);
-                    }
-                    bool cmp3210 = arg66 != 2;
-                    if (cmp3210) {
-                        uint64_t ld3211 = buf2123[2];
-                        int64_t scalar3212 = (int64_t)ld3211;
-                        int64_t t3213 = (int64_t)((uint64_t)scalar3212 + (uint64_t)t3191);
-                        int64_t t3214 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3215 = (int64_t)((uint64_t)t3213 + (uint64_t)t3214);
-                        __gm__ uint64_t* root3216 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3215);
-                        __gm__ uint64_t* ptr3217 = (__gm__ uint64_t*)(&root3216[0]);
-                        uint64_t scalar3218 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3217, scalar3218);
-                    }
-                    bool cmp3219 = arg66 != 3;
-                    if (cmp3219) {
-                        uint64_t ld3220 = buf2123[3];
-                        int64_t scalar3221 = (int64_t)ld3220;
-                        int64_t t3222 = (int64_t)((uint64_t)scalar3221 + (uint64_t)t3191);
-                        int64_t t3223 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3224 = (int64_t)((uint64_t)t3222 + (uint64_t)t3223);
-                        __gm__ uint64_t* root3225 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3224);
-                        __gm__ uint64_t* ptr3226 = (__gm__ uint64_t*)(&root3225[0]);
-                        uint64_t scalar3227 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3226, scalar3227);
-                    }
-                    bool cmp3228 = arg66 != 4;
-                    if (cmp3228) {
-                        uint64_t ld3229 = buf2123[4];
-                        int64_t scalar3230 = (int64_t)ld3229;
-                        int64_t t3231 = (int64_t)((uint64_t)scalar3230 + (uint64_t)t3191);
-                        int64_t t3232 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3233 = (int64_t)((uint64_t)t3231 + (uint64_t)t3232);
-                        __gm__ uint64_t* root3234 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3233);
-                        __gm__ uint64_t* ptr3235 = (__gm__ uint64_t*)(&root3234[0]);
-                        uint64_t scalar3236 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3235, scalar3236);
-                    }
-                    bool cmp3237 = arg66 != 5;
-                    if (cmp3237) {
-                        uint64_t ld3238 = buf2123[5];
-                        int64_t scalar3239 = (int64_t)ld3238;
-                        int64_t t3240 = (int64_t)((uint64_t)scalar3239 + (uint64_t)t3191);
-                        int64_t t3241 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3242 = (int64_t)((uint64_t)t3240 + (uint64_t)t3241);
-                        __gm__ uint64_t* root3243 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3242);
-                        __gm__ uint64_t* ptr3244 = (__gm__ uint64_t*)(&root3243[0]);
-                        uint64_t scalar3245 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3244, scalar3245);
-                    }
-                    bool cmp3246 = arg66 != 6;
-                    if (cmp3246) {
-                        uint64_t ld3247 = buf2123[6];
-                        int64_t scalar3248 = (int64_t)ld3247;
-                        int64_t t3249 = (int64_t)((uint64_t)scalar3248 + (uint64_t)t3191);
-                        int64_t t3250 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3251 = (int64_t)((uint64_t)t3249 + (uint64_t)t3250);
-                        __gm__ uint64_t* root3252 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3251);
-                        __gm__ uint64_t* ptr3253 = (__gm__ uint64_t*)(&root3252[0]);
-                        uint64_t scalar3254 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3253, scalar3254);
-                    }
-                    bool cmp3255 = arg66 != 7;
-                    if (cmp3255) {
-                        uint64_t ld3256 = buf2123[7];
-                        int64_t scalar3257 = (int64_t)ld3256;
-                        int64_t t3258 = (int64_t)((uint64_t)scalar3257 + (uint64_t)t3191);
-                        int64_t t3259 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3260 = (int64_t)((uint64_t)t3258 + (uint64_t)t3259);
-                        __gm__ uint64_t* root3261 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3260);
-                        __gm__ uint64_t* ptr3262 = (__gm__ uint64_t*)(&root3261[0]);
-                        uint64_t scalar3263 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3262, scalar3263);
-                    }
-                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-                    int64_t t3264 = (int64_t)((uint64_t)t3021 + (uint64_t)1);
-                    int64_t t3265 = t3264 & 7;
-                    int64_t t3266 = (int64_t)((uint64_t)t3265 * (uint64_t)512);
-                    int64_t t3267 = (int64_t)((uint64_t)t3266 + (uint64_t)4608);
-                    bool cmp3268 = (uint64_t)scalar3020 >= (uint64_t)8;
-                    int64_t t3269 = (int64_t)((uint64_t)scalar3020 - (uint64_t)7);
-                    int64_t sel3270 = cmp3268 ? t3269 : 0;
-                    int32_t wh3271 = 0;
-                    while (true) {
-                        bool cmp3272 = wh3271 == 0;
-                        if (!cmp3272) break;
-                        asc_sync_data_barrier(mem_dsb_t::DSB_ALL);
-                        asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                        asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf2124 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm51 + t3191), 1, 512, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf2125 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm51 + t3267), 1, 512, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                        int32_t ifr3273;
-                        if (cmp3192) {
-                            uint64_t ld3274 = buf2124[0];
-                            int64_t scalar3275 = (int64_t)ld3274;
-                            bool cmp3276 = (uint64_t)scalar3275 < (uint64_t)scalar3020;
-                            bool ifr3277;
-                            if (cmp3276) {
-                                ifr3277 = true;
-                            } else {
-                                uint64_t ld3278 = buf2125[0];
-                                int64_t scalar3279 = (int64_t)ld3278;
-                                bool cmp3280 = (uint64_t)scalar3279 < (uint64_t)sel3270;
-                                ifr3277 = cmp3280;
-                            }
-                            bool t3281 = ifr3277 ^ true;
-                            int32_t t3282 = (int32_t)(uint8_t)t3281;
-                            ifr3273 = t3282;
-                        } else {
-                            ifr3273 = 1;
-                        }
-                        int32_t ifr3283;
-                        if (cmp3201) {
-                            uint64_t ld3284 = buf2124[8];
-                            int64_t scalar3285 = (int64_t)ld3284;
-                            bool cmp3286 = (uint64_t)scalar3285 < (uint64_t)scalar3020;
-                            bool ifr3287;
-                            if (cmp3286) {
-                                ifr3287 = true;
-                            } else {
-                                uint64_t ld3288 = buf2125[8];
-                                int64_t scalar3289 = (int64_t)ld3288;
-                                bool cmp3290 = (uint64_t)scalar3289 < (uint64_t)sel3270;
-                                ifr3287 = cmp3290;
-                            }
-                            int32_t sel3291 = ifr3287 ? 0 : ifr3273;
-                            ifr3283 = sel3291;
-                        } else {
-                            ifr3283 = ifr3273;
-                        }
-                        int32_t ifr3292;
-                        if (cmp3210) {
-                            uint64_t ld3293 = buf2124[16];
-                            int64_t scalar3294 = (int64_t)ld3293;
-                            bool cmp3295 = (uint64_t)scalar3294 < (uint64_t)scalar3020;
-                            bool ifr3296;
-                            if (cmp3295) {
-                                ifr3296 = true;
-                            } else {
-                                uint64_t ld3297 = buf2125[16];
-                                int64_t scalar3298 = (int64_t)ld3297;
-                                bool cmp3299 = (uint64_t)scalar3298 < (uint64_t)sel3270;
-                                ifr3296 = cmp3299;
-                            }
-                            int32_t sel3300 = ifr3296 ? 0 : ifr3283;
-                            ifr3292 = sel3300;
-                        } else {
-                            ifr3292 = ifr3283;
-                        }
-                        int32_t ifr3301;
-                        if (cmp3219) {
-                            uint64_t ld3302 = buf2124[24];
-                            int64_t scalar3303 = (int64_t)ld3302;
-                            bool cmp3304 = (uint64_t)scalar3303 < (uint64_t)scalar3020;
-                            bool ifr3305;
-                            if (cmp3304) {
-                                ifr3305 = true;
-                            } else {
-                                uint64_t ld3306 = buf2125[24];
-                                int64_t scalar3307 = (int64_t)ld3306;
-                                bool cmp3308 = (uint64_t)scalar3307 < (uint64_t)sel3270;
-                                ifr3305 = cmp3308;
-                            }
-                            int32_t sel3309 = ifr3305 ? 0 : ifr3292;
-                            ifr3301 = sel3309;
-                        } else {
-                            ifr3301 = ifr3292;
-                        }
-                        int32_t ifr3310;
-                        if (cmp3228) {
-                            uint64_t ld3311 = buf2124[32];
-                            int64_t scalar3312 = (int64_t)ld3311;
-                            bool cmp3313 = (uint64_t)scalar3312 < (uint64_t)scalar3020;
-                            bool ifr3314;
-                            if (cmp3313) {
-                                ifr3314 = true;
-                            } else {
-                                uint64_t ld3315 = buf2125[32];
-                                int64_t scalar3316 = (int64_t)ld3315;
-                                bool cmp3317 = (uint64_t)scalar3316 < (uint64_t)sel3270;
-                                ifr3314 = cmp3317;
-                            }
-                            int32_t sel3318 = ifr3314 ? 0 : ifr3301;
-                            ifr3310 = sel3318;
-                        } else {
-                            ifr3310 = ifr3301;
-                        }
-                        int32_t ifr3319;
-                        if (cmp3237) {
-                            uint64_t ld3320 = buf2124[40];
-                            int64_t scalar3321 = (int64_t)ld3320;
-                            bool cmp3322 = (uint64_t)scalar3321 < (uint64_t)scalar3020;
-                            bool ifr3323;
-                            if (cmp3322) {
-                                ifr3323 = true;
-                            } else {
-                                uint64_t ld3324 = buf2125[40];
-                                int64_t scalar3325 = (int64_t)ld3324;
-                                bool cmp3326 = (uint64_t)scalar3325 < (uint64_t)sel3270;
-                                ifr3323 = cmp3326;
-                            }
-                            int32_t sel3327 = ifr3323 ? 0 : ifr3310;
-                            ifr3319 = sel3327;
-                        } else {
-                            ifr3319 = ifr3310;
-                        }
-                        int32_t ifr3328;
-                        if (cmp3246) {
-                            uint64_t ld3329 = buf2124[48];
-                            int64_t scalar3330 = (int64_t)ld3329;
-                            bool cmp3331 = (uint64_t)scalar3330 < (uint64_t)scalar3020;
-                            bool ifr3332;
-                            if (cmp3331) {
-                                ifr3332 = true;
-                            } else {
-                                uint64_t ld3333 = buf2125[48];
-                                int64_t scalar3334 = (int64_t)ld3333;
-                                bool cmp3335 = (uint64_t)scalar3334 < (uint64_t)sel3270;
-                                ifr3332 = cmp3335;
-                            }
-                            int32_t sel3336 = ifr3332 ? 0 : ifr3319;
-                            ifr3328 = sel3336;
-                        } else {
-                            ifr3328 = ifr3319;
-                        }
-                        int32_t ifr3337;
-                        if (cmp3255) {
-                            uint64_t ld3338 = buf2124[56];
-                            int64_t scalar3339 = (int64_t)ld3338;
-                            bool cmp3340 = (uint64_t)scalar3339 < (uint64_t)scalar3020;
-                            bool ifr3341;
-                            if (cmp3340) {
-                                ifr3341 = true;
-                            } else {
-                                uint64_t ld3342 = buf2125[56];
-                                int64_t scalar3343 = (int64_t)ld3342;
-                                bool cmp3344 = (uint64_t)scalar3343 < (uint64_t)sel3270;
-                                ifr3341 = cmp3344;
-                            }
-                            int32_t sel3345 = ifr3341 ? 0 : ifr3328;
-                            ifr3337 = sel3345;
-                        } else {
-                            ifr3337 = ifr3328;
-                        }
-                        bool cmp3346 = ifr3337 == 0;
-                        if (cmp3346) {
-                            int64_t s3347 = asc_get_system_cycle();
-                            int64_t t3348 = (int64_t)((uint64_t)s3347 + (uint64_t)8);
-                            while (true) {
-                                int64_t s3349 = asc_get_system_cycle();
-                                bool cmp3350 = s3349 < t3348;
-                                if (!cmp3350) break;
-                            }
-                        }
-                        wh3271 = ifr3337;
-                    }
-                    asc_sync_data_barrier(mem_dsb_t::DSB_ALL);
-                    asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                    asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID5);
-                }
-                asc_sync();
-                ffts_cross_core_sync(PIPE_MTE2, ca_get_ffts_config(7, 0));
-                asc_sync_block_wait(PIPE_MTE2, 7);
-                if (cmp2661) {
-                    int64_t t3351 = (int64_t)ld2882;
-                    bool cmp3352 = t2629 < t3351;
-                    int32_t ifr3353;
-                    if (cmp3352) {
-                        int32_t t3354 = (int32_t)((uint32_t)ld2881 * (uint32_t)2);
-                        int32_t ld3355 = gm47[0];
-                        int32_t t3356 = (int32_t)((uint32_t)t3354 + (uint32_t)ld3355);
-                        int32_t t3357 = (int32_t)((uint32_t)t3356 - (uint32_t)ld2882);
-                        int32_t t3358 = (int32_t)t2629;
-                        int32_t t3359 = (int32_t)((uint32_t)t3357 + (uint32_t)t3358);
-                        int32_t t3360 = (int32_t)((uint32_t)t3359 + (uint32_t)1);
-                        int32_t t3361 = t3360 % 2;
-                        bool cmp3362 = t3361 != 0;
-                        bool cmp3363 = t3361 < 0;
-                        bool t3364 = cmp3362 & cmp3363;
-                        int32_t t3365 = t3360 / 2;
-                        int32_t t3366 = (int32_t)(uint8_t)t3364;
-                        int32_t t3367 = (int32_t)((uint32_t)t3365 - (uint32_t)t3366);
-                        int64_t t3368 = t2629;
-                        int64_t ld3369 = gm46[t3368];
-                        int32_t t3370 = (int32_t)ld3369;
-                        int32_t t3371 = (int32_t)((uint32_t)t3370 + (uint32_t)1);
-                        int32_t t3372 = t3371 % 2;
-                        bool cmp3373 = t3372 != 0;
-                        bool cmp3374 = t3372 < 0;
-                        bool t3375 = cmp3373 & cmp3374;
-                        int32_t t3376 = t3371 / 2;
-                        int32_t t3377 = (int32_t)(uint8_t)t3375;
-                        int32_t t3378 = (int32_t)((uint32_t)t3376 - (uint32_t)t3377);
-                        int32_t t3379 = (t3378 < ld2881 ? t3378 : ld2881);
-                        int32_t t3380 = (t3379 > 0 ? t3379 : 0);
-                        int32_t t3381 = (t3367 < t3380 ? t3367 : t3380);
-                        int32_t t3382 = (t3381 > 0 ? t3381 : 0);
-                        ifr3353 = t3382;
-                    } else {
-                        ifr3353 = 0;
-                    }
-                    bool cmp3383 = ifr3353 <= 512;
-                    if (cmp3383) {
-                        asc_lock(PIPE_V, 0);
-                        dsv41_w9_ca_2_v1_kernel_vf35(ifr3353, (__ubuf__ int32_t*)buf2126, (__ubuf__ int32_t*)buf2127);
-                        asc_unlock(PIPE_V, 0);
-                    } else {
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf2128 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm51 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                        asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                        int64_t t3384 = (int64_t)((uint64_t)t2629 * (uint64_t)3072);
-                        int64_t t3385 = (int64_t)((uint64_t)t3023 + (uint64_t)t3384);
-                        int32_t t3386 = t2771 % 8;
-                        bool cmp3387 = t3386 != 0;
-                        bool cmp3388 = t3386 < 0;
-                        bool t3389 = cmp3387 & cmp3388;
-                        int32_t sel3390 = t3389 ? 8 : 0;
-                        int32_t t3391 = t3386 + sel3390;
-                        int64_t t3392 = (int64_t)t3391;
-                        int64_t t3393 = t3391;
-                        uint64_t ld3394 = buf2128[t3393];
-                        int64_t scalar3395 = (int64_t)ld3394;
-                        int64_t t3396 = (int64_t)((uint64_t)scalar3395 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3397 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3396);
-                        int64_t t3398 = (int64_t)((uint64_t)t3396 + (uint64_t)1024);
-                        __gm__ int32_t* root3399 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3398);
-                        int64_t t3400 = t3392 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3400), (__gm__ uint16_t*)((__gm__ uint8_t*)root3397 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3401 = t3392 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3401), (__gm__ int32_t*)((__gm__ uint8_t*)root3399 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3402 = t3032 % 8;
-                        bool cmp3403 = t3402 != 0;
-                        bool cmp3404 = t3402 < 0;
-                        bool t3405 = cmp3403 & cmp3404;
-                        int32_t sel3406 = t3405 ? 8 : 0;
-                        int32_t t3407 = t3402 + sel3406;
-                        int64_t t3408 = (int64_t)t3407;
-                        int64_t t3409 = t3407;
-                        uint64_t ld3410 = buf2128[t3409];
-                        int64_t scalar3411 = (int64_t)ld3410;
-                        int64_t t3412 = (int64_t)((uint64_t)scalar3411 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3413 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3412);
-                        int64_t t3414 = (int64_t)((uint64_t)t3412 + (uint64_t)1024);
-                        __gm__ int32_t* root3415 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3414);
-                        int64_t t3416 = t3408 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3416), (__gm__ uint16_t*)((__gm__ uint8_t*)root3413 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3417 = t3408 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3417), (__gm__ int32_t*)((__gm__ uint8_t*)root3415 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3418 = (int32_t)((uint32_t)t2771 + (uint32_t)2);
-                        int32_t t3419 = t3418 % 8;
-                        bool cmp3420 = t3419 != 0;
-                        bool cmp3421 = t3419 < 0;
-                        bool t3422 = cmp3420 & cmp3421;
-                        int32_t sel3423 = t3422 ? 8 : 0;
-                        int32_t t3424 = t3419 + sel3423;
-                        int64_t t3425 = (int64_t)t3424;
-                        int64_t t3426 = t3424;
-                        uint64_t ld3427 = buf2128[t3426];
-                        int64_t scalar3428 = (int64_t)ld3427;
-                        int64_t t3429 = (int64_t)((uint64_t)scalar3428 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3430 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3429);
-                        int64_t t3431 = (int64_t)((uint64_t)t3429 + (uint64_t)1024);
-                        __gm__ int32_t* root3432 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3431);
-                        int64_t t3433 = t3425 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3433), (__gm__ uint16_t*)((__gm__ uint8_t*)root3430 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3434 = t3425 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3434), (__gm__ int32_t*)((__gm__ uint8_t*)root3432 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3435 = (int32_t)((uint32_t)t2771 + (uint32_t)3);
-                        int32_t t3436 = t3435 % 8;
-                        bool cmp3437 = t3436 != 0;
-                        bool cmp3438 = t3436 < 0;
-                        bool t3439 = cmp3437 & cmp3438;
-                        int32_t sel3440 = t3439 ? 8 : 0;
-                        int32_t t3441 = t3436 + sel3440;
-                        int64_t t3442 = (int64_t)t3441;
-                        int64_t t3443 = t3441;
-                        uint64_t ld3444 = buf2128[t3443];
-                        int64_t scalar3445 = (int64_t)ld3444;
-                        int64_t t3446 = (int64_t)((uint64_t)scalar3445 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3447 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3446);
-                        int64_t t3448 = (int64_t)((uint64_t)t3446 + (uint64_t)1024);
-                        __gm__ int32_t* root3449 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3448);
-                        int64_t t3450 = t3442 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3450), (__gm__ uint16_t*)((__gm__ uint8_t*)root3447 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3451 = t3442 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3451), (__gm__ int32_t*)((__gm__ uint8_t*)root3449 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3452 = (int32_t)((uint32_t)t2771 + (uint32_t)4);
-                        int32_t t3453 = t3452 % 8;
-                        bool cmp3454 = t3453 != 0;
-                        bool cmp3455 = t3453 < 0;
-                        bool t3456 = cmp3454 & cmp3455;
-                        int32_t sel3457 = t3456 ? 8 : 0;
-                        int32_t t3458 = t3453 + sel3457;
-                        int64_t t3459 = (int64_t)t3458;
-                        int64_t t3460 = t3458;
-                        uint64_t ld3461 = buf2128[t3460];
-                        int64_t scalar3462 = (int64_t)ld3461;
-                        int64_t t3463 = (int64_t)((uint64_t)scalar3462 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3464 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3463);
-                        int64_t t3465 = (int64_t)((uint64_t)t3463 + (uint64_t)1024);
-                        __gm__ int32_t* root3466 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3465);
-                        int64_t t3467 = t3459 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3467), (__gm__ uint16_t*)((__gm__ uint8_t*)root3464 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3468 = t3459 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3468), (__gm__ int32_t*)((__gm__ uint8_t*)root3466 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3469 = (int32_t)((uint32_t)t2771 + (uint32_t)5);
-                        int32_t t3470 = t3469 % 8;
-                        bool cmp3471 = t3470 != 0;
-                        bool cmp3472 = t3470 < 0;
-                        bool t3473 = cmp3471 & cmp3472;
-                        int32_t sel3474 = t3473 ? 8 : 0;
-                        int32_t t3475 = t3470 + sel3474;
-                        int64_t t3476 = (int64_t)t3475;
-                        int64_t t3477 = t3475;
-                        uint64_t ld3478 = buf2128[t3477];
-                        int64_t scalar3479 = (int64_t)ld3478;
-                        int64_t t3480 = (int64_t)((uint64_t)scalar3479 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3481 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3480);
-                        int64_t t3482 = (int64_t)((uint64_t)t3480 + (uint64_t)1024);
-                        __gm__ int32_t* root3483 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3482);
-                        int64_t t3484 = t3476 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3484), (__gm__ uint16_t*)((__gm__ uint8_t*)root3481 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3485 = t3476 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3485), (__gm__ int32_t*)((__gm__ uint8_t*)root3483 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3486 = (int32_t)((uint32_t)t2771 + (uint32_t)6);
-                        int32_t t3487 = t3486 % 8;
-                        bool cmp3488 = t3487 != 0;
-                        bool cmp3489 = t3487 < 0;
-                        bool t3490 = cmp3488 & cmp3489;
-                        int32_t sel3491 = t3490 ? 8 : 0;
-                        int32_t t3492 = t3487 + sel3491;
-                        int64_t t3493 = (int64_t)t3492;
-                        int64_t t3494 = t3492;
-                        uint64_t ld3495 = buf2128[t3494];
-                        int64_t scalar3496 = (int64_t)ld3495;
-                        int64_t t3497 = (int64_t)((uint64_t)scalar3496 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3498 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3497);
-                        int64_t t3499 = (int64_t)((uint64_t)t3497 + (uint64_t)1024);
-                        __gm__ int32_t* root3500 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3499);
-                        int64_t t3501 = t3493 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3501), (__gm__ uint16_t*)((__gm__ uint8_t*)root3498 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3502 = t3493 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3502), (__gm__ int32_t*)((__gm__ uint8_t*)root3500 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int32_t t3503 = (int32_t)((uint32_t)t2771 + (uint32_t)7);
-                        int32_t t3504 = t3503 % 8;
-                        bool cmp3505 = t3504 != 0;
-                        bool cmp3506 = t3504 < 0;
-                        bool t3507 = cmp3505 & cmp3506;
-                        int32_t sel3508 = t3507 ? 8 : 0;
-                        int32_t t3509 = t3504 + sel3508;
-                        int64_t t3510 = (int64_t)t3509;
-                        int64_t t3511 = t3509;
-                        uint64_t ld3512 = buf2128[t3511];
-                        int64_t scalar3513 = (int64_t)ld3512;
-                        int64_t t3514 = (int64_t)((uint64_t)scalar3513 + (uint64_t)t3385);
-                        __gm__ uint16_t* root3515 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t3514);
-                        int64_t t3516 = (int64_t)((uint64_t)t3514 + (uint64_t)1024);
-                        __gm__ int32_t* root3517 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3516);
-                        int64_t t3518 = t3510 * 1024;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf2129 + t3518), (__gm__ uint16_t*)((__gm__ uint8_t*)root3515 + 0), 1, 1024, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        int64_t t3519 = t3510 * 2048;
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf2130 + t3519), (__gm__ int32_t*)((__gm__ uint8_t*)root3517 + 0), 1, 2048, 0, 0, false, static_cast<uint8_t>(4), (uint64_t)0, 0);
-                        }
-                        asc_sync();
-                        dsv41_w9_ca_2_v1_kernel_vf36((__ubuf__ uint16_t*)buf2129, (__ubuf__ uint16_t*)buf2131);
-                        dsv41_w9_ca_2_v1_kernel_vf37((__ubuf__ uint16_t*)buf2132, (__ubuf__ uint16_t*)buf2131, (__ubuf__ uint16_t*)buf2133);
-                        asc_vf_call<dsv41_w9_ca_2_v1_kernel_vf38>(dim3(512), (__ubuf__ uint16_t*)buf2133, t2890, (__ubuf__ int32_t*)buf2130, (__ubuf__ int32_t*)buf2126);
-                        buf2127[0] = 512;
-                        asc_sync();
-                    }
-                    int64_t t3520 = (int64_t)((uint64_t)t2629 * (uint64_t)16384);
-                    int64_t t3521 = (int64_t)((uint64_t)t3520 / (uint64_t)8);
-                    int64_t t3522 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm49) + (uint64_t)t3521);
-                    __gm__ int32_t* root3523 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3522);
-                    __ubuf__ int32_t* view_root3524 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2126) + 0);
-                    asc_lock(PIPE_MTE3, 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3523 + 0, (__ubuf__ int32_t*)view_root3524 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    asc_unlock(PIPE_MTE3, 0);
-                    int64_t t3525 = (int64_t)((uint64_t)t2629 * (uint64_t)32);
-                    int64_t t3526 = (int64_t)((uint64_t)t3525 / (uint64_t)8);
-                    int64_t t3527 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm50) + (uint64_t)t3526);
-                    __gm__ int32_t* root3528 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t3527);
-                    __ubuf__ int32_t* view_root3529 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf2127) + 0);
-                    ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root3528 + 0, (__ubuf__ int32_t*)view_root3529 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                }
-                ffts_cross_core_sync(PIPE_MTE2, ca_get_ffts_config(8, 0));
-                asc_sync_block_wait(PIPE_S, 8);
-                if (cmp3189) {
-                    {
-                        ca_prim::ca_copy_gm2ub_align((__ubuf__ uint32_t*)((__ubuf__ uint8_t*)buf2134 + 0), (__gm__ uint32_t*)((__gm__ uint8_t*)gm51 + 0), 1, 64, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                    }
-                    asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID5);
-                    asc_sync_data_barrier(mem_dsb_t::DSB_UB);
-                    int64_t t3530 = (int64_t)((uint64_t)t3021 * (uint64_t)512);
-                    int64_t t3531 = (int64_t)((uint64_t)t3530 + (uint64_t)4608);
-                    bool cmp3532 = arg66 != 0;
-                    if (cmp3532) {
-                        uint64_t ld3533 = buf2134[0];
-                        int64_t scalar3534 = (int64_t)ld3533;
-                        int64_t t3535 = (int64_t)((uint64_t)scalar3534 + (uint64_t)t3531);
-                        int64_t t3536 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3537 = (int64_t)((uint64_t)t3535 + (uint64_t)t3536);
-                        __gm__ uint64_t* root3538 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3537);
-                        __gm__ uint64_t* ptr3539 = (__gm__ uint64_t*)(&root3538[0]);
-                        uint64_t scalar3540 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3539, scalar3540);
-                    }
-                    bool cmp3541 = arg66 != 1;
-                    if (cmp3541) {
-                        uint64_t ld3542 = buf2134[1];
-                        int64_t scalar3543 = (int64_t)ld3542;
-                        int64_t t3544 = (int64_t)((uint64_t)scalar3543 + (uint64_t)t3531);
-                        int64_t t3545 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3546 = (int64_t)((uint64_t)t3544 + (uint64_t)t3545);
-                        __gm__ uint64_t* root3547 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3546);
-                        __gm__ uint64_t* ptr3548 = (__gm__ uint64_t*)(&root3547[0]);
-                        uint64_t scalar3549 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3548, scalar3549);
-                    }
-                    bool cmp3550 = arg66 != 2;
-                    if (cmp3550) {
-                        uint64_t ld3551 = buf2134[2];
-                        int64_t scalar3552 = (int64_t)ld3551;
-                        int64_t t3553 = (int64_t)((uint64_t)scalar3552 + (uint64_t)t3531);
-                        int64_t t3554 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3555 = (int64_t)((uint64_t)t3553 + (uint64_t)t3554);
-                        __gm__ uint64_t* root3556 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3555);
-                        __gm__ uint64_t* ptr3557 = (__gm__ uint64_t*)(&root3556[0]);
-                        uint64_t scalar3558 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3557, scalar3558);
-                    }
-                    bool cmp3559 = arg66 != 3;
-                    if (cmp3559) {
-                        uint64_t ld3560 = buf2134[3];
-                        int64_t scalar3561 = (int64_t)ld3560;
-                        int64_t t3562 = (int64_t)((uint64_t)scalar3561 + (uint64_t)t3531);
-                        int64_t t3563 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3564 = (int64_t)((uint64_t)t3562 + (uint64_t)t3563);
-                        __gm__ uint64_t* root3565 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3564);
-                        __gm__ uint64_t* ptr3566 = (__gm__ uint64_t*)(&root3565[0]);
-                        uint64_t scalar3567 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3566, scalar3567);
-                    }
-                    bool cmp3568 = arg66 != 4;
-                    if (cmp3568) {
-                        uint64_t ld3569 = buf2134[4];
-                        int64_t scalar3570 = (int64_t)ld3569;
-                        int64_t t3571 = (int64_t)((uint64_t)scalar3570 + (uint64_t)t3531);
-                        int64_t t3572 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3573 = (int64_t)((uint64_t)t3571 + (uint64_t)t3572);
-                        __gm__ uint64_t* root3574 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3573);
-                        __gm__ uint64_t* ptr3575 = (__gm__ uint64_t*)(&root3574[0]);
-                        uint64_t scalar3576 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3575, scalar3576);
-                    }
-                    bool cmp3577 = arg66 != 5;
-                    if (cmp3577) {
-                        uint64_t ld3578 = buf2134[5];
-                        int64_t scalar3579 = (int64_t)ld3578;
-                        int64_t t3580 = (int64_t)((uint64_t)scalar3579 + (uint64_t)t3531);
-                        int64_t t3581 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3582 = (int64_t)((uint64_t)t3580 + (uint64_t)t3581);
-                        __gm__ uint64_t* root3583 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3582);
-                        __gm__ uint64_t* ptr3584 = (__gm__ uint64_t*)(&root3583[0]);
-                        uint64_t scalar3585 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3584, scalar3585);
-                    }
-                    bool cmp3586 = arg66 != 6;
-                    if (cmp3586) {
-                        uint64_t ld3587 = buf2134[6];
-                        int64_t scalar3588 = (int64_t)ld3587;
-                        int64_t t3589 = (int64_t)((uint64_t)scalar3588 + (uint64_t)t3531);
-                        int64_t t3590 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3591 = (int64_t)((uint64_t)t3589 + (uint64_t)t3590);
-                        __gm__ uint64_t* root3592 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3591);
-                        __gm__ uint64_t* ptr3593 = (__gm__ uint64_t*)(&root3592[0]);
-                        uint64_t scalar3594 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3593, scalar3594);
-                    }
-                    bool cmp3595 = arg66 != 7;
-                    if (cmp3595) {
-                        uint64_t ld3596 = buf2134[7];
-                        int64_t scalar3597 = (int64_t)ld3596;
-                        int64_t t3598 = (int64_t)((uint64_t)scalar3597 + (uint64_t)t3531);
-                        int64_t t3599 = (int64_t)((uint64_t)arg66 * (uint64_t)64);
-                        int64_t t3600 = (int64_t)((uint64_t)t3598 + (uint64_t)t3599);
-                        __gm__ uint64_t* root3601 = (__gm__ uint64_t*)(uintptr_t)(uint64_t)(t3600);
-                        __gm__ uint64_t* ptr3602 = (__gm__ uint64_t*)(&root3601[0]);
-                        uint64_t scalar3603 = (uint64_t)scalar3020;
-                        asc_store_dev(ptr3602, scalar3603);
-                    }
-                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-                    int64_t t3604 = (int64_t)((uint64_t)scalar3020 + (uint64_t)1);
-                    uint64_t scalar3605 = (uint64_t)t3604;
-                    asc_store_dev(ptr3018, scalar3605);
-                    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-                }
-            }
+            ca_tp8::tp8_recv_worker<2>(
+                shared_ca, local_base, my_rank, wid,
+                gm49, gm50, ld2761, ca2_res, ld2762, gm46);
         }
     }
 }
 }
 
 __aicore__ __attribute__((noinline)) void w9_run2(
-__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* packet) {
-    ca2::run(shared_ca,
+__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* packet,
+const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank) {
+    ca2::run(shared_ca, peer_ptrs, local_base, my_rank,
         {reinterpret_cast<decltype(ca2::KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss{}.ptr)>(packet[0])},
         {reinterpret_cast<decltype(ca2::KernelArgTensor_uint8_t_1d_Device_s_s{}.ptr)>(packet[1])},
         {reinterpret_cast<decltype(ca2::KernelArgTensor_uint8_t_1d_Device_s_s{}.ptr)>(packet[2])},
@@ -17760,7 +15109,7 @@ __simd_vf__ inline void dsv41_w9_ca_3_v1_kernel_vf19(__ubuf__ uint16_t* buf1242,
     asc_mem_bar(VST_VLD);
 }
 
-__aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm1_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm2_arg, KernelArgTensor_uint8_t_3d_Device_sss_sss gm3_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm23_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm24_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm4_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm5_arg, KernelArgTensor_float_2d_Device_ss_ss gm25_arg, KernelArgTensor_float_2d_Device_ss_ss gm26_arg, KernelArgTensor_int64_t_1d_Device_s_s gm27_arg, KernelArgTensor_uint8_t_2d_Device_ds_ss gm28_arg, KernelArgTensor_float_3d_Device_sss_sss gm6_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm7_arg, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm8_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm29_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm40_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm30_arg, int64_t arg41, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm9_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm10_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm11_arg, KernelArgTensor_bfloat16_t_2d_nz4d_Device_ss_ss_ssss_ssss gm12_arg, KernelArgTensor_float_2d_Device_ss_ss gm13_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm31_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm32_arg, KernelArgTensor_float_2d_Device_ss_ss gm33_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm14_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm15_arg, KernelArgTensor_float_2d_Device_ss_ss gm34_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm16_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm17_arg, KernelArgTensor_int32_t_2d_Device_sd_ds gm18_arg, KernelArgTensor_int64_t_1d_Device_s_s gm35_arg, KernelArgTensor_int32_t_1d_Device_s_s gm19_arg, KernelArgTensor_int32_t_1d_Device_s_s gm20_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm36_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm21_arg, KernelArgTensor_uint16_t_2d_Device_ss_ss gm37_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm38_arg, KernelArgTensor_int32_t_1d_Device_s_s gm39_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm22_arg, float arg42, float arg43)
+__aicore__ inline void run(__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm1_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm2_arg, KernelArgTensor_uint8_t_3d_Device_sss_sss gm3_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm23_arg, KernelArgTensor_bfloat16_t_1d_Device_s_s gm24_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm4_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm5_arg, KernelArgTensor_float_2d_Device_ss_ss gm25_arg, KernelArgTensor_float_2d_Device_ss_ss gm26_arg, KernelArgTensor_int64_t_1d_Device_s_s gm27_arg, KernelArgTensor_uint8_t_2d_Device_ds_ss gm28_arg, KernelArgTensor_float_3d_Device_sss_sss gm6_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm7_arg, KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm8_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm29_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm40_arg, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm30_arg, int64_t arg41, KernelArgTensor_bfloat16_t_2d_Device_ss_ss gm9_arg, KernelArgTensor_uint8_t_1d_Device_s_s gm10_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm11_arg, KernelArgTensor_bfloat16_t_2d_nz4d_Device_ss_ss_ssss_ssss gm12_arg, KernelArgTensor_float_2d_Device_ss_ss gm13_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm31_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm32_arg, KernelArgTensor_float_2d_Device_ss_ss gm33_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm14_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm15_arg, KernelArgTensor_float_2d_Device_ss_ss gm34_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm16_arg, KernelArgTensor_uint8_t_2d_Device_ds_ds gm17_arg, KernelArgTensor_int32_t_2d_Device_sd_ds gm18_arg, KernelArgTensor_int64_t_1d_Device_s_s gm35_arg, KernelArgTensor_int32_t_1d_Device_s_s gm19_arg, KernelArgTensor_int32_t_1d_Device_s_s gm20_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm36_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm21_arg, KernelArgTensor_uint16_t_2d_Device_ss_ss gm37_arg, KernelArgTensor_int32_t_2d_Device_ss_ss gm38_arg, KernelArgTensor_int32_t_1d_Device_s_s gm39_arg, KernelArgTensor_uint8_t_2d_Device_ss_ss gm22_arg, float arg42, float arg43)
 {
     __gm__ fp8_e4m3fn_t* gm0 = gm0_arg.ptr;
     __gm__ uint8_t* gm1 = gm1_arg.ptr;
@@ -17971,6 +15320,7 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
         int32_t ld1462 = gm20[0];
         bool cmp1463 = ld1462 <= 512;
         if (cmp1463) {
+        } else if (my_rank >= kResM) {
         } else {
             int64_t s1605 = static_cast<int64_t>(block_idx);
             int64_t t1606 = s1605 % 2;
@@ -18308,305 +15658,45 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             asc_sync_block_wait(PIPE_S, 1);
             ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(2, 2));
             int32_t ld1817 = gm20[0];
-            int32_t ld1818 = gm19[1];
-            bool cmp1819 = ld1817 > 512;
-            if (cmp1819) {
-                bool cmp1820 = ld1817 > 32768;
-                if (cmp1820) {
+            if (ld1817 > 512) {
+                const int32_t tok = my_rank;
+                if (ld1817 > 32768) {
                     asc_sync();
                     asc_sync_block_wait(PIPE_S, 0);
                     ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(1, 0));
                     asc_sync_block_wait(PIPE_S, 1);
                     ffts_cross_core_sync(PIPE_FIX, ca_get_ffts_config(2, 2));
-                    int64_t t1821 = s1605 % ca_m::kQliPerTok;
-                    int64_t t1822 = s1605 / ca_m::kQliPerTok;
-                    bool cmp1823 = s1605 < ca_m::kQliActiveGt32k;
-                    int64_t t1824 = (int64_t)ld1818;
-                    bool cmp1825 = t1822 < t1824;
-                    bool sel1826 = cmp1823 ? cmp1825 : false;
-                    if (sel1826) {
-                        int64_t t1827 = t1822;
-                        int32_t ld1828 = gm21[t1827];
-                        int32_t t1829 = (int32_t)((uint32_t)ld1828 + (uint32_t)15);
-                        int32_t t1830 = t1829 % 16;
-                        bool cmp1831 = t1830 != 0;
-                        bool cmp1832 = t1830 < 0;
-                        bool t1833 = cmp1831 & cmp1832;
-                        int32_t t1834 = t1829 / 16;
-                        int32_t t1835 = (int32_t)(uint8_t)t1833;
-                        int32_t t1836 = (int32_t)((uint32_t)t1834 - (uint32_t)t1835);
-                        int64_t t1837 = (t1822 < ca_m::kQliClamp ? t1822 : ca_m::kQliClamp);
-                        int64_t t1838 = (int64_t)((uint64_t)t1837 * (uint64_t)32);
-                        __cbuf__ uint8_t* view_root1839 = reinterpret_cast<__cbuf__ uint8_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1345) + 0);
-                        int64_t t1840 = (int64_t)((uint64_t)t1838 / (uint64_t)8);
-                        int64_t t1841 = (int64_t)((uint64_t)t1840 * (uint64_t)512);
-                        int64_t t1842 = t1841;
-                        set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(64) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                        asc_copy_gm2l1_nd2nz(view_root1839 + 0, gm14 + t1842, 64, 0, 64, 64, 0, false);
-                        __cbuf__ fp8_e8m0_t* view_root1843 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1344) + 0);
-                        int64_t t1844 = (int64_t)((uint64_t)t1837 * (uint64_t)1024);
-                        int64_t t1845 = (int64_t)((uint64_t)t1844 / (uint64_t)8);
-                        int64_t t1846 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t1845);
-                        __gm__ fp8_e8m0_t* root1847 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t1846);
-                        asc_lock(PIPE_MTE2, 5);
-                        set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                        asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root1843 + 0), (__gm__ int16_t*)(root1847 + 0), 4, 0, 2, 64, 0, false);
-                        asc_unlock(PIPE_MTE2, 5);
-                        __ca__ fp4x2_e2m1_t* view_root1848 = reinterpret_cast<__ca__ fp4x2_e2m1_t*>(reinterpret_cast<__ca__ uint8_t*>(buf1327) + 0);
-                        __cbuf__ fp4x2_e2m1_t* view_root1849 = reinterpret_cast<__cbuf__ fp4x2_e2m1_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1345) + 0);
-                        uint64_t selected_root1850 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(view_root1848)) / 16;
-                        asc_lock(PIPE_MTE1, 10);
-                        asc_lock(PIPE_MTE1, 5);
-                        asc_copy_l12l0a(view_root1848 + (0) / 2, view_root1849 + (0) / 2, 0, 0, 4, 2, 4, 4);
-                        asc_copy_l12l0a_mx(selected_root1850, (__cbuf__ fp8_e8m0_t*)(view_root1843 + 0), 0, 0, 4, 2, 2, 2);
-                        asc_unlock(PIPE_MTE1, 5);
-                        asc_unlock(PIPE_MTE1, 10);
-                        int64_t t1851 = (int64_t)((uint64_t)t1822 * (uint64_t)128);
-                        int64_t t1852 = (int64_t)t1836;
-                        int64_t iter1853 = 0;
-                        #pragma unroll 1
-                        for (int64_t i1854 = t1821; i1854 < t1852; i1854 = (int64_t)((uint64_t)i1854 + (uint64_t)ca_m::kQliPerTok)) {
-                            int64_t t1855 = (int64_t)((uint64_t)t1851 + (uint64_t)i1854);
-                            int64_t t1856 = (int64_t)((uint64_t)t1855 * (uint64_t)8704);
-                            int64_t t1857 = (int64_t)((uint64_t)t1856 + (uint64_t)8192);
-                            bool cmp1858 = iter1853 == 2;
-                            int64_t sel1859 = cmp1858 ? reinterpret_cast<uint64_t>(buf1343) : reinterpret_cast<uint64_t>(buf1342);
-                            bool cmp1860 = iter1853 == 1;
-                            int64_t sel1861 = cmp1860 ? reinterpret_cast<uint64_t>(buf1341) : sel1859;
-                            bool cmp1862 = iter1853 == 0;
-                            int64_t sel1863 = cmp1862 ? reinterpret_cast<uint64_t>(buf1340) : sel1861;
-                            int64_t sel1864 = cmp1858 ? 3 : 4;
-                            int64_t sel1865 = cmp1860 ? 2 : sel1864;
-                            int64_t sel1866 = cmp1862 ? 1 : sel1865;
-                            int64_t t1867 = iter1853 + 1;
-                            int64_t t1868 = (int64_t)((uint64_t)t1867 % (uint64_t)4);
-                            __cbuf__ fp4x2_e2m1_t* selected_root1869 = (__cbuf__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel1863);
-                            int64_t t1870 = (int64_t)((uint64_t)t1856 / (uint64_t)4);
-                            int64_t t1871 = (int64_t)((uint64_t)t1870 * (uint64_t)8);
-                            asc_lock(PIPE_MTE2, sel1866);
-                            __gm__ fp4x2_e2m1_t* view_root1872 = reinterpret_cast<__gm__ fp4x2_e2m1_t*>(reinterpret_cast<__gm__ uint8_t*>(gm22) + 0);
-                            int64_t t1873 = t1871;
-                            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                            asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(selected_root1869 + (0) / 2), (__gm__ int8_t*)(view_root1872 + (t1873) / 2), 64, 0, 128, 64, 0, false);
-                            asc_unlock(PIPE_MTE2, sel1866);
-                            int64_t sel1874 = cmp1858 ? reinterpret_cast<uint64_t>(buf1339) : reinterpret_cast<uint64_t>(buf1338);
-                            int64_t sel1875 = cmp1860 ? reinterpret_cast<uint64_t>(buf1337) : sel1874;
-                            int64_t sel1876 = cmp1862 ? reinterpret_cast<uint64_t>(buf1336) : sel1875;
-                            int64_t sel1877 = cmp1858 ? 8 : 9;
-                            int64_t sel1878 = cmp1860 ? 7 : sel1877;
-                            int64_t sel1879 = cmp1862 ? 6 : sel1878;
-                            __cbuf__ fp8_e8m0_t* selected_root1880 = (__cbuf__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(sel1876);
-                            int64_t t1881 = (int64_t)((uint64_t)t1857 * (uint64_t)8);
-                            int64_t t1882 = (int64_t)((uint64_t)t1881 / (uint64_t)8);
-                            int64_t t1883 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm22) + (uint64_t)t1882);
-                            __gm__ fp8_e8m0_t* root1884 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t1883);
-                            asc_lock(PIPE_MTE2, sel1879);
-                            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                            asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(selected_root1880 + 0), (__gm__ int16_t*)(root1884 + 0), 4, 0, 2, 128, 0, false);
-                            asc_unlock(PIPE_MTE2, sel1879);
-                            int64_t sel1885 = cmp1858 ? reinterpret_cast<uint64_t>(buf1335) : reinterpret_cast<uint64_t>(buf1334);
-                            int64_t sel1886 = cmp1860 ? reinterpret_cast<uint64_t>(buf1333) : sel1885;
-                            int64_t sel1887 = cmp1862 ? reinterpret_cast<uint64_t>(buf1332) : sel1886;
-                            int64_t sel1888 = cmp1858 ? 13 : 14;
-                            int64_t sel1889 = cmp1860 ? 12 : sel1888;
-                            int64_t sel1890 = cmp1862 ? 11 : sel1889;
-                            __cb__ fp4x2_e2m1_t* selected_root1891 = (__cb__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel1887);
-                            uint64_t selected_root1892 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(selected_root1891)) / 16;
-                            asc_lock(PIPE_MTE1, sel1890);
-                            asc_lock(PIPE_MTE1, sel1866);
-                            asc_lock(PIPE_MTE1, sel1879);
-                            asc_copy_l12l0b(selected_root1891 + (0) / 2, selected_root1869 + (0) / 2, 0, 0, 8, 2, 8, 8);
-                            asc_copy_l12l0b_mx(selected_root1892, (__cbuf__ fp8_e8m0_t*)(selected_root1880 + 0), 0, 0, 8, 2, 2, 2);
-                            asc_unlock(PIPE_MTE1, sel1879);
-                            asc_unlock(PIPE_MTE1, sel1866);
-                            asc_unlock(PIPE_MTE1, sel1890);
-                            int64_t sel1893 = cmp1858 ? reinterpret_cast<uint64_t>(buf1331) : reinterpret_cast<uint64_t>(buf1330);
-                            int64_t sel1894 = cmp1860 ? reinterpret_cast<uint64_t>(buf1329) : sel1893;
-                            int64_t sel1895 = cmp1862 ? reinterpret_cast<uint64_t>(buf1328) : sel1894;
-                            int64_t sel1896 = cmp1858 ? 17 : 18;
-                            int64_t sel1897 = cmp1860 ? 16 : sel1896;
-                            int64_t sel1898 = cmp1862 ? 15 : sel1897;
-                            __cc__ float* selected_root1899 = (__cc__ float*)(uintptr_t)(uint64_t)(sel1895);
-                            asc_lock(PIPE_M, sel1898);
-                            asc_lock(PIPE_M, 10);
-                            asc_lock(PIPE_M, sel1890);
-                            asc_mmad_mx(selected_root1899 + 0, view_root1848, selected_root1891, 64, 128, 128, 0, true, false, true);
-                            asc_unlock(PIPE_M, sel1890);
-                            asc_unlock(PIPE_M, 10);
-                            asc_unlock(PIPE_M, sel1898);
-                            int64_t sel1900 = cmp1858 ? reinterpret_cast<uint64_t>(buf1323) : reinterpret_cast<uint64_t>(buf1324);
-                            int64_t sel1901 = cmp1860 ? reinterpret_cast<uint64_t>(buf1322) : sel1900;
-                            int64_t sel1902 = cmp1862 ? reinterpret_cast<uint64_t>(buf1321) : sel1901;
-                            int64_t sel1903 = cmp1858 ? 112 : 113;
-                            int64_t sel1904 = cmp1860 ? 111 : sel1903;
-                            int64_t sel1905 = cmp1862 ? 110 : sel1904;
-                            __ubuf__ bfloat16_t* selected_root1906 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel1902);
-                            bool cmp1907 = sel1905 == 111;
-                            int64_t sel1908 = cmp1907 ? 3 : 2;
-                            bool cmp1909 = sel1905 == 112;
-                            int64_t sel1910 = cmp1909 ? 4 : sel1908;
-                            bool cmp1911 = sel1905 == 113;
-                            int64_t sel1912 = cmp1911 ? 5 : sel1910;
-                            asc_sync_intra_wait(PIPE_FIX, sel1912);
-                            int64_t t1913 = sel1912 + 16;
-                            asc_sync_intra_wait(PIPE_FIX, t1913);
-                            asc_lock(PIPE_FIX, sel1898);
-                            asc_set_l0c2gm_nz2nd(1, 0, 0);
-                            ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root1906 + 0, selected_root1899, 128, 32, 128, 64, 0, static_cast<bool>(0), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                            asc_set_l0c2gm_nz2nd(1, 0, 0);
-                            ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root1906 + 0, selected_root1899 + 512, 128, 32, 128, 64, 0, static_cast<bool>(1), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                            asc_unlock(PIPE_FIX, sel1898);
-                            asc_sync_intra_arrive(PIPE_FIX, sel1912);
-                            asc_sync_intra_arrive(PIPE_FIX, t1913);
-                            iter1853 = t1868;
-                        }
-                    }
+                    int32_t clen = gm21[tok];
+                    int32_t n_cand_pages = (clen + 15) / 16;
+                    ca_tp8::tp8_score_aic_1tok<2>(
+                        s1605, tok, n_cand_pages, ld1817,
+                        gm14, gm15, gm22, 8704, gm22, 8704, nullptr,
+                        buf1345, buf1344,
+                        buf1340, buf1341, buf1343, buf1342,
+                        buf1336, buf1337, buf1339, buf1338,
+                        buf1327,
+                        buf1332, buf1333, buf1335, buf1334,
+                        buf1328, buf1329, buf1331, buf1330,
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(0),
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(8192),
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(16384),
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(24576));
                 } else {
-                    int64_t t1914 = s1605 % ca_m::kQliPerPair;
-                    int64_t t1915 = s1605 / ca_m::kQliPerPair;
-                    int64_t t1916 = (int64_t)((uint64_t)t1915 * (uint64_t)2);
-                    int64_t t1917 = (t1916 < ca_m::kQliClamp ? t1916 : ca_m::kQliClamp);
-                    bool cmp1918 = s1605 < ca_m::kQliActive32k;
-                    int64_t t1919 = (int64_t)ld1818;
-                    bool cmp1920 = t1917 < t1919;
-                    bool sel1921 = cmp1918 ? cmp1920 : false;
-                    if (sel1921) {
-                        int64_t t1922 = (int64_t)((uint64_t)t1917 * (uint64_t)32);
-                        __cbuf__ uint8_t* view_root1923 = reinterpret_cast<__cbuf__ uint8_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1345) + 0);
-                        int64_t t1924 = (int64_t)((uint64_t)t1922 / (uint64_t)8);
-                        int64_t t1925 = (int64_t)((uint64_t)t1924 * (uint64_t)512);
-                        int64_t t1926 = t1925;
-                        set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(64) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                        asc_copy_gm2l1_nd2nz(view_root1923 + 0, gm14 + t1926, 64, 0, 64, 64, 0, false);
-                        __cbuf__ fp8_e8m0_t* view_root1927 = reinterpret_cast<__cbuf__ fp8_e8m0_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1344) + 0);
-                        int64_t t1928 = (int64_t)((uint64_t)t1917 * (uint64_t)1024);
-                        int64_t t1929 = (int64_t)((uint64_t)t1928 / (uint64_t)8);
-                        int64_t t1930 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm15) + (uint64_t)t1929);
-                        __gm__ fp8_e8m0_t* root1931 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t1930);
-                        asc_lock(PIPE_MTE2, 5);
-                        set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                        asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(view_root1927 + 0), (__gm__ int16_t*)(root1931 + 0), 4, 0, 2, 64, 0, false);
-                        asc_unlock(PIPE_MTE2, 5);
-                        __ca__ fp4x2_e2m1_t* view_root1932 = reinterpret_cast<__ca__ fp4x2_e2m1_t*>(reinterpret_cast<__ca__ uint8_t*>(buf1327) + 0);
-                        __cbuf__ fp4x2_e2m1_t* view_root1933 = reinterpret_cast<__cbuf__ fp4x2_e2m1_t*>(reinterpret_cast<__cbuf__ uint8_t*>(buf1345) + 0);
-                        uint64_t selected_root1934 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(view_root1932)) / 16;
-                        asc_lock(PIPE_MTE1, 10);
-                        asc_lock(PIPE_MTE1, 5);
-                        asc_copy_l12l0a(view_root1932 + (0) / 2, view_root1933 + (0) / 2, 0, 0, 4, 2, 4, 4);
-                        asc_copy_l12l0a_mx(selected_root1934, (__cbuf__ fp8_e8m0_t*)(view_root1927 + 0), 0, 0, 4, 2, 2, 2);
-                        asc_unlock(PIPE_MTE1, 5);
-                        asc_unlock(PIPE_MTE1, 10);
-                        int32_t t1935 = (int32_t)((uint32_t)ld1817 + (uint32_t)127);
-                        int32_t t1936 = t1935 / 128;
-                        int64_t t1937 = (int64_t)t1936;
-                        int64_t iter1938 = 0;
-                        #pragma unroll 1
-                        for (int64_t i1939 = t1914; i1939 < t1937; i1939 = (int64_t)((uint64_t)i1939 + (uint64_t)ca_m::kQliPerPair)) {
-                            int64_t t1940 = i1939;
-                            int32_t ld1941 = gm18[t1940];
-                            int64_t t1942 = (int64_t)ld1941;
-                            int64_t dim1943 = gm16_arg.stride[0];
-                            int64_t t1944 = (int64_t)((uint64_t)t1942 * (uint64_t)dim1943);
-                            bool cmp1945 = iter1938 == 2;
-                            int64_t sel1946 = cmp1945 ? reinterpret_cast<uint64_t>(buf1343) : reinterpret_cast<uint64_t>(buf1342);
-                            bool cmp1947 = iter1938 == 1;
-                            int64_t sel1948 = cmp1947 ? reinterpret_cast<uint64_t>(buf1341) : sel1946;
-                            bool cmp1949 = iter1938 == 0;
-                            int64_t sel1950 = cmp1949 ? reinterpret_cast<uint64_t>(buf1340) : sel1948;
-                            int64_t sel1951 = cmp1945 ? 3 : 4;
-                            int64_t sel1952 = cmp1947 ? 2 : sel1951;
-                            int64_t sel1953 = cmp1949 ? 1 : sel1952;
-                            int64_t t1954 = iter1938 + 1;
-                            int64_t t1955 = (int64_t)((uint64_t)t1954 % (uint64_t)4);
-                            __cbuf__ fp4x2_e2m1_t* selected_root1956 = (__cbuf__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel1950);
-                            int64_t t1957 = (int64_t)((uint64_t)t1944 * (uint64_t)2);
-                            asc_lock(PIPE_MTE2, sel1953);
-                            __gm__ fp4x2_e2m1_t* view_root1958 = reinterpret_cast<__gm__ fp4x2_e2m1_t*>(reinterpret_cast<__gm__ uint8_t*>(gm16) + 0);
-                            int64_t t1959 = t1957;
-                            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(128) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                            asc_copy_gm2l1_nd2nz((__cbuf__ int8_t*)(selected_root1956 + (0) / 2), (__gm__ int8_t*)(view_root1958 + (t1959) / 2), 64, 0, 128, 64, 0, false);
-                            asc_unlock(PIPE_MTE2, sel1953);
-                            int64_t sel1960 = cmp1945 ? reinterpret_cast<uint64_t>(buf1339) : reinterpret_cast<uint64_t>(buf1338);
-                            int64_t sel1961 = cmp1947 ? reinterpret_cast<uint64_t>(buf1337) : sel1960;
-                            int64_t sel1962 = cmp1949 ? reinterpret_cast<uint64_t>(buf1336) : sel1961;
-                            int64_t sel1963 = cmp1945 ? 8 : 9;
-                            int64_t sel1964 = cmp1947 ? 7 : sel1963;
-                            int64_t sel1965 = cmp1949 ? 6 : sel1964;
-                            __cbuf__ fp8_e8m0_t* selected_root1966 = (__cbuf__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(sel1962);
-                            int64_t t1967 = (int64_t)((uint64_t)t1944 * (uint64_t)8);
-                            int64_t t1968 = (int64_t)((uint64_t)t1967 / (uint64_t)8);
-                            int64_t t1969 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm17) + (uint64_t)t1968);
-                            __gm__ fp8_e8m0_t* root1970 = (__gm__ fp8_e8m0_t*)(uintptr_t)(uint64_t)(t1969);
-                            asc_lock(PIPE_MTE2, sel1965);
-                            set_mte2_nz_para(((uint64_t)(0) << 48) | ((uint64_t)(2) << 32) | ((uint64_t)(1) << 16) | (uint64_t)(1));
-                            asc_copy_gm2l1_dn2nz((__cbuf__ int16_t*)(selected_root1966 + 0), (__gm__ int16_t*)(root1970 + 0), 4, 0, 2, 128, 0, false);
-                            asc_unlock(PIPE_MTE2, sel1965);
-                            int64_t sel1971 = cmp1945 ? reinterpret_cast<uint64_t>(buf1335) : reinterpret_cast<uint64_t>(buf1334);
-                            int64_t sel1972 = cmp1947 ? reinterpret_cast<uint64_t>(buf1333) : sel1971;
-                            int64_t sel1973 = cmp1949 ? reinterpret_cast<uint64_t>(buf1332) : sel1972;
-                            int64_t sel1974 = cmp1945 ? 13 : 14;
-                            int64_t sel1975 = cmp1947 ? 12 : sel1974;
-                            int64_t sel1976 = cmp1949 ? 11 : sel1975;
-                            __cb__ fp4x2_e2m1_t* selected_root1977 = (__cb__ fp4x2_e2m1_t*)(uintptr_t)(uint64_t)(sel1973);
-                            uint64_t selected_root1978 = static_cast<uint64_t>(reinterpret_cast<uint64_t>(selected_root1977)) / 16;
-                            asc_lock(PIPE_MTE1, sel1976);
-                            asc_lock(PIPE_MTE1, sel1953);
-                            asc_lock(PIPE_MTE1, sel1965);
-                            asc_copy_l12l0b(selected_root1977 + (0) / 2, selected_root1956 + (0) / 2, 0, 0, 8, 2, 8, 8);
-                            asc_copy_l12l0b_mx(selected_root1978, (__cbuf__ fp8_e8m0_t*)(selected_root1966 + 0), 0, 0, 8, 2, 2, 2);
-                            asc_unlock(PIPE_MTE1, sel1965);
-                            asc_unlock(PIPE_MTE1, sel1953);
-                            asc_unlock(PIPE_MTE1, sel1976);
-                            int64_t sel1979 = cmp1945 ? reinterpret_cast<uint64_t>(buf1331) : reinterpret_cast<uint64_t>(buf1330);
-                            int64_t sel1980 = cmp1947 ? reinterpret_cast<uint64_t>(buf1329) : sel1979;
-                            int64_t sel1981 = cmp1949 ? reinterpret_cast<uint64_t>(buf1328) : sel1980;
-                            int64_t sel1982 = cmp1945 ? 17 : 18;
-                            int64_t sel1983 = cmp1947 ? 16 : sel1982;
-                            int64_t sel1984 = cmp1949 ? 15 : sel1983;
-                            __cc__ float* selected_root1985 = (__cc__ float*)(uintptr_t)(uint64_t)(sel1981);
-                            asc_lock(PIPE_M, sel1984);
-                            asc_lock(PIPE_M, 10);
-                            asc_lock(PIPE_M, sel1976);
-                            asc_mmad_mx(selected_root1985 + 0, view_root1932, selected_root1977, 64, 128, 128, 0, true, false, true);
-                            asc_unlock(PIPE_M, sel1976);
-                            asc_unlock(PIPE_M, 10);
-                            asc_unlock(PIPE_M, sel1984);
-                            int64_t sel1986 = cmp1945 ? reinterpret_cast<uint64_t>(buf1323) : reinterpret_cast<uint64_t>(buf1324);
-                            int64_t sel1987 = cmp1947 ? reinterpret_cast<uint64_t>(buf1322) : sel1986;
-                            int64_t sel1988 = cmp1949 ? reinterpret_cast<uint64_t>(buf1321) : sel1987;
-                            int64_t sel1989 = cmp1945 ? 112 : 113;
-                            int64_t sel1990 = cmp1947 ? 111 : sel1989;
-                            int64_t sel1991 = cmp1949 ? 110 : sel1990;
-                            __ubuf__ bfloat16_t* selected_root1992 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel1988);
-                            bool cmp1993 = sel1991 == 111;
-                            int64_t sel1994 = cmp1993 ? 3 : 2;
-                            bool cmp1995 = sel1991 == 112;
-                            int64_t sel1996 = cmp1995 ? 4 : sel1994;
-                            bool cmp1997 = sel1991 == 113;
-                            int64_t sel1998 = cmp1997 ? 5 : sel1996;
-                            asc_sync_intra_wait(PIPE_FIX, sel1998);
-                            int64_t t1999 = sel1998 + 16;
-                            asc_sync_intra_wait(PIPE_FIX, t1999);
-                            asc_lock(PIPE_FIX, sel1984);
-                            asc_set_l0c2gm_nz2nd(1, 0, 0);
-                            ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root1992 + 0, selected_root1985, 128, 32, 128, 64, 0, static_cast<bool>(0), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                            asc_set_l0c2gm_nz2nd(1, 0, 0);
-                            ca_prim::asc_copy_l0c2ub((__ubuf__ bfloat16_t*)selected_root1992 + 0, selected_root1985 + 512, 128, 32, 128, 64, 0, static_cast<bool>(1), 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0, false, 0, false, false, false, false);
-                            asc_unlock(PIPE_FIX, sel1984);
-                            asc_sync_intra_arrive(PIPE_FIX, sel1998);
-                            asc_sync_intra_arrive(PIPE_FIX, t1999);
-                            iter1938 = t1955;
-                        }
-                    }
+                    int32_t n_tiles = (ld1817 + 127) / 128;
+                    ca_tp8::tp8_score_aic_1tok<0>(
+                        s1605, tok, n_tiles, ld1817,
+                        gm14, gm15, gm16, gm16_arg.stride[0], gm17, gm17_arg.stride[0], gm18,
+                        buf1345, buf1344,
+                        buf1340, buf1341, buf1343, buf1342,
+                        buf1336, buf1337, buf1339, buf1338,
+                        buf1327,
+                        buf1332, buf1333, buf1335, buf1334,
+                        buf1328, buf1329, buf1331, buf1330,
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(0),
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(8192),
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(16384),
+                        reinterpret_cast<__ubuf__ bfloat16_t*>(24576));
                 }
-                asc_sync_intra_wait(PIPE_FIX, 2);
-                asc_sync_intra_wait(PIPE_FIX, 18);
-                asc_sync_intra_wait(PIPE_FIX, 3);
-                asc_sync_intra_wait(PIPE_FIX, 19);
-                asc_sync_intra_wait(PIPE_FIX, 4);
-                asc_sync_intra_wait(PIPE_FIX, 20);
-                asc_sync_intra_wait(PIPE_FIX, 5);
-                asc_sync_intra_wait(PIPE_FIX, 21);
             }
             asc_sync_intra_wait(PIPE_FIX, 0);
             asc_sync_intra_wait(PIPE_FIX, 16);
@@ -18661,6 +15751,11 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
                 __ubuf__ int32_t* view_root2091 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1417) + 0);
                 ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root2090 + 0, (__ubuf__ int32_t*)view_root2091 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
             }
+        } else if (my_rank >= kResM) {
+            const int64_t wid = static_cast<int64_t>(block_idx) * 2 + asc_get_sub_block_id();
+            ca_tp8::tp8_recv_worker<1>(
+                shared_ca, local_base, my_rank, wid,
+                gm38, gm39, ld2000, 0, gm19[1], gm35);
         } else {
             asc_sync_intra_arrive(PIPE_V, 0);
             int64_t s2092 = static_cast<int64_t>(block_idx);
@@ -18790,21 +15885,26 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             }
             if (cmp2096) {
                 asc_sync_intra_wait(PIPE_V, 0);
-                dsv41_w9_ca_3_v1_kernel_vf7((__ubuf__ bfloat16_t*)buf1418, (__ubuf__ float*)buf1421, (__ubuf__ float*)buf1420, (__ubuf__ uint8_t*)buf1440, (__ubuf__ uint8_t*)buf1441, (__ubuf__ uint8_t*)buf1442);
+                ca_tp8::vf_rope_fp4_1tok(
+                    (__ubuf__ bfloat16_t*)buf1418, (__ubuf__ float*)buf1421, (__ubuf__ float*)buf1420,
+                    (__ubuf__ uint8_t*)buf1440, (__ubuf__ uint8_t*)buf1441, my_rank);
                 asc_sync_intra_arrive(PIPE_V, 0);
-                asc_sync();
-                int64_t t2151 = (int64_t)((uint64_t)s2092 * (uint64_t)512);
-                int64_t t2152 = (int64_t)((uint64_t)t2151 / (uint64_t)8);
-                int64_t t2153 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm31) + (uint64_t)t2152);
-                __gm__ uint8_t* root2154 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2153);
-                __ubuf__ uint8_t* view_root2155 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1440) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2154 + 0, (__ubuf__ uint8_t*)view_root2155 + 0, kResM, 64, static_cast<uint8_t>(0), (uint64_t)2048, 64);
-                int64_t t2156 = (int64_t)((uint64_t)s2092 * (uint64_t)32);
-                int64_t t2157 = (int64_t)((uint64_t)t2156 / (uint64_t)8);
-                int64_t t2158 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm32) + (uint64_t)t2157);
-                __gm__ uint8_t* root2159 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2158);
-                __ubuf__ uint8_t* view_root2160 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1442) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2159 + 0, (__ubuf__ uint8_t*)view_root2160 + 0, kResM, 4, static_cast<uint8_t>(0), (uint64_t)128, 4);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID1);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID1);
+                ca_prim::ca_copy_ub2gm_align(
+                    gm31 + static_cast<int64_t>(my_rank) * 2048 + s2092 * 64,
+                    (__ubuf__ uint8_t*)buf1440 + (my_rank & 1) * 64,
+                    1, 64, static_cast<uint8_t>(0), 0, 0);
+                uint32_t sf_u32 = reinterpret_cast<__ubuf__ uint32_t*>(buf1441)[my_rank & 1];
+                reinterpret_cast<__ubuf__ uint32_t*>(buf1442)[0] = sf_u32;
+                asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID1);
+                asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID1);
+                ca_prim::ca_copy_ub2gm_align(
+                    gm32 + static_cast<int64_t>(my_rank) * 128 + s2092 * 4,
+                    (__ubuf__ uint8_t*)buf1442,
+                    1, 4, static_cast<uint8_t>(0), 0, 0);
             }
             asc_set_ctrl(static_cast<uint64_t>(s2094));
             asc_sync();
@@ -18814,430 +15914,133 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
             asc_sync_block_wait(PIPE_S, 2);
             int32_t ld2167 = gm20[0];
             int32_t ld2168 = gm19[1];
-            bool cmp2169 = ld2167 > 512;
-            if (cmp2169) {
-                asc_sync_intra_arrive(PIPE_V, 5);
-                asc_sync_intra_arrive(PIPE_V, 4);
-                asc_sync_intra_arrive(PIPE_V, 3);
-                asc_sync_intra_arrive(PIPE_V, 2);
-                bool cmp2170 = ld2167 > 32768;
-                if (cmp2170) {
-                    int64_t t2171 = (int64_t)((uint64_t)s2092 * (uint64_t)2);
-                    int64_t t2172 = (int64_t)((uint64_t)t2171 + (uint64_t)s2093);
+            if (ld2167 > 512) {
+                const int64_t wid = s2092 * 2 + s2093;
+                const int32_t tok = my_rank;
+                int32_t n_tiles = (ld2167 + 127) / 128;
+                if (ld2167 > 32768) {
+                    int32_t clen = gm21[tok];
+                    int32_t n_cand_pages = (clen + 15) / 16;
+                    int32_t last_blk = (clen > 0) ? (clen - 1) : 0;
                     #pragma unroll 1
-                    for (int64_t i2173 = t2172; i2173 < ca_m::kM * 128; i2173 = (int64_t)((uint64_t)i2173 + (uint64_t)64)) {
-                        int64_t t2174 = i2173 % 128;
-                        int64_t t2175 = i2173 / 128;
-                        int64_t t2176 = (int64_t)ld2168;
-                        bool cmp2177 = t2175 < t2176;
-                        if (cmp2177) {
-                            int64_t t2178 = t2175;
-                            int32_t ld2179 = gm21[t2178];
-                            int32_t t2180 = (int32_t)((uint32_t)ld2179 + (uint32_t)15);
-                            int32_t t2181 = t2180 % 16;
-                            bool cmp2182 = t2181 != 0;
-                            bool cmp2183 = t2181 < 0;
-                            bool t2184 = cmp2182 & cmp2183;
-                            int32_t t2185 = t2180 / 16;
-                            int32_t t2186 = (int32_t)(uint8_t)t2184;
-                            int32_t t2187 = (int32_t)((uint32_t)t2185 - (uint32_t)t2186);
-                            int64_t t2188 = (int64_t)t2187;
-                            bool cmp2189 = t2174 < t2188;
-                            if (cmp2189) {
-                                int32_t t2190 = (int32_t)((uint32_t)ld2179 - (uint32_t)1);
-                                int32_t t2191 = (t2190 > 0 ? t2190 : 0);
-                                for (int64_t i2192 = 0; i2192 < 16; i2192 = (int64_t)((uint64_t)i2192 + (uint64_t)1)) {
-                                    int64_t t2193 = t2174 * 16;
-                                    int64_t t2194 = t2193 + i2192;
-                                    int64_t t2195 = (int64_t)t2191;
-                                    int64_t t2196 = (t2194 < t2195 ? t2194 : t2195);
-                                    int64_t t2197 = t2196;
-                                    int64_t t2198 = t2178 * 2048;
-                                    int64_t t2199 = t2198 + t2197;
-                                    int32_t ld2200 = gm36[t2199];
-                                    int32_t t2201 = (ld2200 > 0 ? ld2200 : 0);
-                                    int32_t t2202 = t2201 >> 4;
-                                    int32_t t2203 = t2201 & 15;
-                                    int64_t t2204 = t2202;
-                                    int32_t ld2205 = gm18[t2204];
-                                    int64_t t2206 = (int64_t)ld2205;
-                                    int64_t dim2207 = gm16_arg.stride[0];
-                                    int64_t t2208 = (int64_t)((uint64_t)t2206 * (uint64_t)dim2207);
-                                    int64_t t2209 = (int64_t)t2203;
-                                    int64_t t2210 = (int64_t)((uint64_t)t2209 * (uint64_t)512);
-                                    int64_t t2211 = (int64_t)((uint64_t)t2208 + (uint64_t)t2210);
-                                    int64_t dim2212 = gm17_arg.stride[0];
-                                    int64_t t2213 = (int64_t)((uint64_t)t2206 * (uint64_t)dim2212);
-                                    int64_t t2214 = (int64_t)((uint64_t)t2209 * (uint64_t)32);
-                                    int64_t t2215 = (int64_t)((uint64_t)t2213 + (uint64_t)t2214);
-                                    int64_t t2216 = i2192 * 512;
-                                    asc_lock(PIPE_MTE2, 0);
-                                    {
-                                        ca_prim::ca_copy_gm2ub_align((__ubuf__ uint8_t*)((__ubuf__ uint8_t*)buf1443 + t2216), (__gm__ uint8_t*)((__gm__ uint8_t*)gm16 + t2211), 1, 512, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                    }
-                                    asc_unlock(PIPE_MTE2, 0);
-                                    int64_t t2217 = i2192 * 32;
-                                    asc_lock(PIPE_MTE2, 1);
-                                    {
-                                        ca_prim::ca_copy_gm2ub_align((__ubuf__ uint8_t*)((__ubuf__ uint8_t*)buf1444 + t2217), (__gm__ uint8_t*)((__gm__ uint8_t*)gm17 + t2215), 1, 32, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                    }
-                                    asc_unlock(PIPE_MTE2, 1);
-                                }
-                                asc_sync();
-                                int64_t t2218 = (int64_t)((uint64_t)i2173 * (uint64_t)69632);
-                                int64_t t2219 = (int64_t)((uint64_t)t2218 / (uint64_t)8);
-                                int64_t t2220 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm22) + (uint64_t)t2219);
-                                __gm__ uint8_t* root2221 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2220);
-                                __ubuf__ uint8_t* view_root2222 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1443) + 0);
-                                asc_lock(PIPE_MTE3, 0);
-                                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2221 + 0, (__ubuf__ uint8_t*)view_root2222 + 0, 1, 8192, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                asc_unlock(PIPE_MTE3, 0);
-                                int64_t t2223 = (int64_t)((uint64_t)i2173 * (uint64_t)8704);
-                                int64_t t2224 = (int64_t)((uint64_t)t2223 + (uint64_t)8192);
-                                int64_t t2225 = (int64_t)((uint64_t)t2224 * (uint64_t)8);
-                                int64_t t2226 = (int64_t)((uint64_t)t2225 / (uint64_t)8);
-                                int64_t t2227 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm22) + (uint64_t)t2226);
-                                __gm__ uint8_t* root2228 = (__gm__ uint8_t*)(uintptr_t)(uint64_t)(t2227);
-                                __ubuf__ uint8_t* view_root2229 = reinterpret_cast<__ubuf__ uint8_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1444) + 0);
-                                asc_lock(PIPE_MTE3, 1);
-                                ca_prim::ca_copy_ub2gm_align((__gm__ uint8_t*)root2228 + 0, (__ubuf__ uint8_t*)view_root2229 + 0, 1, 512, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                asc_unlock(PIPE_MTE3, 1);
-                            }
+                    for (int64_t p = wid; p < static_cast<int64_t>(n_cand_pages); p += 64) {
+                        for (int64_t b = 0; b < 16; ++b) {
+                            int64_t bi = p * 16 + b;
+                            if (bi > last_blk) bi = last_blk;
+                            int32_t blk_id = gm36[static_cast<int64_t>(tok) * 2048 + bi];
+                            if (blk_id < 0) blk_id = 0;
+                            int32_t pg_idx = blk_id >> 4;
+                            int32_t sub_blk = blk_id & 15;
+                            int64_t phys = static_cast<int64_t>(gm18[pg_idx]);
+                            ca_prim::ca_copy_gm2ub_align(
+                                reinterpret_cast<__ubuf__ uint8_t*>(shared_ca + b * 512),
+                                gm16 + phys * gm16_arg.stride[0] + static_cast<int64_t>(sub_blk) * 512,
+                                1, 512, 0, 0, false, static_cast<uint8_t>(0), 0, 0);
+                            ca_prim::ca_copy_gm2ub_align(
+                                reinterpret_cast<__ubuf__ uint8_t*>(shared_ca + 8192 + b * 32),
+                                gm17 + phys * gm17_arg.stride[0] + static_cast<int64_t>(sub_blk) * 32,
+                                1, 32, 0, 0, false, static_cast<uint8_t>(0), 0, 0);
                         }
+                        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+                        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+                        ca_prim::ca_copy_ub2gm_align(
+                            gm22 + p * 8704, shared_ca, 1, 8192, static_cast<uint8_t>(0), 0, 0);
+                        ca_prim::ca_copy_ub2gm_align(
+                            gm22 + p * 8704 + 8192, shared_ca + 8192, 1, 512, static_cast<uint8_t>(0), 0, 0);
+                        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+                        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
                     }
                     asc_sync();
                     ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(0, 2));
                     ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(1, 0));
                     asc_sync_block_wait(PIPE_S, 1);
                     asc_sync_block_wait(PIPE_S, 2);
-                    int64_t t2230 = s2092 % ca_m::kQliPerTok;
-                    int64_t t2231 = s2092 / ca_m::kQliPerTok;
-                    bool cmp2232 = s2092 < ca_m::kQliActiveGt32k;
-                    int64_t t2233 = (int64_t)ld2168;
-                    bool cmp2234 = t2231 < t2233;
-                    bool sel2235 = cmp2232 ? cmp2234 : false;
-                    if (sel2235) {
-                        int64_t t2236 = t2231;
-                        int32_t ld2237 = gm21[t2236];
-                        int32_t t2238 = (int32_t)((uint32_t)ld2237 + (uint32_t)15);
-                        int32_t t2239 = t2238 % 16;
-                        bool cmp2240 = t2239 != 0;
-                        bool cmp2241 = t2239 < 0;
-                        bool t2242 = cmp2240 & cmp2241;
-                        int32_t t2243 = t2238 / 16;
-                        int32_t t2244 = (int32_t)(uint8_t)t2242;
-                        int32_t t2245 = (int32_t)((uint32_t)t2243 - (uint32_t)t2244);
-                        int64_t t2246 = (t2231 < ca_m::kQliClamp ? t2231 : ca_m::kQliClamp);
-                        int64_t t2247 = (int64_t)((uint64_t)t2231 - (uint64_t)t2246);
-                        int64_t t2248 = (int64_t)((uint64_t)t2231 * (uint64_t)128);
-                        asc_lock(PIPE_MTE2, 2);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1449 + 0), (__gm__ float*)((__gm__ uint8_t*)gm34 + t2248), 1, 128, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_unlock(PIPE_MTE2, 2);
-                        asc_lock(PIPE_V, 2);
-                        dsv41_w9_ca_3_v1_kernel_vf9((__ubuf__ float*)buf1449, (__ubuf__ bfloat16_t*)buf1450);
-                        asc_unlock(PIPE_V, 2);
-                        int64_t t2249 = (int64_t)t2245;
-                        int64_t iter2250 = 0;
-                        #pragma unroll 1
-                        for (int64_t i2251 = t2230; i2251 < t2249; i2251 = (int64_t)((uint64_t)i2251 + (uint64_t)ca_m::kQliPerTok)) {
-                            bool cmp2252 = iter2250 == 2;
-                            bool cmp2253 = iter2250 == 1;
-                            bool cmp2254 = iter2250 == 0;
-                            int64_t t2255 = iter2250 + 1;
-                            int64_t t2256 = (int64_t)((uint64_t)t2255 % (uint64_t)4);
-                            int64_t sel2257 = cmp2252 ? reinterpret_cast<uint64_t>(buf1447) : reinterpret_cast<uint64_t>(buf1448);
-                            int64_t sel2258 = cmp2253 ? reinterpret_cast<uint64_t>(buf1446) : sel2257;
-                            int64_t sel2259 = cmp2254 ? reinterpret_cast<uint64_t>(buf1445) : sel2258;
-                            int64_t sel2260 = cmp2252 ? 112 : 113;
-                            int64_t sel2261 = cmp2253 ? 111 : sel2260;
-                            int64_t sel2262 = cmp2254 ? 110 : sel2261;
-                            bool cmp2263 = sel2262 == 111;
-                            int64_t sel2264 = cmp2263 ? 3 : 2;
-                            bool cmp2265 = sel2262 == 112;
-                            int64_t sel2266 = cmp2265 ? 4 : sel2264;
-                            bool cmp2267 = sel2262 == 113;
-                            int64_t sel2268 = cmp2267 ? 5 : sel2266;
-                            __ubuf__ bfloat16_t* selected_root2269 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel2259);
-                            int64_t sel2270 = cmp2252 ? reinterpret_cast<uint64_t>(buf1453) : reinterpret_cast<uint64_t>(buf1454);
-                            int64_t sel2271 = cmp2253 ? reinterpret_cast<uint64_t>(buf1452) : sel2270;
-                            int64_t sel2272 = cmp2254 ? reinterpret_cast<uint64_t>(buf1451) : sel2271;
-                            __ubuf__ uint16_t* selected_root2273 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel2272);
-                            int64_t sel2274 = cmp2252 ? 5 : 6;
-                            int64_t sel2275 = cmp2253 ? 4 : sel2274;
-                            int64_t sel2276 = cmp2254 ? 3 : sel2275;
-                            asc_sync_intra_wait(PIPE_V, sel2268);
-                            asc_lock(PIPE_V, sel2276);
-                            dsv41_w9_ca_3_v1_kernel_vf10((__ubuf__ bfloat16_t*)selected_root2269, (__ubuf__ bfloat16_t*)buf1450, (__ubuf__ uint16_t*)selected_root2273);
-                            asc_unlock(PIPE_V, sel2276);
-                            asc_sync_intra_arrive(PIPE_V, sel2268);
-                            bool cmp2277 = s2093 == t2247;
-                            if (cmp2277) {
-                                int64_t t2278 = (int64_t)((uint64_t)i2251 * (uint64_t)128);
-                                int64_t t2279 = (int64_t)((uint64_t)t2231 * (uint64_t)32768);
-                                int64_t t2280 = (int64_t)((uint64_t)t2279 + (uint64_t)t2278);
-                                int64_t t2281 = (int64_t)((uint64_t)t2280 * (uint64_t)16);
-                                int64_t t2282 = (int64_t)((uint64_t)t2281 / (uint64_t)8);
-                                int64_t t2283 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm37) + (uint64_t)t2282);
-                                __gm__ uint16_t* root2284 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t2283);
-                                __ubuf__ uint16_t* selected_root2285 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel2272);
-                                asc_lock(PIPE_MTE3, sel2276);
-                                ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root2284 + 0, (__ubuf__ uint16_t*)selected_root2285 + 0, 1, 256, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                asc_unlock(PIPE_MTE3, sel2276);
-                            }
-                            iter2250 = t2256;
-                        }
-                    }
-                } else {
-                    int64_t t2286 = s2092 % ca_m::kQliPerPair;
-                    int64_t t2287 = s2092 / ca_m::kQliPerPair;
-                    int64_t t2288 = (int64_t)((uint64_t)t2287 * (uint64_t)2);
-                    int64_t t2289 = (t2288 < ca_m::kQliClamp ? t2288 : ca_m::kQliClamp);
-                    int64_t t2290 = (int64_t)((uint64_t)t2289 + (uint64_t)s2093);
-                    bool cmp2291 = s2092 < ca_m::kQliActive32k;
-                    int64_t t2292 = (int64_t)ld2168;
-                    bool cmp2293 = t2289 < t2292;
-                    bool sel2294 = cmp2291 ? cmp2293 : false;
-                    if (sel2294) {
-                        int64_t t2295 = (int64_t)((uint64_t)t2290 * (uint64_t)128);
-                        asc_lock(PIPE_MTE2, 2);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ float*)((__ubuf__ uint8_t*)buf1449 + 0), (__gm__ float*)((__gm__ uint8_t*)gm34 + t2295), 1, 128, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_unlock(PIPE_MTE2, 2);
-                        asc_lock(PIPE_V, 2);
-                        dsv41_w9_ca_3_v1_kernel_vf11((__ubuf__ float*)buf1449, (__ubuf__ bfloat16_t*)buf1450);
-                        asc_unlock(PIPE_V, 2);
-                        int32_t t2296 = (int32_t)((uint32_t)ld2167 + (uint32_t)127);
-                        int32_t t2297 = t2296 / 128;
-                        int64_t t2298 = (int64_t)t2297;
-                        int64_t iter2299 = 0;
-                        #pragma unroll 1
-                        for (int64_t i2300 = t2286; i2300 < t2298; i2300 = (int64_t)((uint64_t)i2300 + (uint64_t)ca_m::kQliPerPair)) {
-                            bool cmp2301 = iter2299 == 2;
-                            bool cmp2302 = iter2299 == 1;
-                            bool cmp2303 = iter2299 == 0;
-                            int64_t t2304 = iter2299 + 1;
-                            int64_t t2305 = (int64_t)((uint64_t)t2304 % (uint64_t)4);
-                            int64_t sel2306 = cmp2301 ? reinterpret_cast<uint64_t>(buf1447) : reinterpret_cast<uint64_t>(buf1448);
-                            int64_t sel2307 = cmp2302 ? reinterpret_cast<uint64_t>(buf1446) : sel2306;
-                            int64_t sel2308 = cmp2303 ? reinterpret_cast<uint64_t>(buf1445) : sel2307;
-                            int64_t sel2309 = cmp2301 ? 112 : 113;
-                            int64_t sel2310 = cmp2302 ? 111 : sel2309;
-                            int64_t sel2311 = cmp2303 ? 110 : sel2310;
-                            bool cmp2312 = sel2311 == 111;
-                            int64_t sel2313 = cmp2312 ? 3 : 2;
-                            bool cmp2314 = sel2311 == 112;
-                            int64_t sel2315 = cmp2314 ? 4 : sel2313;
-                            bool cmp2316 = sel2311 == 113;
-                            int64_t sel2317 = cmp2316 ? 5 : sel2315;
-                            __ubuf__ bfloat16_t* selected_root2318 = (__ubuf__ bfloat16_t*)(uintptr_t)(uint64_t)(sel2308);
-                            int64_t sel2319 = cmp2301 ? reinterpret_cast<uint64_t>(buf1453) : reinterpret_cast<uint64_t>(buf1454);
-                            int64_t sel2320 = cmp2302 ? reinterpret_cast<uint64_t>(buf1452) : sel2319;
-                            int64_t sel2321 = cmp2303 ? reinterpret_cast<uint64_t>(buf1451) : sel2320;
-                            __ubuf__ uint16_t* selected_root2322 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel2321);
-                            int64_t sel2323 = cmp2301 ? 5 : 6;
-                            int64_t sel2324 = cmp2302 ? 4 : sel2323;
-                            int64_t sel2325 = cmp2303 ? 3 : sel2324;
-                            asc_sync_intra_wait(PIPE_V, sel2317);
-                            asc_lock(PIPE_V, sel2325);
-                            dsv41_w9_ca_3_v1_kernel_vf12((__ubuf__ bfloat16_t*)selected_root2318, (__ubuf__ bfloat16_t*)buf1450, (__ubuf__ uint16_t*)selected_root2322);
-                            asc_unlock(PIPE_V, sel2325);
-                            asc_sync_intra_arrive(PIPE_V, sel2317);
-                            bool cmp2326 = t2290 >= t2288;
-                            if (cmp2326) {
-                                int64_t t2327 = (int64_t)((uint64_t)i2300 * (uint64_t)128);
-                                int64_t t2328 = (int64_t)((uint64_t)t2290 * (uint64_t)32768);
-                                int64_t t2329 = (int64_t)((uint64_t)t2328 + (uint64_t)t2327);
-                                int64_t t2330 = (int64_t)((uint64_t)t2329 * (uint64_t)16);
-                                int64_t t2331 = (int64_t)((uint64_t)t2330 / (uint64_t)8);
-                                int64_t t2332 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm37) + (uint64_t)t2331);
-                                __gm__ uint16_t* root2333 = (__gm__ uint16_t*)(uintptr_t)(uint64_t)(t2332);
-                                __ubuf__ uint16_t* selected_root2334 = (__ubuf__ uint16_t*)(uintptr_t)(uint64_t)(sel2321);
-                                asc_lock(PIPE_MTE3, sel2325);
-                                ca_prim::ca_copy_ub2gm_align((__gm__ uint16_t*)root2333 + 0, (__ubuf__ uint16_t*)selected_root2334 + 0, 1, 256, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                                asc_unlock(PIPE_MTE3, sel2325);
-                            }
-                            iter2299 = t2305;
-                        }
-                    }
+                    n_tiles = n_cand_pages;
                 }
+                ca_tp8::tp8_score_aiv_1tok<false, false>(
+                    shared_ca, s2092, s2093, tok, n_tiles, 0,
+                    gm34, gm37, nullptr);
                 ffts_cross_core_sync(PIPE_MTE3, ca_get_ffts_config(5, 0));
                 asc_sync_block_wait(PIPE_MTE2, 5);
-            }
-            int64_t t2335 = (int64_t)((uint64_t)s2092 * (uint64_t)2);
-            int64_t t2336 = (int64_t)((uint64_t)t2335 + (uint64_t)s2093);
-            bool cmp2337 = t2336 < ca_m::kM;
-            if (cmp2337) {
-                int64_t t2338 = (int64_t)ld2168;
-                bool cmp2339 = t2336 < t2338;
-                int32_t ifr2340;
-                if (cmp2339) {
-                    int64_t t2341 = t2336;
-                    int64_t ld2342 = gm35[t2341];
-                    int32_t t2343 = (int32_t)ld2342;
-                    int32_t t2344 = (int32_t)((uint32_t)t2343 + (uint32_t)1);
-                    int32_t t2345 = (int32_t)((uint32_t)ld2167 - (uint32_t)ld2168);
-                    int32_t t2346 = (int32_t)t2336;
-                    int32_t t2347 = (int32_t)((uint32_t)t2345 + (uint32_t)t2346);
-                    int32_t t2348 = (int32_t)((uint32_t)t2347 + (uint32_t)1);
-                    int32_t t2349 = (t2344 < t2348 ? t2344 : t2348);
-                    int32_t t2350 = (t2349 > 0 ? t2349 : 0);
-                    ifr2340 = t2350;
-                } else {
-                    ifr2340 = 0;
-                }
-                bool cmp2351 = ld2167 <= 512;
-                bool cmp2352 = t2336 >= t2338;
-                bool sel2353 = cmp2351 ? true : cmp2352;
-                if (sel2353) {
-                    asc_lock(PIPE_V, 7);
-                    dsv41_w9_ca_3_v1_kernel_vf13(ifr2340, (__ubuf__ int32_t*)buf1455, (__ubuf__ int32_t*)buf1456);
-                    asc_unlock(PIPE_V, 7);
-                } else {
-                    bool cmp2354 = ld2167 > 32768;
-                    if (cmp2354) {
-                        int64_t t2355 = t2336;
-                        int32_t ld2356 = gm21[t2355];
-                        int32_t t2357 = (int32_t)((uint32_t)ld2356 + (uint32_t)31);
-                        int32_t t2358 = t2357 % 32;
-                        bool cmp2359 = t2358 != 0;
-                        bool cmp2360 = t2358 < 0;
-                        bool t2361 = cmp2359 & cmp2360;
-                        int32_t t2362 = t2357 / 32;
-                        int32_t t2363 = (int32_t)(uint8_t)t2361;
-                        int32_t t2364 = (int32_t)((uint32_t)t2362 - (uint32_t)t2363);
-                        int32_t t2365 = (int32_t)((uint32_t)t2364 * (uint32_t)256);
-                        int32_t t2366 = (t2365 > 512 ? t2365 : 512);
-                        int32_t t2367 = (int32_t)((uint32_t)ld2356 + (uint32_t)15);
-                        int32_t t2368 = t2367 % 16;
-                        bool cmp2369 = t2368 != 0;
-                        bool cmp2370 = t2368 < 0;
-                        bool t2371 = cmp2369 & cmp2370;
-                        int32_t t2372 = t2367 / 16;
-                        int32_t t2373 = (int32_t)(uint8_t)t2371;
-                        int32_t t2374 = (int32_t)((uint32_t)t2372 - (uint32_t)t2373);
-                        int32_t t2375 = (int32_t)((uint32_t)t2374 * (uint32_t)128);
-                        int32_t t2376 = (t2366 < t2375 ? t2366 : t2375);
-                        int32_t t2377 = (int32_t)((uint32_t)ld2167 - (uint32_t)ld2168);
-                        int32_t t2378 = (int32_t)t2336;
-                        int32_t t2379 = (int32_t)((uint32_t)t2377 + (uint32_t)t2378);
-                        int32_t t2380 = (int32_t)((uint32_t)t2379 + (uint32_t)1);
-                        bool cmp2381 = t2376 > 0;
-                        if (cmp2381) {
-                            int64_t t2382 = (int64_t)t2376;
-                            int64_t t2383 = (int64_t)((uint64_t)t2336 * (uint64_t)65536);
-                            int64_t t2384 = (int64_t)((uint64_t)t2382 * (uint64_t)2);
-                            {
-                                ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf1459 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm37 + t2383), 1, t2384, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                            }
-                        }
-                        int64_t t2385 = (int64_t)((uint64_t)t2336 * (uint64_t)8192);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf1458 + 0), (__gm__ int32_t*)((__gm__ uint8_t*)gm36 + t2385), 1, 8192, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        asc_sync();
-                        int32_t t2386 = (int32_t)((uint32_t)ld2356 * (uint32_t)8);
-                        int32_t t2387 = t2366 % 64;
-                        bool cmp2388 = t2387 != 0;
-                        bool cmp2389 = t2387 < 0;
-                        bool t2390 = cmp2388 & cmp2389;
-                        int32_t t2391 = t2366 / 64;
-                        int32_t t2392 = (int32_t)(uint8_t)t2390;
-                        int32_t t2393 = (int32_t)((uint32_t)t2391 - (uint32_t)t2392);
-                        dsv41_w9_ca_3_v1_kernel_vf14((__ubuf__ int32_t*)buf1458, (__ubuf__ uint16_t*)buf1459, t2386, t2380, t2393);
-                        int32_t t2394 = t2366 % 256;
-                        bool cmp2395 = t2394 != 0;
-                        bool cmp2396 = t2394 < 0;
-                        bool t2397 = cmp2395 & cmp2396;
-                        int32_t t2398 = t2366 / 256;
-                        int32_t t2399 = (int32_t)(uint8_t)t2397;
-                        int32_t t2400 = (int32_t)((uint32_t)t2398 - (uint32_t)t2399);
-                        int32_t t2401 = (int32_t)((uint32_t)t2366 - (uint32_t)511);
-                        int16_t t2402 = (int16_t)t2401;
-                        int32_t t2403 = t2366 % 128;
-                        bool cmp2404 = t2403 != 0;
-                        bool cmp2405 = t2403 < 0;
-                        bool t2406 = cmp2404 & cmp2405;
-                        int32_t t2407 = t2366 / 128;
-                        int32_t t2408 = (int32_t)(uint8_t)t2406;
-                        int32_t t2409 = (int32_t)((uint32_t)t2407 - (uint32_t)t2408);
-                        dsv41_w9_ca_3_v1_kernel_vf15((__ubuf__ uint16_t*)buf1459, t2400, t2402, (__ubuf__ uint16_t*)buf1461, t2409);
+                asc_sync();
+
+                if (wid == 0) {
+                    int32_t vis = ca_tp8::vis_ratio1(ld2167, ld2168, gm35, tok);
+                    if (tok >= ld2168 || vis <= 512) {
                         asc_lock(PIPE_V, 7);
-                        dsv41_w9_ca_3_v1_kernel_vf16((__ubuf__ uint16_t*)buf1457, t2409, (__ubuf__ uint16_t*)buf1460, (__ubuf__ uint16_t*)buf1461, (__ubuf__ int32_t*)buf1458, t2386, ifr2340, (__ubuf__ uint16_t*)buf1457, (__ubuf__ int32_t*)buf1456, (__ubuf__ int32_t*)buf1455);
+                        dsv41_w9_ca_3_v1_kernel_vf13(vis, (__ubuf__ int32_t*)buf1455, (__ubuf__ int32_t*)buf1456);
+                        asc_unlock(PIPE_V, 7);
+                    } else if (ld2167 > 32768) {
+                        int32_t clen = gm21[tok];
+                        int32_t n_pad256 = ((clen + 31) / 32) * 256;
+                        if (n_pad256 < 512) n_pad256 = 512;
+                        int32_t n_sc128 = ((clen + 15) / 16) * 128;
+                        int32_t n_copy = (n_pad256 < n_sc128) ? n_pad256 : n_sc128;
+                        int32_t causal_lim = ld2167 - ld2168 + tok + 1;
+                        if (n_copy > 0) {
+                            ca_prim::ca_copy_gm2ub_align(
+                                (__ubuf__ uint16_t*)buf1459, gm37, 1,
+                                static_cast<uint32_t>(n_copy * 2), 0, 0, false, static_cast<uint8_t>(0), 0, 0);
+                        }
+                        ca_prim::ca_copy_gm2ub_align(
+                            (__ubuf__ int32_t*)buf1458, gm36 + static_cast<int64_t>(tok) * 2048,
+                            1, 8192, 0, 0, false, static_cast<uint8_t>(0), 0, 0);
+                        asc_sync();
+                        dsv41_w9_ca_3_v1_kernel_vf14(
+                            (__ubuf__ int32_t*)buf1458, (__ubuf__ uint16_t*)buf1459,
+                            clen * 8, causal_lim, n_pad256 / 64);
+                        dsv41_w9_ca_3_v1_kernel_vf15(
+                            (__ubuf__ uint16_t*)buf1459, n_pad256 / 256,
+                            static_cast<int16_t>(n_pad256 - 511),
+                            (__ubuf__ uint16_t*)buf1461, n_pad256 / 128);
+                        asc_lock(PIPE_V, 7);
+                        dsv41_w9_ca_3_v1_kernel_vf16(
+                            (__ubuf__ uint16_t*)buf1457, n_pad256 / 128,
+                            (__ubuf__ uint16_t*)buf1460, (__ubuf__ uint16_t*)buf1461,
+                            (__ubuf__ int32_t*)buf1458, clen * 8, vis,
+                            (__ubuf__ uint16_t*)buf1457, (__ubuf__ int32_t*)buf1456,
+                            (__ubuf__ int32_t*)buf1455);
                         asc_unlock(PIPE_V, 7);
                     } else {
-                        int64_t t2410 = t2336;
-                        int32_t ld2411 = gm21[t2410];
-                        int32_t t2412 = (int32_t)((uint32_t)ld2167 + (uint32_t)127);
-                        int32_t t2413 = t2412 / 128;
-                        int32_t t2414 = (int32_t)((uint32_t)t2413 * (uint32_t)128);
-                        int32_t t2415 = (int32_t)((uint32_t)ld2411 + (uint32_t)31);
-                        int32_t t2416 = t2415 % 32;
-                        bool cmp2417 = t2416 != 0;
-                        bool cmp2418 = t2416 < 0;
-                        bool t2419 = cmp2417 & cmp2418;
-                        int32_t t2420 = t2415 / 32;
-                        int32_t t2421 = (int32_t)(uint8_t)t2419;
-                        int32_t t2422 = (int32_t)((uint32_t)t2420 - (uint32_t)t2421);
-                        int32_t t2423 = (int32_t)((uint32_t)t2422 * (uint32_t)256);
-                        int32_t t2424 = (t2423 > 512 ? t2423 : 512);
-                        int32_t t2425 = (int32_t)((uint32_t)ld2167 - (uint32_t)ld2168);
-                        int32_t t2426 = (int32_t)t2336;
-                        int32_t t2427 = (int32_t)((uint32_t)t2425 + (uint32_t)t2426);
-                        int32_t t2428 = (int32_t)((uint32_t)t2427 + (uint32_t)1);
-                        int64_t t2429 = (int64_t)t2414;
-                        int64_t t2430 = (int64_t)((uint64_t)t2336 * (uint64_t)65536);
-                        int64_t t2431 = (int64_t)((uint64_t)t2429 * (uint64_t)2);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ uint16_t*)((__ubuf__ uint8_t*)buf1457 + 0), (__gm__ uint16_t*)((__gm__ uint8_t*)gm37 + t2430), 1, t2431, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
-                        int64_t t2432 = (int64_t)((uint64_t)t2336 * (uint64_t)8192);
-                        {
-                            ca_prim::ca_copy_gm2ub_align((__ubuf__ int32_t*)((__ubuf__ uint8_t*)buf1458 + 0), (__gm__ int32_t*)((__gm__ uint8_t*)gm36 + t2432), 1, 8192, 0, 0, false, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                        }
+                        int32_t clen = gm21[tok];
+                        int32_t n_sc = ((ld2167 + 127) / 128) * 128;
+                        int32_t n_pad256 = ((clen + 31) / 32) * 256;
+                        if (n_pad256 < 512) n_pad256 = 512;
+                        int32_t causal_lim = ld2167 - ld2168 + tok + 1;
+                        ca_prim::ca_copy_gm2ub_align(
+                            (__ubuf__ uint16_t*)buf1457, gm37, 1,
+                            static_cast<uint32_t>(n_sc * 2), 0, 0, false, static_cast<uint8_t>(0), 0, 0);
+                        ca_prim::ca_copy_gm2ub_align(
+                            (__ubuf__ int32_t*)buf1458, gm36 + static_cast<int64_t>(tok) * 2048,
+                            1, 8192, 0, 0, false, static_cast<uint8_t>(0), 0, 0);
                         asc_sync();
-                        int32_t t2433 = t2424 % 128;
-                        bool cmp2434 = t2433 != 0;
-                        bool cmp2435 = t2433 < 0;
-                        bool t2436 = cmp2434 & cmp2435;
-                        int32_t t2437 = t2424 / 128;
-                        int32_t t2438 = (int32_t)(uint8_t)t2436;
-                        int32_t t2439 = (int32_t)((uint32_t)t2437 - (uint32_t)t2438);
-                        __ubuf__ uint32_t* view_root2440 = reinterpret_cast<__ubuf__ uint32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1457) + 0);
-                        __ubuf__ uint32_t* view_root2441 = reinterpret_cast<__ubuf__ uint32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1459) + 0);
-                        dsv41_w9_ca_3_v1_kernel_vf17((__ubuf__ int32_t*)buf1458, (__ubuf__ uint32_t*)view_root2440, ld2411, t2428, (__ubuf__ uint32_t*)view_root2441, t2439);
-                        int32_t t2442 = t2424 % 256;
-                        bool cmp2443 = t2442 != 0;
-                        bool cmp2444 = t2442 < 0;
-                        bool t2445 = cmp2443 & cmp2444;
-                        int32_t t2446 = t2424 / 256;
-                        int32_t t2447 = (int32_t)(uint8_t)t2445;
-                        int32_t t2448 = (int32_t)((uint32_t)t2446 - (uint32_t)t2447);
-                        int32_t t2449 = (int32_t)((uint32_t)t2424 - (uint32_t)511);
-                        int16_t t2450 = (int16_t)t2449;
-                        dsv41_w9_ca_3_v1_kernel_vf18((__ubuf__ uint16_t*)buf1459, t2448, t2450, (__ubuf__ uint16_t*)buf1461, t2439);
-                        int32_t t2451 = t2414 / 128;
+                        dsv41_w9_ca_3_v1_kernel_vf17(
+                            (__ubuf__ int32_t*)buf1458, reinterpret_cast<__ubuf__ uint32_t*>(buf1457),
+                            clen, causal_lim, reinterpret_cast<__ubuf__ uint32_t*>(buf1459), n_pad256 / 128);
+                        dsv41_w9_ca_3_v1_kernel_vf18(
+                            (__ubuf__ uint16_t*)buf1459, n_pad256 / 256,
+                            static_cast<int16_t>(n_pad256 - 511),
+                            (__ubuf__ uint16_t*)buf1461, n_pad256 / 128);
                         asc_lock(PIPE_V, 7);
-                        dsv41_w9_ca_3_v1_kernel_vf19((__ubuf__ uint16_t*)buf1457, t2451, (__ubuf__ uint16_t*)buf1460, (__ubuf__ uint16_t*)buf1461, (__ubuf__ int32_t*)buf1458, ld2411, ifr2340, (__ubuf__ uint16_t*)buf1457, (__ubuf__ int32_t*)buf1456, (__ubuf__ int32_t*)buf1455);
+                        dsv41_w9_ca_3_v1_kernel_vf19(
+                            (__ubuf__ uint16_t*)buf1457, n_sc / 128,
+                            (__ubuf__ uint16_t*)buf1460, (__ubuf__ uint16_t*)buf1461,
+                            (__ubuf__ int32_t*)buf1458, clen, vis,
+                            (__ubuf__ uint16_t*)buf1457, (__ubuf__ int32_t*)buf1456,
+                            (__ubuf__ int32_t*)buf1455);
                         asc_unlock(PIPE_V, 7);
                     }
+                    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+                    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+                    int32_t my_len = buf1456[0];
+                    bool use_1k = (ld2167 <= 16384) && (vis >= 512);
+                    ca_tp8::tp8_owner_push_and_store(
+                        shared_ca, peer_ptrs, local_base, my_rank,
+                        (__ubuf__ int32_t*)buf1455, gm38, gm39, my_len, use_1k);
                 }
-                int64_t t2452 = (int64_t)((uint64_t)t2336 * (uint64_t)16384);
-                int64_t t2453 = (int64_t)((uint64_t)t2452 / (uint64_t)8);
-                int64_t t2454 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm38) + (uint64_t)t2453);
-                __gm__ int32_t* root2455 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t2454);
-                __ubuf__ int32_t* view_root2456 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1455) + 0);
-                asc_lock(PIPE_MTE3, 7);
-                ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root2455 + 0, (__ubuf__ int32_t*)view_root2456 + 0, 1, 2048, static_cast<uint8_t>(0), (uint64_t)0, 0);
-                asc_unlock(PIPE_MTE3, 7);
-                int64_t t2457 = (int64_t)((uint64_t)t2336 * (uint64_t)32);
-                int64_t t2458 = (int64_t)((uint64_t)t2457 / (uint64_t)8);
-                int64_t t2459 = (int64_t)((uint64_t)reinterpret_cast<uint64_t>(gm39) + (uint64_t)t2458);
-                __gm__ int32_t* root2460 = (__gm__ int32_t*)(uintptr_t)(uint64_t)(t2459);
-                __ubuf__ int32_t* view_root2461 = reinterpret_cast<__ubuf__ int32_t*>(reinterpret_cast<__ubuf__ uint8_t*>(buf1456) + 0);
-                ca_prim::ca_copy_ub2gm_align((__gm__ int32_t*)root2460 + 0, (__ubuf__ int32_t*)view_root2461 + 0, 1, 4, static_cast<uint8_t>(0), (uint64_t)0, 0);
+                ca_tp8::tp8_recv_worker<1>(
+                    shared_ca, local_base, my_rank, wid,
+                    gm38, gm39, ld2167, 0, ld2168, gm35);
             }
         }
     }
@@ -19245,8 +16048,9 @@ __aicore__ inline void run(KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss gm0_arg,
 }
 
 __aicore__ __attribute__((noinline)) void w9_run3(
-const __gm__ uint64_t* packet) {
-    ca3::run(
+__ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* packet,
+const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank) {
+    ca3::run(shared_ca, peer_ptrs, local_base, my_rank,
         {reinterpret_cast<decltype(ca3::KernelArgTensor_fp8_e4m3fn_t_2d_Device_ss_ss{}.ptr)>(packet[0])},
         {reinterpret_cast<decltype(ca3::KernelArgTensor_uint8_t_1d_Device_s_s{}.ptr)>(packet[1])},
         {reinterpret_cast<decltype(ca3::KernelArgTensor_uint8_t_1d_Device_s_s{}.ptr)>(packet[2])},
@@ -19292,4 +16096,12 @@ const __gm__ uint64_t* packet) {
         __builtin_bit_cast(float, static_cast<uint32_t>(packet[20])),
         __builtin_bit_cast(float, static_cast<uint32_t>(packet[21]))
     );
+}
+
+__aicore__ __attribute__((noinline)) void w9_run_phase(
+int32_t phase, __ubuf__ uint8_t* shared_ca, const __gm__ uint64_t* packet,
+const __gm__ uint64_t* peer_ptrs, uint64_t local_base, int32_t my_rank) {
+    if (phase < 4) w9_run2(shared_ca, packet, peer_ptrs, local_base, my_rank);
+    else if (phase == 4) w9_run1(shared_ca, packet, peer_ptrs, local_base, my_rank);
+    else w9_run3(shared_ca, packet, peer_ptrs, local_base, my_rank);
 }

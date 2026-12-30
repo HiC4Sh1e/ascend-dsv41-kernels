@@ -304,3 +304,80 @@ def test_draft_swa_inputs_reuse_builder_static_buffers(monkeypatch):
     assert captured["lens"].data_ptr() == existing_len.data_ptr()
     assert req.ori_sparse_indices.data_ptr() == existing_idx.data_ptr()
     assert req.ori_topk_length.data_ptr() == existing_len.data_ptr()
+
+
+@pytest.mark.parametrize(("max_reqs", "expect_fused_stage"), [(1, False), (4, True)])
+def test_try_tp8_sample_gates_fused_stage_to_fixed_4x2048_layout(monkeypatch, max_reqs, expect_fused_stage):
+    seen: dict[str, object] = {}
+    fake_stage = NS(max_reqs=max_reqs, max_tokens=2048, pad_slot_id=-1, max_len=131072)
+    monkeypatch.setattr(spec_decode, "npu", lambda: NS(is_current_stream_capturing=lambda: False))
+    monkeypatch.setattr(spec_decode, "_supports_draft_logits", lambda draft, shape: True)
+    monkeypatch.setattr(spec_decode, "_build_draft_stage", lambda hooks, runner, aux: fake_stage)
+    monkeypatch.setattr(spec_decode, "try_tp8_lmhead_projection", lambda *a, **kw: (torch.zeros(6, 16), None))
+    monkeypatch.setattr(
+        spec_decode,
+        "run_tp8_verify_and_sample",
+        lambda *a, **kw: (
+            seen.update(stage=kw["stage"])
+            or NS(
+                num_drafted=None,
+                num_verified=None,
+                staged=kw["stage"] is not None,
+                sampled_token_ids=torch.zeros(1, 6, dtype=torch.int64),
+                num_sampled=torch.ones(1, dtype=torch.int32),
+                num_rejected=torch.zeros(1, dtype=torch.int32),
+            )
+        ),
+    )
+    sampler = NS(
+        req_states=NS(prefill_len=NS(gpu=torch.zeros(1, dtype=torch.int32))),
+        sampling_states=NS(
+            temperature=NS(np=[1.0]),
+            top_p=NS(np=[1.0]),
+            top_k=NS(np=[0]),
+            seeds=NS(gpu=torch.zeros(1, dtype=torch.int64)),
+        ),
+        needs_logits_processing=[False],
+        trace_replay_state=None,
+        compute_nans=False,
+        return_sampling_mask=False,
+        use_fp64_gumbel=False,
+        get_logprobs_dims=lambda idx: None,
+    )
+    runner = NS(
+        req_states=NS(draft_tokens=torch.zeros(1, 5, dtype=torch.int64)),
+        speculator=NS(draft_logits=NS(values=torch.zeros(1, 5, 16))),
+        rejection_sampler=NS(
+            sampler=sampler,
+            num_speculative_steps=5,
+            synthetic_conditional_rates=None,
+            watermark_key=None,
+            use_block_verification=False,
+            fly_window_size=False,
+        ),
+        masked_token_ids=None,
+        model_state=NS(model=NS(logits_processor=object(), lm_head=NS(weight=torch.zeros(1)))),
+    )
+    hooks = NS(
+        shape=NS(num_spec=5, target_rows=6),
+        single_batch=lambda b: True,
+        entropy_verify=False,
+        window=lambda h: object(),
+        lmhead_ok=lambda lp, lh: True,
+        output=lambda **kw: kw,
+    )
+    batch = NS(
+        idx_mapping_np=[0],
+        idx_mapping=torch.zeros(1, dtype=torch.int32),
+        input_ids=torch.zeros(6, dtype=torch.int32),
+        positions=torch.zeros(6, dtype=torch.int64),
+        logits_indices=torch.arange(6, dtype=torch.int64),
+        expanded_local_pos=torch.arange(6, dtype=torch.int32),
+        seq_lens=torch.ones(1, dtype=torch.int32),
+        cu_num_logits=torch.tensor([0, 6], dtype=torch.int32),
+        num_draft_tokens=5,
+    )
+    step = NS(batch=batch, slot=0, aux_hidden_states=[torch.zeros(6, 5120)] * 3, counts=None, staged_buffers=None)
+    out = spec_decode.try_tp8_sample(hooks, runner, torch.zeros(6, 5120, dtype=torch.bfloat16), batch, None, step=step)
+    assert out is not None
+    assert (seen["stage"] is fake_stage) is expect_fused_stage
