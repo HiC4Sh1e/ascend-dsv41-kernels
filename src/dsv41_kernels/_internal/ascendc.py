@@ -50,6 +50,7 @@ def program(name: str, grid: CoreGrid | None = None):
         "f32": torch.float32,
         "ui8": torch.uint8,
         "ui16": torch.uint16,
+        "ui32": torch.uint32,
         "i16": torch.int16,
         "f8E4M3FN": torch.float8_e4m3fn,
         "i32": torch.int32,

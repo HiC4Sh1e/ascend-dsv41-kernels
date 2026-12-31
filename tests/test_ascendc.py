@@ -35,13 +35,29 @@ def test_standalone_units():
     assert (UNITS.parent / "dsv41_ascendc_aot.h").read_text(encoding="utf-8") == public_header(units)
 
 
+def test_generated_signatures_bind_without_device(monkeypatch):
+    """Bind every real AOT signature through the Python loader, without launching it."""
+    pytest.importorskip("torch")
+    lib = Mock()
+    monkeypatch.setattr(ascendc, "_library", lambda: lib)
+    files = sorted(UNITS.glob("*.asc"))
+    assert files
+    for path in files:
+        code = path.read_text(encoding="utf-8")
+        match = re.search(r'dsv41_(\w+)_v1_abi\(\).*return R"\((.+)\)";', code)
+        assert match, path.name
+        name, signature = match.groups()
+        getattr(lib, f"dsv41_{name}_v1_abi").return_value = signature.encode()
+        assert callable(ascendc.program.__wrapped__(name)), name
+
+
 def test_abi_forwards_live_stream_and_noncontiguous_metadata(monkeypatch):
     current = NS(device="npu:1", npu_stream=300)
     quota = {"cube_core_num": 32, "vector_core_num": 64}
     npu = NS(current_stream=lambda: current, get_stream_limit=lambda stream: quota)
     torch = NS(
         npu=npu, bfloat16=1, float16=11, float32=2, uint8=3, uint16=12, int16=13,
-        float8_e4m3fn=4, int32=5, int64=6, bool=14,
+        float8_e4m3fn=4, int32=5, int64=6, bool=14, uint32=15,
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
     symbol = "dsv41_test_aic32_v1"
