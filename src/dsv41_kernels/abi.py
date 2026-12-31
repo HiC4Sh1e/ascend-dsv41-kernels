@@ -31,3 +31,14 @@ class CapabilityReport:
 def check_compatibility(device: torch.device | int | None = None) -> CapabilityReport:
     """Check the requested NPU and runtime before graph capture, without creating groups."""
     return CapabilityReport(ABI_VERSION, __version__, *probe(device))
+
+
+def validate_aot() -> None:
+    """Check the operator ABI before any rank enters model construction."""
+    from ._internal.ascendc import _library
+
+    lib = _library()
+    if lib is None:
+        raise RuntimeError("Missing libdsv41_ascendc_aot.so in kernel wheel")
+    for symbol in ("load_mode", "unload", "verify", "bridge_m"):
+        getattr(lib, "dsv41_resident_" + symbol)

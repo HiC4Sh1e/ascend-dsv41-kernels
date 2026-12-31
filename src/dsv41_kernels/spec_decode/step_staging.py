@@ -16,7 +16,7 @@
 # limitations under the License.
 """Fixed one-request, five-draft staging with caller-owned persistent tensors."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -64,10 +64,28 @@ class DraftStage:
     max_tokens: int = 2048
     pad_slot_id: int = -1
 
+    _validated: tuple[torch.Tensor, ...] | None = field(default=None, init=False, compare=False, repr=False)
+    _rows: int = field(default=0, init=False, compare=False, repr=False)
+
+    def bind_temperature(self, tensor: torch.Tensor) -> None:
+        if (
+            tensor.device != self.computed.device
+            or tensor.dtype != torch.float32
+            or tensor.numel() != self.max_reqs
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError("Invalid draft temperature")
+        object.__setattr__(self, "temperature", tensor)
+        if self._validated is not None:
+            # Temperature follows the six persistent request-state planes in the staging ABI.
+            object.__setattr__(self, "_validated", (*self._validated[:6], tensor, *self._validated[7:]))
+
     def _operands(self, ref: torch.Tensor) -> tuple[torch.Tensor, ...]:
         rows = ref.shape[-1] if ref.ndim == 2 and ref.shape[0] == 1 else ref.shape[0]
         if rows not in (6, 8):
             raise ValueError("Expected six or eight verify rows")
+        if self._validated is not None and rows == self._rows and ref.device == self.computed.device:
+            return self._validated
         steps = rows - 1
         n = self.max_reqs
         t = self.max_tokens
@@ -142,6 +160,8 @@ class DraftStage:
             check_tensor(tensor, dtype=dtype)
             if tensor.numel() < size:
                 raise ValueError(f"Staging buffer needs at least {size} elements")
+        object.__setattr__(self, "_rows", rows)
+        object.__setattr__(self, "_validated", tensors)
         return tensors
 
     def fused_arguments(self, ref: torch.Tensor) -> tuple[tuple[int, ...], tuple[int, ...]]:

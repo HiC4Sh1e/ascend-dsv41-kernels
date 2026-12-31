@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """One complete expert with unit routing weights and two asynchronous launches."""
+
 import argparse
 import ctypes as C
 import json
@@ -7,7 +8,6 @@ from pathlib import Path
 
 import torch
 import torch_npu as tn
-
 from bench import FP8, check, measure_acl, projection, read_tensor
 
 
@@ -29,10 +29,10 @@ def layer(x, up, down, expected, mid):
     mq, ms = tn.npu_dynamic_mx_quant(mid, dst_type=FP8)
     base = torch.zeros(32 * 65536, dtype=torch.uint8, device=x.device)
     off = 30 * 65536
-    base[off:off + m * 5120].copy_(q.view(torch.uint8).flatten())
+    base[off : off + m * 5120].copy_(q.view(torch.uint8).flatten())
     sp = torch.zeros((80, 16, 2), dtype=torch.uint8)
     sp[:, :m] = sx.cpu().view(torch.uint8).transpose(0, 1)
-    base[off + 40960:off + 40960 + sp.numel()].copy_(sp.flatten().npu())
+    base[off + 40960 : off + 40960 + sp.numel()].copy_(sp.flatten().npu())
     probs = torch.ones(8, device=x.device)
     out = torch.full((64, m, 80), float("nan"), device=x.device)
     stream = C.c_void_p(torch.npu.current_stream().npu_stream)
@@ -53,9 +53,9 @@ def layer(x, up, down, expected, mid):
 
         elapsed = measure_acl(launch, acl, stream)
         got = out.cpu().transpose(0, 1).reshape(m, -1).bfloat16()
-        tmp = base[31 * 65536:].cpu()
-        quant = tmp[:m * 2304].reshape(m, -1)
-        scales = tmp[18432:18432 + 36 * 32].reshape(36, 16, 2)[:, :m].transpose(0, 1)
+        tmp = base[31 * 65536 :].cpu()
+        quant = tmp[: m * 2304].reshape(m, -1)
+        scales = tmp[18432 : 18432 + 36 * 32].reshape(36, 16, 2)[:, :m].transpose(0, 1)
         qerr = int((quant != mq.cpu().view(torch.uint8)).sum())
         serr = int((scales != ms.cpu().view(torch.uint8)).sum())
         err = int((expected.cpu() != got).sum())
@@ -78,11 +78,14 @@ def main():
     index = json.loads((args.root / "model.safetensors.index.json").read_text())["weight_map"]
     errors = 0
     for expert in (args.device, args.device + 8):
-        def load(*names):
-            return tuple(torch.cat([
-                read_tensor(args.root, index, f"layers.0.ffn.experts.{expert}.{name}.{kind}")
-                for name in names
-            ]) for kind in ("weight", "scale"))
+
+        def load(*names, expert=expert):
+            return tuple(
+                torch.cat(
+                    [read_tensor(args.root, index, f"layers.0.ffn.experts.{expert}.{name}.{kind}") for name in names]
+                )
+                for kind in ("weight", "scale")
+            )
 
         up, down = load("w1", "w3"), load("w2")
         for m in (6, 8):

@@ -86,7 +86,11 @@ def post_collapse_hc(
 
 def aux_mean(x: torch.Tensor) -> torch.Tensor:
     """Compute the FP32 mean of four BF16 HC branches and round back to BF16."""
-    if x.device.type != "npu" or x.shape[0] not in (6, 8) or not _supported(x, (x.shape[0], 4, 5120), torch.bfloat16, x.device):
+    if (
+        x.device.type != "npu"
+        or x.shape[0] not in (6, 8)
+        or not _supported(x, (x.shape[0], 4, 5120), torch.bfloat16, x.device)
+    ):
         return x.mean(dim=1)
     out = x.new_empty((x.shape[0], 5120))
     launch("collapse_hc", x.shape[0] * 10, None, x, None, None, None, out)
@@ -156,7 +160,16 @@ def draft_counts(
         return None
     drafted = torch.empty((1,), dtype=torch.int64, device=table.device)
     verified = torch.empty_like(drafted)
-    launch("draft_counts_t7" if table.shape[1] == 7 else "draft_counts", 1, index(table), index(mapping), index(cu), drafted, verified, table.shape[0])
+    launch(
+        "draft_counts_t7" if table.shape[1] == 7 else "draft_counts",
+        1,
+        index(table),
+        index(mapping),
+        index(cu),
+        drafted,
+        verified,
+        table.shape[0],
+    )
     return drafted, verified
 
 

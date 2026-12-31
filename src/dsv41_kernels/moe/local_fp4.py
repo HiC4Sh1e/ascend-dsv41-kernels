@@ -10,7 +10,9 @@ from .fp4_moe import (
 )
 
 
-def compile_local_fp4(config: FP4MoEConfig, *, draft: bool, batched: bool, rows: int | None = None, grid: CoreGrid = TRACK_F_GRID):
+def compile_local_fp4(
+    config: FP4MoEConfig, *, draft: bool, batched: bool, rows: int | None = None, grid: CoreGrid = TRACK_F_GRID
+):
     """Submit padded six-row groups with AscendC. The stream orders full kernel launches."""
     if config == FP4MoEConfig(pramp_mode=0):
         from .._internal import ascendc

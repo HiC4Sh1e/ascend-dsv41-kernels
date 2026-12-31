@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Full-expert W7 microbenchmark. No TP sharding, routing or collective."""
+
 import ctypes as C
 import json
 import statistics
@@ -82,20 +83,26 @@ def projection(x, weight, scale, down):
 
     def reference():
         return tn.npu_quant_matmul(
-            q, b4, s4, scale_dtype=tn.float8_e8m0fnu, pertoken_scale=sx,
-            pertoken_scale_dtype=tn.float8_e8m0fnu, output_dtype=torch.bfloat16,
-            group_sizes=[0, 0, 32], x2_dtype=FP4,
+            q,
+            b4,
+            s4,
+            scale_dtype=tn.float8_e8m0fnu,
+            pertoken_scale=sx,
+            pertoken_scale_dtype=tn.float8_e8m0fnu,
+            output_dtype=torch.bfloat16,
+            group_sizes=[0, 0, 32],
+            x2_dtype=FP4,
         )
 
     cols = 80 if down else 128
     width = 160 if down else 128
     base = torch.zeros(32 * 65536, dtype=torch.uint8, device=q.device)
     offset = (30 + down) * 65536
-    base[offset:offset + m * k].copy_(q.view(torch.uint8).flatten())
+    base[offset : offset + m * k].copy_(q.view(torch.uint8).flatten())
     sp = torch.zeros((k // 64, 16, 2), dtype=torch.uint8)
     sp[:, :m] = sx.cpu().view(torch.uint8).transpose(0, 1)
     offset += 8 * k
-    base[offset:offset + sp.numel()].copy_(sp.flatten().npu())
+    base[offset : offset + sp.numel()].copy_(sp.flatten().npu())
     raw = weight.reshape(n // width, width, k // 32, 16).transpose(1, 2).contiguous().npu()
     ss = (sw + 6).transpose(0, 1).contiguous().npu()
     out = torch.full((n // cols, m, cols), float("nan"), device=q.device)
@@ -109,9 +116,18 @@ def projection(x, weight, scale, down):
         check(acl.aclrtBinaryGetFunction(binary, b"stream", C.byref(function)))
 
         def launch():
-            check(acl.aclrtLaunchKernelWithHostArgs(
-                function, 32 if down else 36, stream, None, packet, C.c_size_t(32), None, 0,
-            ))
+            check(
+                acl.aclrtLaunchKernelWithHostArgs(
+                    function,
+                    32 if down else 36,
+                    stream,
+                    None,
+                    packet,
+                    C.c_size_t(32),
+                    None,
+                    0,
+                )
+            )
 
         ref = reference()
         torch.npu.synchronize()

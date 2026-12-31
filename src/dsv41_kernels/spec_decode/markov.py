@@ -14,7 +14,7 @@ R = 256
 S = 5  # Default for callers requesting the original geometry.
 
 
-def _prepare_markov(mapping, positions, previous, temps, seeds, rows, meta, noise, rank, requests, capacity):
+def prepare_markov(mapping, positions, previous, temps, seeds, rows, meta, noise, rank, requests, capacity):
     launch(
         "prepare_markov",
         8 * noise.shape[0] if temps is not None else 1,
@@ -61,7 +61,7 @@ class _PrepareGrid:
     ):
         if not stochastic or block != 2048 or temps is None or seeds is None:
             raise ValueError("Expected stochastic Markov preparation with 2048-column tiles")
-        _prepare_markov(
+        prepare_markov(
             mapping,
             positions,
             previous,
@@ -186,7 +186,19 @@ def run_swa_plan5(
         if any(t is not None for t in operands):
             raise ValueError("Incomplete Markov preparation inputs")
         launch(
-            "swa_plan_t7" if steps == 7 else "swa_plan", 2 * steps + 2, *args, index(None), index(None), index(None), score(None), index(None), None, None, 0, 0, 0
+            "swa_plan_t7" if steps == 7 else "swa_plan",
+            2 * steps + 2,
+            *args,
+            index(None),
+            index(None),
+            index(None),
+            score(None),
+            index(None),
+            None,
+            None,
+            0,
+            0,
+            0,
         )
         return None
     if (
@@ -296,7 +308,7 @@ def run_tp8_dspark_markov_chain(
     else:
         meta = logits.new_empty(8, dtype=torch.int32)
         noise = logits.new_empty((steps, C), dtype=torch.float32)
-        _prepare_markov(
+        prepare_markov(
             idx_mapping,
             positions,
             previous,

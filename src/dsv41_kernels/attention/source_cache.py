@@ -55,13 +55,23 @@ def compile_source_cache(
 
 
 @cache
-def compile_l20_source(stride: int, rows: int, folded: bool, index64: bool, flat64: bool, *, ub_publish: bool = True, tokens=6):
+def compile_l20_source(
+    stride: int, rows: int, folded: bool, index64: bool, flat64: bool, *, ub_publish: bool = True, tokens=6
+):
     """Return the short C1 SOURCE kernel with output publication at the tail.
 
     The caller provides the seven QLI tensors after the regular SOURCE
     arguments. Select only for six live rows with at most 512 visible tokens.
     """
-    if tokens in (6, 8) and stride in (tokens, 32) and rows == 128 and folded and not index64 and not flat64 and ub_publish:
+    if (
+        tokens in (6, 8)
+        and stride in (tokens, 32)
+        and rows == 128
+        and folded
+        and not index64
+        and not flat64
+        and ub_publish
+    ):
         from .._internal import ascendc
 
         return ascendc.program(f"src_l20_short_s{stride}" + ("_t8" if tokens == 8 else ""))

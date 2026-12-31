@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """torchrun --standalone --nproc-per-node=8 tests/npu/local_w4a8.py MODEL_DIR"""
+
 import json
 import os
 import statistics
@@ -34,8 +35,11 @@ def weights(root, rank):
         pad = (0, 32 // factor) if axis else (0, 0, 0, 32)
         return torch.nn.functional.pad(part, pad, value=127 if kind == "scale" else 0)
 
-    return tuple(torch.stack([torch.cat([shard(e, name, kind) for name in names]) for e in range(6)])
-                 for names in (("w1", "w3"), ("w2",)) for kind in ("weight", "scale"))
+    return tuple(
+        torch.stack([torch.cat([shard(e, name, kind) for name in names]) for e in range(6)])
+        for names in (("w1", "w3"), ("w2",))
+        for kind in ("weight", "scale")
+    )
 
 
 def cann(x, w, s):
@@ -43,15 +47,23 @@ def cann(x, w, s):
     q, sx = tn.npu_dynamic_mx_quant(x, dst_type=fp8)
     b = tn.npu_format_cast(w.view(torch.int8).npu(), 29, customize_dtype=fp8, input_dtype=fp4).T
     sw = s.reshape(len(s), -1, 2).npu().transpose(0, 1)
-    return tn.npu_quant_matmul(q, b, sw, scale_dtype=tn.float8_e8m0fnu, pertoken_scale=sx,
-                               pertoken_scale_dtype=tn.float8_e8m0fnu, output_dtype=torch.bfloat16,
-                               group_sizes=[0, 0, 32], x2_dtype=fp4)
+    return tn.npu_quant_matmul(
+        q,
+        b,
+        sw,
+        scale_dtype=tn.float8_e8m0fnu,
+        pertoken_scale=sx,
+        pertoken_scale_dtype=tn.float8_e8m0fnu,
+        output_dtype=torch.bfloat16,
+        group_sizes=[0, 0, 32],
+        x2_dtype=fp4,
+    )
 
 
 def compare(rank, m, stage, actual, expected):
     a, b = actual.cpu().contiguous(), expected.cpu().contiguous()
     diff = (a.view(torch.uint8) != b.view(torch.uint8)).sum().item()
-    print(rank, m, stage, "bytes", diff, "max", (a.float()-b.float()).abs().max().item(), flush=True)
+    print(rank, m, stage, "bytes", diff, "max", (a.float() - b.float()).abs().max().item(), flush=True)
     assert not diff and torch.isfinite(a).all()
 
 
@@ -77,9 +89,11 @@ def graph_bench(rank, m, x, act, routes, planes, args, up_gold, down_gold, expec
 
             return launch
 
-        stages = (("up", bind("up", x, planes[:2], 640), up_gold),
-                  ("down", bind("down", act, planes[2:], 5120), down_gold),
-                  ("chain", lambda: run_local_w4a8(*args), expected))
+        stages = (
+            ("up", bind("up", x, planes[:2], 640), up_gold),
+            ("down", bind("down", act, planes[2:], 5120), down_gold),
+            ("chain", lambda: run_local_w4a8(*args), expected),
+        )
         for name, launch, gold in stages:
             for _ in range(3):
                 launch()
@@ -100,8 +114,12 @@ def graph_bench(rank, m, x, act, routes, planes, args, up_gold, down_gold, expec
                 b.record()
                 stream.synchronize()
                 samples.append(a.elapsed_time(b) * 1000 / 40)
-            print(json.dumps(dict(rank=rank, m=m, stage=name, cores=grid.num_aic,
-                                  us=statistics.median(samples), samples=samples)), flush=True)
+            print(
+                json.dumps(
+                    dict(rank=rank, m=m, stage=name, cores=grid.num_aic, us=statistics.median(samples), samples=samples)
+                ),
+                flush=True,
+            )
         stream.synchronize()
 
 
@@ -138,7 +156,7 @@ def main():
             run_local_w4a8(*args)
             ev.record()
         torch.npu.synchronize()
-        times = [a.elapsed_time(b)*1000 for a, b in zip(events, events[1:])]
+        times = [a.elapsed_time(b) * 1000 for a, b in zip(events, events[1:])]
         print(json.dumps(dict(rank=rank, m=m, us=statistics.median(times), samples=times)), flush=True)
 
 

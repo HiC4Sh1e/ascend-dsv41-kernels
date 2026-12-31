@@ -8,7 +8,12 @@ from .._internal.core_grid import CoreGrid
 
 
 def compile_fused_verify(
-    idx_int64: bool, stage_config: bool | tuple[int, ...] | None, tagged: bool, pause: int, grid: CoreGrid, rows: int = 6
+    idx_int64: bool,
+    stage_config: bool | tuple[int, ...] | None,
+    tagged: bool,
+    pause: int,
+    grid: CoreGrid,
+    rows: int = 6,
 ) -> Callable[..., Any]:
     """Compile counted TP8 sampling with optional post-stage and a fixed wire protocol."""
     stage = bool(stage_config)

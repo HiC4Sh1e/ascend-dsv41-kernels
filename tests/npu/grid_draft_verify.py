@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP8 synthetic Markov -> counted Verify smoke. Launch with torchrun --nproc-per-node=8."""
 
-import time
 import statistics
+import time
 
 import torch
 import torch.distributed as dist
@@ -39,30 +39,55 @@ def check(ctx, control, steps):
         npu.synchronize()
         dist.barrier(group=control)
         start = time.perf_counter()
+
         def draft():
             return markov.run_tp8_dspark_markov_chain(
-                local[:-1], w1, w2, prefill, positions[1:], prev, tokens, ctx,
-                draft_logits=cache, temperature=temp, seeds=seeds, sharded=True,
+                local[:-1],
+                w1,
+                w2,
+                prefill,
+                positions[1:],
+                prev,
+                tokens,
+                ctx,
+                draft_logits=cache,
+                temperature=temp,
+                seeds=seeds,
+                sharded=True,
             )
 
         embeds = draft()
         ids = torch.cat((prev, tokens.int()))
 
-        def verify():
+        def verify(ids=ids, tagged=tagged):
             return run_tp8_verify_and_sample(
-                local, idx, ids, positions, order, offsets, prefill, lens,
-                ubmem_ctx=ctx, cache=cache, seeds=seeds, table=tokens.view(1, steps), cu=cu, tagged=tagged,
+                local,
+                idx,
+                ids,
+                positions,
+                order,
+                offsets,
+                prefill,
+                lens,
+                ubmem_ctx=ctx,
+                cache=cache,
+                seeds=seeds,
+                table=tokens.view(1, steps),
+                cu=cu,
+                tagged=tagged,
             )
 
         result = verify()
         npu.synchronize()
         elapsed = time.perf_counter() - start
-        counts = [t.item() for t in (
-            result.num_sampled, result.num_rejected, result.num_drafted, result.num_verified
-        )]
+        counts = [t.item() for t in (result.num_sampled, result.num_rejected, result.num_drafted, result.num_verified)]
         observed = result.sampled_token_ids.flatten().tolist()
-        failed = (tokens.tolist() != winners[:-1] or observed != winners
-                  or counts != [rows, 0, steps, steps] or embeds.count_nonzero().item() != 0)
+        failed = (
+            tokens.tolist() != winners[:-1]
+            or observed != winners
+            or counts != [rows, 0, steps, steps]
+            or embeds.count_nonzero().item() != 0
+        )
         errors = torch.tensor([int(failed)])
         dist.all_reduce(errors, group=control)
         if errors.item():
@@ -75,10 +100,12 @@ def check(ctx, control, steps):
                 local[j, -1] = -64
                 local[j, -2] = 64
             rejected = verify()
-            got = rejected.sampled_token_ids.flatten()[:j + 1].tolist()
-            mismatch = (got != winners[:j] + [winners[j] - 1]
-                        or rejected.num_sampled.item() != j + 1
-                        or rejected.num_rejected.item() != steps - j)
+            got = rejected.sampled_token_ids.flatten()[: j + 1].tolist()
+            mismatch = (
+                got != winners[:j] + [winners[j] - 1]
+                or rejected.num_sampled.item() != j + 1
+                or rejected.num_rejected.item() != steps - j
+            )
             errors = torch.tensor([int(mismatch)])
             dist.all_reduce(errors, group=control)
             if errors.item():
@@ -104,7 +131,6 @@ def check(ctx, control, steps):
                 print(fn.__name__, steps, tagged, "eager_us", times, flush=True)
 
 
-
 def compare_markov(ctx, control):
     """Match the last two steps by restarting the five-step chain with its real predecessor."""
     device = npu.current_stream().device
@@ -128,24 +154,36 @@ def compare_markov(ctx, control):
         tokens = seeds.new_empty(count)
         cache = scores.new_full((1, count, v), float("nan"))
         embeds = markov.run_tp8_dspark_markov_chain(
-            scores[start:stop], w1, w2, zero, positions[start:stop], meta[:1], tokens, ctx,
-            draft_logits=cache, temperature=temp, seeds=seeds, sharded=True,
+            scores[start:stop],
+            w1,
+            w2,
+            zero,
+            positions[start:stop],
+            meta[:1],
+            tokens,
+            ctx,
+            draft_logits=cache,
+            temperature=temp,
+            seeds=seeds,
+            sharded=True,
             prepared=(meta, noise[start:stop]),
         )
-        live = cache[0, :, ctx.rank*c:(ctx.rank+1)*c]
+        live = cache[0, :, ctx.rank * c : (ctx.rank + 1) * c]
         return tokens.cpu(), embeds[0].cpu(), live.cpu()
 
     first = run(0, 5, 9)
     tail = run(2, 7, first[0][1].item())
     wide = run(0, 7, 9)
-    diffs = torch.tensor([
-        int((torch.cat((a, b[-2:])).view(torch.uint8) != y.contiguous().view(torch.uint8)).sum())
-        for a, b, y in zip(first, tail, wide, strict=True)
-    ])
+    diffs = torch.tensor(
+        [
+            int((torch.cat((a, b[-2:])).view(torch.uint8) != y.contiguous().view(torch.uint8)).sum())
+            for a, b, y in zip(first, tail, wide, strict=True)
+        ]
+    )
     dist.all_reduce(diffs, group=control)
     if not ctx.rank:
         print("markov_7_ids_embeddings_cache byte_diffs", diffs.tolist(), flush=True)
-    assert not diffs.any() and wide[0].tolist() == [(i+1)*c-1 for i in range(7)]
+    assert not diffs.any() and wide[0].tolist() == [(i + 1) * c - 1 for i in range(7)]
 
 
 if __name__ == "__main__":

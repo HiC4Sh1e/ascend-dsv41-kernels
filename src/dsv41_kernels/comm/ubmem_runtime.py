@@ -256,7 +256,7 @@ class UbMemWindowContext:
                     self._strided_ag_2d_program = self._own(
                         runtime.compile_large_all_gather_2d(strided=True, poll_pause_cycles=pause, blocks=blocks)
                     )
-            self._window = self._register(group, cpu_group)
+            self._window = self.register_window(group, cpu_group)
             self._warmup(group)
             if self._zb_ag_2d_program is not None:
                 self._init_private(group, cpu_group, runtime)
@@ -269,7 +269,7 @@ class UbMemWindowContext:
             self._programs.callback(program.close)
         return program
 
-    def _register(self, group, cpu_group):
+    def register_window(self, group, cpu_group):
         """Exchange one torch-npu IPC export per reader before graph capture."""
         import torch
         import torch.distributed as dist
@@ -344,7 +344,7 @@ class UbMemWindowContext:
         import torch.distributed as dist
 
         rank = self.rank
-        window = self._register(group, cpu_group)
+        window = self.register_window(group, cpu_group)
         # One bank per shape and parity. Keep separate per-stripe counters.
         programs = {}
         base = TAGGED_GATHER_BASE
@@ -540,13 +540,14 @@ class UbMemWindowContext:
         program(tensor.view(-1), out.view(-1), self._window, self._rank, rows, cols)
         return out
 
-    def close(self) -> None:
-        """Disconnect locally after all ranks have finished and released their graphs."""
+    def close(self, *, drained: bool = False) -> None:
+        """Skip local sync only after the caller has fenced all writers across ranks."""
         if self._closed:
             return
-        import torch
+        if not drained:
+            import torch
 
-        torch.npu.synchronize(self._device)
+            torch.npu.synchronize(self._device)
 
         self._programs.close()
         self._private = None

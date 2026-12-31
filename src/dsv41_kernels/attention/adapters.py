@@ -566,10 +566,10 @@ def run_short_candidate_source_checked(
         eps,
         positions,
         used,
-        topk_indices[:hidden.shape[0]],
-        topk_lengths[:hidden.shape[0]].view(hidden.shape[0]),
-        candidates[:hidden.shape[0]].view(hidden.shape[0], 2048),
-        candidate_lengths[:hidden.shape[0]].view(hidden.shape[0]),
+        topk_indices[: hidden.shape[0]],
+        topk_lengths[: hidden.shape[0]].view(hidden.shape[0]),
+        candidates[: hidden.shape[0]].view(hidden.shape[0], 2048),
+        candidate_lengths[: hidden.shape[0]].view(hidden.shape[0]),
         hidden.new_empty((1024,), dtype=torch.int32),
         projection_stride=stride,
         cache_page_rows=128,
@@ -1231,3 +1231,27 @@ def build_opt41_replay_plan(
         SLOTS_ARE_INT32=first_dtype == torch.int32,
     )
     return args, options
+
+
+def per_token_cast(
+    hidden: torch.Tensor,
+    *,
+    fmt: str,
+    num_per_channels: int,
+    round_sf: bool,
+    use_packed_ue8m0: bool,
+    use_tma_aligned_col_major_sf: bool,
+):
+    """Convert the 32-channel MX scales to the packed column-major QKV ABI."""
+    import torch_npu
+
+    if (fmt, num_per_channels, round_sf, use_packed_ue8m0, use_tma_aligned_col_major_sf) != (
+        "e4m3",
+        32,
+        True,
+        True,
+        True,
+    ):
+        raise ValueError("Unsupported QKV scale layout")
+    q, sf = torch_npu.npu_dynamic_mx_quant(hidden, dst_type=torch.float8_e4m3fn, scale_alg=1)
+    return q, sf.view(torch.int16).reshape(hidden.shape[0], -1).T.contiguous().T

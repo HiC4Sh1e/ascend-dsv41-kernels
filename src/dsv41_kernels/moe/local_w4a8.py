@@ -19,8 +19,7 @@ def pack_local_w4a8(weight, scale, *, down):
     s = scale.view(torch.uint8).reshape(e, n // tile, tile, k // 64, 2)
     if s.max().item() == 255:
         raise ValueError("Invalid E8M0 NaN scale")
-    return (w.transpose(2, 3).contiguous().view(e, -1),
-            s.transpose(2, 3).contiguous().view(e, -1))
+    return (w.transpose(2, 3).contiguous().view(e, -1), s.transpose(2, 3).contiguous().view(e, -1))
 
 
 def project(ids, x, w, sw, *, down):

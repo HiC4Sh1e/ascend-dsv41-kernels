@@ -124,6 +124,7 @@ def track_f_variants(*, w4a8: bool = False) -> dict[FusedGroupSpec, str]:
             FusedGroupSpec(draft7, head_mla_only=False, tail_boundary_moe=True, w4a8=True): "track_f_draft7_w4a8",
         }
     import torch
+
     return {
         FusedGroupSpec(target): "track_f_head",
         FusedGroupSpec(target, tail_boundary_moe=True): "track_f_tail",

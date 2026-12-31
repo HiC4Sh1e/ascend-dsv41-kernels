@@ -23,5 +23,6 @@ def test_tp8_w4a8_layout(down, n, k, tile):
 @pytest.mark.parametrize("m,topk", [(5, 6), (7, 6), (6, 3), (8, 3), (9, 6)])
 def test_reject_wrong_local_w4a8_route_count(m, topk):
     with pytest.raises(ValueError):
-        run_local_w4a8(torch.empty(m, 5120, dtype=torch.bfloat16), torch.zeros(m, topk, dtype=torch.long),
-                       torch.ones(m, topk), ())
+        run_local_w4a8(
+            torch.empty(m, 5120, dtype=torch.bfloat16), torch.zeros(m, topk, dtype=torch.long), torch.ones(m, topk), ()
+        )

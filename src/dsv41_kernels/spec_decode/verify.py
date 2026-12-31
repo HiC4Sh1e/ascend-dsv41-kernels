@@ -194,7 +194,9 @@ def run_tp8_verify_and_sample(
     check_tensor(seeds, (seeds.numel(),), torch.int64)
     if not seeds.numel():
         raise ValueError("Expected at least one request seed")
-    fused = m in (6, 8) and table is not None and cu is not None and table.dtype == torch.int64 and cu.dtype == torch.int32
+    fused = (
+        m in (6, 8) and table is not None and cu is not None and table.dtype == torch.int64 and cu.dtype == torch.int32
+    )
     if m == 8 and not fused:
         raise ValueError("Eight-row ratio verification requires an int64 table and int32 prefix counts")
     if stage is not None and not fused:

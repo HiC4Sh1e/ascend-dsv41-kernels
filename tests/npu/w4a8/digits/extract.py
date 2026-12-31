@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wrap production X encoding, route compaction, W13, W2 and BF16 store in a standalone MIX entry."""
-from pathlib import Path
+
 import sys
-s = Path(sys.argv[1], 'ep8_tp8_verify.asc').read_text()
+from pathlib import Path
+
+s = Path(sys.argv[1], "ep8_tp8_verify.asc").read_text()
 
 
-def part(a,b,start=0):
-    i=s.index(a,start)
-    return s[i:s.index(b,i+len(a))]
-z=s[:s.index('struct R6Launch')] + """
+def part(a, b, start=0):
+    i = s.index(a, start)
+    return s[i : s.index(b, i + len(a))]
+
+
+z = (
+    s[: s.index("struct R6Launch")]
+    + """
 struct A { uint64_t base,up,su,down,sd,prob,ids,out,mq,ms,rank; };
 extern "C" __global__ __mix__(1,2) void routed(A a) {
     constexpr int32_t M=kResM, topk=6, E=384, max_act=M*6;
@@ -34,7 +40,10 @@ extern "C" __global__ __mix__(1,2) void routed(A a) {
         int32_t tp8_U=0;
         uint16_t tp8_eids[kResMaxUnique];
 """
-z += part('            wait_intra_block(PIPE_S, 0, 11);','            if (has_shared) {',s.index('// Stage 5: W13 and W2'))
+)
+z += part(
+    "            wait_intra_block(PIPE_S, 0, 11);", "            if (has_shared) {", s.index("// Stage 5: W13 and W2")
+)
 z += """
         for (uint32_t sub=0; sub<2; ++sub) {
             wait_intra_block(PIPE_FIX,sub,0);
@@ -52,14 +61,25 @@ z += """
             unsigned stripe=(bid-kW6StripeB0)*2+sub;
             asc_copy_gm2ub_align((__ubuf__ uint8_t*)kUbQ8Off,(__gm__ uint8_t*)(local_base+kW7SlotXFp8)+stripe*128,
                 M,128,0,0,false,routed_l2,5120,128);
-            asc_copy_gm2ub_align((__ubuf__ uint8_t*)kUbSf8Off,(__gm__ uint8_t*)(local_base+kW7SlotXFp8+kW7XFp8SfOff)+stripe*64,64);
+            asc_copy_gm2ub_align((__ubuf__ uint8_t*)kUbSf8Off,
+                                    (__gm__ uint8_t*)(local_base+kW7SlotXFp8+kW7XFp8SfOff)+stripe*64,64);
             pipe_barrier(PIPE_ALL);
         }
         constexpr bool do_prof=false;
 """
-z += part('            uint64_t t_s3 = do_prof','            if (bid < kResRowBlocks)',s.index('// Y_READY! Release W4A4'))
-z += part('            pipe_barrier(PIPE_MTE3);','                static_assert(14336u+',s.index('constexpr uint64_t kTopkRep4Slot'))
-z += part('                if (bid < 32u) {','            asc_sync_inter_arrive(PIPE_MTE3, 8);',s.index('res_run_sinkhorn_aiv<32768u>(row'))
+z += part(
+    "            uint64_t t_s3 = do_prof", "            if (bid < kResRowBlocks)", s.index("// Y_READY! Release W4A4")
+)
+z += part(
+    "            pipe_barrier(PIPE_MTE3);",
+    "                static_assert(14336u+",
+    s.index("constexpr uint64_t kTopkRep4Slot"),
+)
+z += part(
+    "                if (bid < 32u) {",
+    "            asc_sync_inter_arrive(PIPE_MTE3, 8);",
+    s.index("res_run_sinkhorn_aiv<32768u>(row"),
+)
 z += """
     }
     pipe_barrier(PIPE_ALL);

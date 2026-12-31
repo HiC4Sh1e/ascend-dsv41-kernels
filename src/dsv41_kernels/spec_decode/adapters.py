@@ -142,7 +142,13 @@ def try_tp8_mix_lmhead_projection(
         fn(*call_args)
         cached[2].add(key)
         if replay_cache is not None:
-            replay_cache[grid, rows, aux_inputs is not None, greedy, identity, float(norm_eps)] = (fn, tuple(call_args), out_t, pairs_t, aux_outs)
+            replay_cache[grid, rows, aux_inputs is not None, greedy, identity, float(norm_eps)] = (
+                fn,
+                tuple(call_args),
+                out_t,
+                pairs_t,
+                aux_outs,
+            )
         return out_t, pairs_t, aux_outs
 
     result = run_tp8_mix_lmhead(

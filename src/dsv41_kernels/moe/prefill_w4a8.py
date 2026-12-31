@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Expert-major TP8 MXFP8 prefill over the Resident MXFP4 planes."""
+
 import ctypes as ct
 from functools import cache
 
@@ -31,7 +32,7 @@ def grouped(q, sx, ends, prob, planes, rank):
     scale = mid.new_empty((rows // 16 + 384, 160))
     out = mid.new_empty((rows, 5120), dtype=torch.float32)
     for down in (0, 1):
-        w, sw = planes[down * 2:down * 2 + 2]
+        w, sw = planes[down * 2 : down * 2 + 2]
         tensors = q, sx, w, sw, ends, prob, mid, scale, out
         packet = (ct.c_uint64 * 11)(*(t.data_ptr() for t in tensors), rank, down)
         rc = _library().dsv41_w4a8_prefill(handle, stream, packet, ct.sizeof(packet))
@@ -52,7 +53,7 @@ def resident_prefill_w4a8(hidden, ids, probabilities, planes, rank):
         q, sx = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
         tokens = order.int() // 6
 
-        def expand(t):
+        def expand(t, x=x, tokens=tokens):
             return t.view(len(x), -1).view(torch.int32).index_select(0, tokens).view(torch.uint8)
 
         down = grouped(expand(q), expand(sx), ends, prob, planes, rank)

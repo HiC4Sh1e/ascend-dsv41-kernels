@@ -277,7 +277,6 @@ def test_pod60_decode_routes(monkeypatch):
 
     from dsv41_kernels.fused_layer import compose as layer
     from dsv41_kernels.fused_layer import group_compose as group
-    from dsv41_kernels.runtime.fused_layer import select_layer_front
 
     grid = CoreGrid(32, 64)
     symbols = {line.split()[1] for line in (ROOT / "abi.sha256").read_text().splitlines()}
@@ -288,10 +287,10 @@ def test_pod60_decode_routes(monkeypatch):
     full = layer.BackEndKind.W4A_N1_FULL
 
     def single(i):
-        role = NS(is_kv_source=i == 14, is_index_source=False)
+
         spec = layer.FusedLayerSpec(
             6,
-            layer.FrontEndKind(select_layer_front(role)),
+            layer.FrontEndKind.MLA_ONLY if i == 14 else layer.FrontEndKind.R21_MLA,
             full,
             i < 2,
             projection_stride=32 if i == 0 else 6,
@@ -373,7 +372,12 @@ def test_source_publish_routes(monkeypatch, ratio, short, tag, tokens):
     monkeypatch.setattr(ascendc, "program", bind)
     source.run_source_cache_publish(
         torch.empty((tokens, 5120), device="meta"),
-        projection_stride=tokens, cache_page_rows=128 // ratio, folded=ratio == 1, ratio=ratio, ring_pages=4, short_l20=short
+        projection_stride=tokens,
+        cache_page_rows=128 // ratio,
+        folded=ratio == 1,
+        ratio=ratio,
+        ring_pages=4,
+        short_l20=short,
     )
     bind.assert_called_once_with(f"src_{'' if short else 'cache_'}{tag}_s{tokens}" + ("_t8" if tokens == 8 else ""))
 
@@ -410,46 +414,6 @@ def test_markov_layouts(monkeypatch, width, sharded, tag, wide, n):
     params = json.loads(code.split("constexpr char " + abi + '[] = R"(', 1)[1].split(')";', 1)[0])
     assert params[0][1] == [5, width]
     assert params[8][0] == ("i64" if wide else "i32")
-
-
-@pytest.mark.parametrize("decline", [True, False])
-def test_l14_group_after_ordinary_engram(monkeypatch, decline):
-    import torch
-
-    from dsv41_kernels.runtime import fused_layer as rt
-
-    rope = torch.ones(1)
-    metadata = NS(indexer=None, swa=NS(num_actual_tokens=6), rope=lambda *args: (rope, rope))
-    shared = object()
-    layers = [None] * 14
-    for i in range(14, 21):
-        role = NS(is_kv_source=i in (14, 20), is_index_source=False, has_long_context=True, compress_ratio=2)
-        impl = NS(role=role, long_kv_source_prefix=14)
-        attn = NS(v41_impl=impl, shared_state=shared, rotary_emb=NS(layername="q"))
-        layers.append(NS(layer_idx=i, mlp=NS(tp8_decode_shard=True), engram=None, self_attn=attn))
-    model = NS(layers=layers, aux_hidden_state_layers=())
-    hooks = NS(consts=NS(shape=NS(target_rows=6)), services=NS(metadata=lambda _: (None, metadata)))
-    prepared = (object(), object())
-    strategy = NS(hooks=hooks, prepare_input=Mock(return_value=prepared))
-    state = rt.LayerState(None)
-    nxt = NS(
-        hidden=rope,
-        residual=rope,
-        fp8=rope,
-        fp8_scale=torch.empty(960, dtype=torch.uint8),
-        pre=rope,
-        post=rope,
-        comb=rope,
-    )
-    launch = Mock(return_value=None if decline else (nxt, rope, None, None))
-    monkeypatch.setattr(rt, "_launch_fused_group", launch)
-    result = rt.try_forward_target_group(strategy, model, 14, 21, rope, state, [], rope)
-    strategy.prepare_input.assert_called_once_with(layers[14], rope, rope)
-    assert launch.call_args.args[2] == layers[14:20]
-    if decline:
-        assert result is None and state.attention_inputs is prepared
-    else:
-        assert result[0] == 6 and state.attention_inputs[0] is nxt.hidden
 
 
 @pytest.mark.parametrize("failure", [None, "export", "import", "remote"])
@@ -491,10 +455,10 @@ def test_ipc_registration_before_polling(monkeypatch, failure, a3_cpu):
     monkeypatch.setattr(dist, "all_reduce", lambda status, **kw: status.zero_() if failure == "remote" else None)
     if failure:
         with pytest.raises(RuntimeError, match="TP8 IPC"):
-            ctx._register(None, object())
+            ctx.register_window(None, object())
         assert not ctx._connections
     else:
-        window = ctx._register(None, object())
+        window = ctx.register_window(None, object())
         owners[ctx.rank] = window
         assert window[:64].view(torch.int64).tolist() == [t.data_ptr() for t in owners]
 

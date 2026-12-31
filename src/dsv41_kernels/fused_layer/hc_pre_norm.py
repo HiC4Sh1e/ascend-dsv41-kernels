@@ -37,6 +37,7 @@ SCRATCH_FLOATS_WIDE = 8 * NUM_WORKERS * PART_STRIDE + NUM_WORKERS * 8 + 64  # 10
 def scratch_floats(num_tokens: int) -> int:
     return SCRATCH_FLOATS_WIDE if num_tokens > 6 else SCRATCH_FLOATS
 
+
 GEMM_SF_UB_STRIDE = 32
 GEMM_SF_COLS = H_FIXED // 64  # 80
 GEMM_SF_BYTES = GEMM_SF_COLS * GEMM_SF_UB_STRIDE * 2  # 5120 B (128 B / worker)
