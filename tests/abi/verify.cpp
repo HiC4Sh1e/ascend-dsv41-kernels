@@ -35,7 +35,7 @@ constexpr bool classification_schedule() {
         if (refresh) reads += Cfg::batch;
         if (refresh != (Cfg::batch != 2 || phase == 0 || phase == 4)) return false;
         for (unsigned layer = first; layer < Cfg::phase_start(phase + 1); ++layer)
-            if (Cfg::position_stride(first) != (layer < 20 ? 2u : 1u)) return false;
+            if (Cfg::position_stride(first) != (layer < 20 ? 2 : 1)) return false;
     }
     return reads == (Cfg::batch == 2 ? 4u : 9u * Cfg::batch);
 }
